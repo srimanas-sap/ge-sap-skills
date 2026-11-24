@@ -1,0 +1,46 @@
+{
+  "displayName": "SAP BYO-MCP Governance, Latency & Digital Access Cockpit",
+  "gridLayout": {
+    "columns": "2",
+    "widgets": [
+      {
+        "title": "MCP Tool Invocations by HTTP Status (2xx vs 401/403 PFCG Blocks)",
+        "xyChart": {
+          "dataSets": [
+            {
+              "timeSeriesQuery": {
+                "timeSeriesFilter": {
+                  "filter": "metric.type=\"run.googleapis.com/request_count\" resource.type=\"cloud_run_revision\"",
+                  "aggregation": {
+                    "alignmentPeriod": "60s",
+                    "perSeriesAligner": "ALIGN_RATE",
+                    "crossSeriesReducer": "REDUCE_SUM",
+                    "groupByFields": ["metric.label.response_code_class"]
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      {
+        "title": "SAP OData MCP Request Latency (p50 / p95)",
+        "xyChart": {
+          "dataSets": [
+            {
+              "timeSeriesQuery": {
+                "timeSeriesFilter": {
+                  "filter": "metric.type=\"run.googleapis.com/request_latencies\" resource.type=\"cloud_run_revision\"",
+                  "aggregation": {
+                    "alignmentPeriod": "60s",
+                    "perSeriesAligner": "ALIGN_PERCENTILE_95"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      }
+    ]
+  }
+}

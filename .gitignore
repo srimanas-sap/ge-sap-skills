@@ -1,0 +1,13 @@
+# Exclude customer/sandbox certificates, secrets, and generated deployments
+*.pem
+*.crt
+*.key
+*.token
+frontdoor_config.json
+.env
+.env.*
+sap-odata-go-sandbox/
+__pycache__/
+*.pyc
+.venv/
+.DS_Store

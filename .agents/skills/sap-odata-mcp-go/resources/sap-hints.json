@@ -1,0 +1,34 @@
+{
+  "version": "1.0",
+  "hints": [
+    {
+      "pattern": "*/sap/opu/odata/*",
+      "priority": 20,
+      "service_type": "SAP S/4HANA & NetWeaver OData Service",
+      "known_issues": [
+        "SAP ALPHA conversion pads numeric document, customer, and supplier keys with leading zeros (10 chars for VBAP/VBAK/KNA1/LFA1, e.g. '0001000330' or '0000005168').",
+        "Unfiltered entity scans on large SAP tables (VBAK, VBRK, BSEG, MATDOC) cause high latency; always supply $filter and $select.",
+        "SAP Gateway rejects $format=json on POST/PATCH write payloads; rely on Accept: application/json header."
+      ],
+      "workarounds": [
+        "Always pass explicit 'select' fields and keep 'top' <= 25 when listing SAP entities.",
+        "When querying Sales Orders with items or schedule lines, use '$expand=to_Item' in a single read rather than N+1 queries.",
+        "Use Simulation services (e.g. API_SALES_ORDER_SIMULATION_SRV) for zero-commit ATP & pricing checks (0 SAP Digital Access billable items)."
+      ],
+      "field_hints": {
+        "SoldToParty": {
+          "type": "Edm.String",
+          "format": "10-character SAP Partner ID (pad numeric IDs with leading zeros)",
+          "example": "0001000330",
+          "description": "SAP Sold-To Customer ID"
+        },
+        "SalesOrganization": {
+          "type": "Edm.String",
+          "format": "4-character SAP Sales Org",
+          "example": "1710",
+          "description": "Authorized SAP Sales Organization (enforced by PFCG V_VBAK_VKO)"
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,37 @@
+{
+  "_comment": "Copy to frontdoor_config.json. Set frontdoor_pattern to 'adk_agent_engine' (Pattern B, recommended), 'direct_custom_mcp' (Pattern A), or 'joule_a2a' (Pattern C). Never place plaintext OAuth client secrets in this file.",
+  "project_id": "your-customer-gcp-project",
+  "region": "us-central1",
+  "gemini_enterprise_engine_id": "gemini-enterprise-app-id",
+  "frontdoor_pattern": "adk_agent_engine",
+
+  "ge_authorization_id": "sap-enterprise-oauth",
+  "oauth_client_id": "GE_SAP_CONN",
+  "oauth_client_secret_gsm_name": "sap-oauth-client-secret",
+  "oauth_authorize_url": "https://sap-oauth-edge.customer.example.com/sap/bc/sec/oauth2/authorize?client_id=GE_SAP_CONN&response_type=code&sap-client=100&scope=ZAPI_SALES_ORDER_SRV_0001",
+  "oauth_token_url": "https://sap-oauth-edge.customer.example.com/sap/bc/sec/oauth2/token?sap-client=100",
+  "oauth_basic_auth_enabled": true,
+  "oauth_pkce_enabled": true,
+  "oauth_scopes": [
+    "ZAPI_SALES_ORDER_SRV_0001"
+  ],
+
+  "mcp_cloud_run_url": "https://sap-odata-mcp-xxxxxx-uc.a.run.app",
+  "mcp_paths": [
+    "/mcp/sales_order"
+  ],
+
+  "reasoning_engine_id": "",
+  "agent_display_name": "SAP Order-to-Cash & Supply Chain Specialist",
+  "agent_description": "Executes user-authorized SAP S/4HANA OData lookups and preflight simulations alongside Google Drive POs and BigQuery analytics.",
+  "tool_description": "Query live SAP S/4HANA OData entities in read-only mode using the logged-in user's delegated SAP OAuth 2.0 authorization.",
+
+  "joule_agent_card_url": "https://joule.btp.customer.example.com/.well-known/agent.json",
+
+  "sharing_scope": "ALL_USERS",
+  "unstructured_datastore_ids": [
+    "google-drive-enterprise-docs",
+    "gcs-customer-po-archive",
+    "bigquery-sap-cortex-mart"
+  ]
+}

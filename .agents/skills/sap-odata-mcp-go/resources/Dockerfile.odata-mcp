@@ -1,0 +1,38 @@
+# Stage 1: Compile unmodified upstream MIT oisee/odata_mcp_go from source
+FROM golang:1.23-alpine AS go-builder
+RUN apk add --no-cache git ca-certificates
+ARG ODATA_MCP_GO_REF=main
+RUN git clone --depth 1 --branch "${ODATA_MCP_GO_REF}" https://github.com/oisee/odata_mcp_go.git /src/odata_mcp_go
+WORKDIR /src/odata_mcp_go
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /out/odata-mcp ./cmd/odata-mcp
+
+# Stage 2: Minimal non-root runtime with Python Zero-Leak Metering Front Proxy + Go OData Workers
+FROM python:3.11-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && rm -rf /var/lib/apt/lists/*
+RUN useradd --create-home --uid 10001 mcpuser
+
+WORKDIR /app
+COPY --from=go-builder /out/odata-mcp /usr/local/bin/odata-mcp
+
+# Place SAP ICM public X.509 cert in certs/sap_icm_cert.crt (.crt required by update-ca-certificates)
+COPY certs/ /usr/local/share/ca-certificates/sap/
+COPY certs/ /app/certs/
+RUN update-ca-certificates
+
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+
+COPY hints.json /app/hints.json
+COPY metering_reverse_proxy.py /app/metering_reverse_proxy.py
+COPY entrypoint.sh /app/entrypoint.sh
+RUN chmod +x /app/entrypoint.sh && chown -R mcpuser:mcpuser /app
+
+USER mcpuser
+ENV PORT=8080
+ENV PYTHONUNBUFFERED=1
+ENV READ_ONLY_MODE=true
+ENV SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
+ENV SAP_CA_CERT_PATH=/app/certs/sap_icm_cert.crt
+EXPOSE 8080
+
+ENTRYPOINT ["/app/entrypoint.sh"]
