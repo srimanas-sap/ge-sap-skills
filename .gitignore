@@ -4,7 +4,8 @@
 *.key
 *.token
 frontdoor_config.json
-SAP_BASIS_HANDOFF*.md
+SAP_BASIS_HANDOFF.md
+!.agents/skills/**
 .env
 .env.*
 *-sandbox/
