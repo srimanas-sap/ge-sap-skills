@@ -30,11 +30,11 @@ Customer-owned **Antigravity Skills** and step-by-step OAuth 2.0 configuration g
 ## Quickstart (5 Minutes in Google Antigravity)
 
 1. **Clone or copy `.agents/skills/` and `docs/`** into your project workspace.
-2. **Complete the SAP OAuth 2.0 prerequisites** for your chosen path (**Path 1: Without SAP BTP** or **Path 2: With SAP BTP**) in [docs/GE_SAP_3_PATH_STEP_BY_STEP_GUIDE.md](./docs/GE_SAP_3_PATH_STEP_BY_STEP_GUIDE.md).
-3. **Scaffold & deploy your private SAP MCP server + metering stack** by prompting Antigravity:
-   > *"Use `sap-odata-mcp-go` and `sap-byomcp-metering-governance` to scaffold a read-only (`--read-only` and `READ_ONLY_MODE=true`) Cloud Run service in project `<YOUR_GCP_PROJECT>` (`us-central1`) using `./sap_icm_cert.pem`, VPC `<YOUR_VPC>` (`--vpc-egress=private-ranges-only`), and `--no-allow-unauthenticated` for `API_SALES_ORDER_SRV`. Run `verify_odata_mcp_local.sh` before deploying."*
+2. **Complete the SAP OAuth 2.0 prerequisites** for your chosen path (**Path 1: Without SAP BTP** or **Path 2: With SAP BTP**) and activate whichever standard or custom `Z*` SAP OData v2/v4 APIs your use case requires in [docs/GE_SAP_3_PATH_STEP_BY_STEP_GUIDE.md](./docs/GE_SAP_3_PATH_STEP_BY_STEP_GUIDE.md).
+3. **Scaffold & deploy your private SAP MCP server + metering stack** (supports `1..N` SAP APIs per deployment via `ODATA_SERVICES_MAP`) by prompting Antigravity:
+   > *"Use `sap-odata-mcp-go` and `sap-byomcp-metering-governance` to scaffold a read-only (`--read-only` and `READ_ONLY_MODE=true`) Cloud Run service in project `<YOUR_GCP_PROJECT>` (`<YOUR_REGION>`) using `./sap_icm_cert.pem`, VPC `<YOUR_VPC>` (`--vpc-egress=private-ranges-only`), and `--no-allow-unauthenticated` for `<YOUR_ODATA_SERVICES, e.g. API_SALES_ORDER_SRV, API_MATERIAL_STOCK_SRV, or Z*>`. Run `verify_odata_mcp_local.sh` before deploying."*
 4. **Publish into Gemini Enterprise** by prompting Antigravity:
-   > *"Use `sap-gemini-enterprise-frontdoor` (Pattern B `adk_agent_engine`) to connect our deployed SAP MCP service into Gemini Enterprise using our Secret Manager OAuth secret."*
+   > *"Use `sap-gemini-enterprise-frontdoor` (Pattern B `adk_agent_engine`) to connect our deployed SAP MCP endpoints into Gemini Enterprise using our Secret Manager OAuth secret."*
 
 ---
 

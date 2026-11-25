@@ -44,14 +44,20 @@ def main() -> None:
     staging_bucket = os.environ["STAGING_BUCKET"]  # e.g., gs://my-customer-agent-staging
     service_account = os.environ["AGENT_ENGINE_SA"]  # Must hold roles/run.invoker on Cloud Run MCP
 
-    default_mcp_url = ""
+    default_mcp_urls: list[str] = []
     if file_cfg.get("mcp_cloud_run_url") and file_cfg.get("mcp_paths"):
-        default_mcp_url = file_cfg["mcp_cloud_run_url"].rstrip("/") + file_cfg["mcp_paths"][0]
-    mcp_url = os.environ.get("SAP_MCP_SERVER_URL") or default_mcp_url
-    if not mcp_url:
-        raise RuntimeError("Set SAP_MCP_SERVER_URL or configure mcp_cloud_run_url + mcp_paths in frontdoor_config.json")
+        base_url = file_cfg["mcp_cloud_run_url"].rstrip("/")
+        default_mcp_urls = [base_url + p for p in file_cfg["mcp_paths"] if str(p).strip()]
+    mcp_urls_raw = (
+        os.environ.get("SAP_MCP_SERVER_URLS")
+        or os.environ.get("SAP_MCP_SERVER_URL")
+        or ",".join(default_mcp_urls)
+    )
+    if not mcp_urls_raw:
+        raise RuntimeError("Set SAP_MCP_SERVER_URLS (or SAP_MCP_SERVER_URL) or configure mcp_cloud_run_url + mcp_paths in frontdoor_config.json")
 
-    mcp_audience = os.environ.get("SAP_MCP_CLOUD_RUN_AUDIENCE", mcp_url.split("/mcp/")[0])
+    first_url = mcp_urls_raw.split(",")[0].split("=", 1)[-1].strip()
+    mcp_audience = os.environ.get("SAP_MCP_CLOUD_RUN_AUDIENCE", "")
     ge_auth_id = os.environ.get("GE_AUTHORIZATION_ID") or file_cfg.get("ge_authorization_id", "sap-enterprise-oauth")
     agent_model = os.environ.get("AGENT_MODEL", "gemini-3-flash-preview")
     agent_model_location = os.environ.get("AGENT_MODEL_LOCATION", "global")
@@ -61,8 +67,10 @@ def main() -> None:
     enable_memory_bank = os.environ.get("ENABLE_MEMORY_BANK", "true").strip().lower() != "false"
     vertex_api_version = os.environ.get("VERTEX_API_VERSION", "v1beta1")
 
-    os.environ["SAP_MCP_SERVER_URL"] = mcp_url
-    os.environ["SAP_MCP_CLOUD_RUN_AUDIENCE"] = mcp_audience
+    os.environ["SAP_MCP_SERVER_URLS"] = mcp_urls_raw
+    os.environ["SAP_MCP_SERVER_URL"] = first_url
+    if mcp_audience:
+        os.environ["SAP_MCP_CLOUD_RUN_AUDIENCE"] = mcp_audience
     os.environ["GE_AUTHORIZATION_ID"] = ge_auth_id
     os.environ["AGENT_MODEL"] = agent_model
     os.environ["AGENT_MODEL_LOCATION"] = agent_model_location
@@ -83,14 +91,16 @@ def main() -> None:
             existing_re_id = cand
 
     runtime_env = {
-        "SAP_MCP_SERVER_URL": mcp_url,
-        "SAP_MCP_CLOUD_RUN_AUDIENCE": mcp_audience,
+        "SAP_MCP_SERVER_URLS": mcp_urls_raw,
+        "SAP_MCP_SERVER_URL": first_url,
         "GE_AUTHORIZATION_ID": ge_auth_id,
         "AGENT_MODEL": agent_model,
         "AGENT_MODEL_LOCATION": agent_model_location,
         "AGENT_NAME": agent_name,
         "GOOGLE_CLOUD_AGENT_ENGINE_ENABLE_TELEMETRY": os.environ.get("ENABLE_TELEMETRY", "true"),
     }
+    if mcp_audience:
+        runtime_env["SAP_MCP_CLOUD_RUN_AUDIENCE"] = mcp_audience
     if agent_description:
         runtime_env["AGENT_DESCRIPTION"] = agent_description
     if os.environ.get("AGENT_SYSTEM_INSTRUCTION"):

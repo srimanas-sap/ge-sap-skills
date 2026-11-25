@@ -11,9 +11,11 @@ Connects Gemini Enterprise to a private (--no-allow-unauthenticated) Cloud Run
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import time
 from typing import Any, Generator
+from urllib.parse import urlparse
 
 import google.auth.transport.requests
 import google.oauth2.id_token
@@ -28,11 +30,9 @@ from google.adk.tools.mcp_tool.mcp_session_manager import (
 from google.adk.tools.mcp_tool.mcp_toolset import McpToolset
 
 GE_AUTH_ID = os.environ.get("GE_AUTHORIZATION_ID", "sap-enterprise-oauth")
-MCP_SERVER_URL = os.environ.get("SAP_MCP_SERVER_URL", "https://127.0.0.1:8080/mcp/odata")
-CLOUD_RUN_AUDIENCE = os.environ.get(
-    "SAP_MCP_CLOUD_RUN_AUDIENCE",
-    MCP_SERVER_URL.split("/mcp/")[0],
-)
+DEFAULT_MCP_URL = os.environ.get("SAP_MCP_SERVER_URL", "https://127.0.0.1:8080/mcp/odata")
+RAW_MCP_URLS = os.environ.get("SAP_MCP_SERVER_URLS", DEFAULT_MCP_URL)
+EXPLICIT_AUDIENCE = os.environ.get("SAP_MCP_CLOUD_RUN_AUDIENCE", "").strip()
 AGENT_MODEL = os.environ.get("AGENT_MODEL", "gemini-3-flash-preview")
 AGENT_MODEL_LOCATION = os.environ.get("AGENT_MODEL_LOCATION", "global")
 AGENT_NAME = os.environ.get("AGENT_NAME", "sap_enterprise_frontdoor_specialist")
@@ -122,33 +122,71 @@ def _sap_delegated_header_provider(readonly_context: ReadonlyContext) -> dict[st
     return {}
 
 
-def _sap_mcp_client_factory(
-    headers: dict[str, str] | None = None,
-    timeout: httpx.Timeout | None = None,
-    auth: httpx.Auth | None = None,
-) -> httpx.AsyncClient:
-    effective_auth = auth or _CloudRunDualTokenAuth(CLOUD_RUN_AUDIENCE)
-    return create_mcp_http_client(headers=headers, timeout=timeout, auth=effective_auth)
+class _SapMcpClientFactory:
+    """Picklable per-endpoint HTTP client factory for Vertex AI Agent Engine serialization."""
+
+    def __init__(self, audience: str) -> None:
+        self._audience = audience
+
+    def __call__(
+        self,
+        headers: dict[str, str] | None = None,
+        timeout: httpx.Timeout | None = None,
+        auth: httpx.Auth | None = None,
+    ) -> httpx.AsyncClient:
+        effective_auth = auth or _CloudRunDualTokenAuth(self._audience)
+        return create_mcp_http_client(headers=headers, timeout=timeout, auth=effective_auth)
 
 
-sap_odata_toolset = McpToolset(
-    connection_params=StreamableHTTPConnectionParams(
-        url=MCP_SERVER_URL,
-        timeout=MCP_TIMEOUT_S,
-        sse_read_timeout=MCP_SSE_READ_TIMEOUT_S,
-        httpx_client_factory=_sap_mcp_client_factory,
-    ),
-    header_provider=_sap_delegated_header_provider,
-)
+def _parse_mcp_endpoints(raw: str) -> list[tuple[str, str, str]]:
+    """Parse 1..N MCP endpoints into (slug, url, cloud_run_audience) tuples."""
+    entries = [item.strip() for item in raw.split(",") if item.strip()]
+    parsed_items: list[tuple[str, str, str]] = []
+    for idx, entry in enumerate(entries):
+        if "=" in entry and not entry.lower().startswith(("http://", "https://")):
+            raw_slug, url = entry.split("=", 1)
+        else:
+            url = entry
+            raw_slug = url.rstrip("/").rsplit("/", 1)[-1] or f"sap_{idx + 1}"
+        slug = re.sub(r"[^a-zA-Z0-9_]", "_", raw_slug.strip()).strip("_") or f"sap_{idx + 1}"
+        p = urlparse(url.strip())
+        default_aud = f"{p.scheme}://{p.netloc}" if p.scheme and p.netloc else url.split("/mcp/")[0]
+        audience = EXPLICIT_AUDIENCE or default_aud
+        parsed_items.append((slug, url.strip(), audience))
+    return parsed_items
+
+
+def _build_sap_toolsets(raw_urls: str) -> list[McpToolset]:
+    endpoints = _parse_mcp_endpoints(raw_urls)
+    multi = len(endpoints) > 1
+    toolsets: list[McpToolset] = []
+    for slug, url, audience in endpoints:
+        toolsets.append(
+            McpToolset(
+                connection_params=StreamableHTTPConnectionParams(
+                    url=url,
+                    timeout=MCP_TIMEOUT_S,
+                    sse_read_timeout=MCP_SSE_READ_TIMEOUT_S,
+                    httpx_client_factory=_SapMcpClientFactory(audience),
+                ),
+                tool_name_prefix=f"{slug}_" if multi else None,
+                header_provider=_sap_delegated_header_provider,
+            )
+        )
+    return toolsets
+
+
+sap_odata_toolsets = _build_sap_toolsets(RAW_MCP_URLS)
+sap_odata_toolset = sap_odata_toolsets[0]
 
 DEFAULT_SYSTEM_INSTRUCTION = """You are an Enterprise SAP Specialist operating inside Google Cloud Gemini Enterprise.
 Rules:
-1. Always execute SAP OData queries using the logged-in user's delegated authorization via `sap_odata_toolset`.
+1. Always execute SAP OData queries using the logged-in user's delegated authorization via the attached SAP MCP toolsets.
 2. Enforce SAP OData best practices:
    - Pad numeric SAP document, customer, and supplier IDs to 10 characters with leading zeros when required by SAP ALPHA conversion (e.g., '0000001000', '0001000330').
    - Always supply explicit `select` fields and keep `top` <= 25 when listing large SAP entity sets.
    - Use `expand` (e.g., `to_Item`) when header and line items are needed together to avoid N+1 queries.
-3. Combine unstructured enterprise context (contracts, customer emails, PDFs from Google Drive/GCS) and BigQuery analytics with live SAP OData entities.
+3. Combine unstructured enterprise context (contracts, customer emails, PDFs from Google Drive/GCS) and BigQuery analytics with live SAP OData entities across all mounted SAP services.
 4. Respect read-only vs. simulation boundaries: never execute a state-changing ERP document creation without presenting a preflight simulation summary and obtaining explicit human confirmation.
 5. If SAP returns HTTP 401 or 403, report the SAP OAuth (`S_SCOPE`) or `PFCG` authorization boundary (e.g., Sales Org `VKORG` or Company Code `BUKRS`) clearly without exposing raw tokens.
 """
@@ -164,5 +202,6 @@ root_agent = LlmAgent(
     model=Gemini(model=AGENT_MODEL, client_kwargs={"location": AGENT_MODEL_LOCATION}),
     description=AGENT_DESCRIPTION,
     instruction=SYSTEM_INSTRUCTION,
-    tools=[sap_odata_toolset],
+    tools=sap_odata_toolsets,
 )
+
