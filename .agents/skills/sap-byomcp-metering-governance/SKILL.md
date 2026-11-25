@@ -36,11 +36,11 @@ When an enterprise chooses **Bring Your Own MCP (BYO-MCP)** to connect Gemini En
    - Copy [metering_reverse_proxy.py](./examples/metering_reverse_proxy.py) into the customer's MCP container directory so `app` fronts `127.0.0.1:3001..300N` MCP workers on `0.0.0.0:$PORT` and `sap_egress_app` fronts SAP ICM on `127.0.0.1:3000`.
    - Ensure `httpx`, `starlette`, and `uvicorn` are listed in `requirements.txt`.
 2. **Provision Customer GCP Metering Infrastructure**:
-   - Run [provision_customer_metering.sh](./scripts/provision_customer_metering.sh) (`PROJECT_ID=<your-project> ./provision_customer_metering.sh`) to create:
-     1. BigQuery dataset `sap_mcp_governance`
-     2. Cloud Logging → BigQuery partitioned sink (`sap-byomcp-telemetry-sink`, with `--condition=None` IAM compatibility)
-     3. Cloud Monitoring dashboard from [cloud_monitoring_dashboard.json](./resources/cloud_monitoring_dashboard.json)
+   - Run [provision_customer_metering.sh](./scripts/provision_customer_metering.sh) (`PROJECT_ID=<your-project> DATASET=${DATASET:-sap_mcp_governance} SINK_NAME=${SINK_NAME:-sap-byomcp-telemetry-sink} CLOUD_RUN_SERVICE=<optional-service-filter> ./provision_customer_metering.sh`) to create/update:
+     1. BigQuery dataset (`${DATASET}`, location `${BQ_LOCATION:-US}`)
+     2. Cloud Logging → BigQuery partitioned sink (`${SINK_NAME}`, optionally scoped to `${CLOUD_RUN_SERVICE}`, with `--condition=None` IAM compatibility)
+     3. Idempotent Cloud Monitoring dashboard (`${DASHBOARD_DISPLAY_NAME}`) rendered from [cloud_monitoring_dashboard.json](./resources/cloud_monitoring_dashboard.json)
 3. **Create Executive Audit & FinOps Views in BigQuery**:
-   - Once the first MCP call creates `run_googleapis_com_stdout`, replace `YOUR_PROJECT` in [bigquery_metering_schema.sql](./resources/bigquery_metering_schema.sql) and run `bq query --use_legacy_sql=false < bigquery_metering_schema.sql` to create `v_monthly_sap_digital_access_audit`, `v_pfcg_authorization_denials`, and `v_mcp_latency_and_token_finops`.
+   - Once the first MCP call auto-creates `${SINK_TABLE:-run_googleapis_com_stdout}`, re-run [provision_customer_metering.sh](./scripts/provision_customer_metering.sh) (which automatically substitutes `${PROJECT_ID}`, `${DATASET}`, `${SINK_TABLE}`, and `${TELEMETRY_EVENT_TYPE}` in [bigquery_metering_schema.sql](./resources/bigquery_metering_schema.sql)) to create `v_monthly_sap_digital_access_audit`, `v_pfcg_authorization_denials`, and `v_mcp_latency_and_token_finops`.
 4. **Verify Zero-JWT-Leak & Telemetry Delivery**:
    - Invoke `/health` and one read-only MCP tool call, then query Cloud Logging to confirm `sap_byomcp_telemetry` records appear with `caller_hash` populated and **zero** `eyJ...` or `SAP_SESSIONID` tokens present.

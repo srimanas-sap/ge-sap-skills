@@ -7,11 +7,14 @@
 # ==============================================================================
 set -euo pipefail
 
-PROJECT_ID=""
-REGION="us-central1"
-ENGINE_ID=""
-MCP_SERVICE=""
-AGENT_SA=""
+PROJECT_ID="${PROJECT_ID:-}"
+REGION="${REGION:-us-central1}"
+ENGINE_ID="${ENGINE_ID:-}"
+MCP_SERVICE="${MCP_SERVICE:-}"
+AGENT_SA="${AGENT_SA:-}"
+GE_LOCATION="${GE_LOCATION:-global}"
+GE_COLLECTION="${GE_COLLECTION:-default_collection}"
+DE_API_VERSION="${DE_API_VERSION:-v1alpha}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -20,12 +23,14 @@ while [[ $# -gt 0 ]]; do
     --engine-id) ENGINE_ID="$2"; shift 2 ;;
     --mcp-service) MCP_SERVICE="$2"; shift 2 ;;
     --agent-sa) AGENT_SA="$2"; shift 2 ;;
+    --ge-location) GE_LOCATION="$2"; shift 2 ;;
+    --ge-collection) GE_COLLECTION="$2"; shift 2 ;;
     *) echo "Unknown argument: $1" >&2; exit 1 ;;
   esac
 done
 
 if [[ -z "$PROJECT_ID" || -z "$ENGINE_ID" ]]; then
-  echo "Usage: $0 --project <PROJECT_ID> --engine-id <GE_ENGINE_ID> [--region us-central1] [--mcp-service sap-odata-mcp] [--agent-sa sa@proj.iam.gserviceaccount.com]" >&2
+  echo "Usage: $0 --project <PROJECT_ID> --engine-id <GE_ENGINE_ID> [--region us-central1] [--ge-location global] [--ge-collection default_collection] [--mcp-service <CLOUD_RUN_SVC>] [--agent-sa <SA_EMAIL>]" >&2
   exit 1
 fi
 
@@ -93,19 +98,25 @@ else
   echo "ℹ️  [4/5] Skipping Cloud Run MCP IAM audit (--mcp-service not specified, e.g., SAP Joule A2A mode)."
 fi
 
-echo "🔍 [5/5] Verifying Gemini Enterprise Engine '${ENGINE_ID}'..."
+echo "🔍 [5/5] Verifying Gemini Enterprise Engine '${ENGINE_ID}' (location=${GE_LOCATION}, collection=${GE_COLLECTION})..."
 TOKEN="$(gcloud auth print-access-token)"
-ENGINE_URL="https://discoveryengine.googleapis.com/v1alpha/projects/${PROJECT_NUMBER}/locations/global/collections/default_collection/engines/${ENGINE_ID}"
-HTTP_CODE="$(/usr/bin/curl -s -o /tmp/ge_engine_check.json -w '%{http_code}' \
+if [[ "${GE_LOCATION}" == "global" ]]; then
+  DE_HOST="https://discoveryengine.googleapis.com"
+else
+  DE_HOST="https://${GE_LOCATION}-discoveryengine.googleapis.com"
+fi
+ENGINE_URL="${DE_HOST}/${DE_API_VERSION}/projects/${PROJECT_NUMBER}/locations/${GE_LOCATION}/collections/${GE_COLLECTION}/engines/${ENGINE_ID}"
+TMP_ENGINE_RESP="$(mktemp)"
+trap 'rm -f "${TMP_ENGINE_RESP}"' EXIT
+HTTP_CODE="$(/usr/bin/curl -s -o "${TMP_ENGINE_RESP}" -w '%{http_code}' \
   -H "Authorization: Bearer ${TOKEN}" \
   -H "X-Goog-User-Project: ${PROJECT_ID}" \
   "$ENGINE_URL")"
-rm -f /tmp/ge_engine_check.json
 
 if [[ "$HTTP_CODE" == "200" ]]; then
   echo "   ✅ Gemini Enterprise Engine '${ENGINE_ID}' is active and reachable (HTTP 200)."
 else
-  echo "   ⚠️  Discovery Engine returned HTTP ${HTTP_CODE} for engine '${ENGINE_ID}'. Verify engine ID and roles/discoveryengine.admin."
+  echo "   ⚠️  Discovery Engine returned HTTP ${HTTP_CODE} for engine '${ENGINE_ID}'. Verify engine ID, location '${GE_LOCATION}', and roles/discoveryengine.admin."
 fi
 
 echo "🎉 Gemini Enterprise Front-Door preflight complete."

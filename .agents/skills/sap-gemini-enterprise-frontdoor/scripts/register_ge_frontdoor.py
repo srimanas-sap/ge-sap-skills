@@ -59,7 +59,7 @@ def _project_number(project_id: str) -> str:
     )
 
 
-def _read_gsm_secret(project_id: str, secret_name: str) -> str:
+def _read_gsm_secret(project_id: str, secret_name: str, secret_version: str = "latest") -> str:
     """Reads OAuth Client Secret strictly into ephemeral memory from Secret Manager."""
     return (
         subprocess.check_output(
@@ -68,7 +68,7 @@ def _read_gsm_secret(project_id: str, secret_name: str) -> str:
                 "secrets",
                 "versions",
                 "access",
-                "latest",
+                secret_version,
                 f"--secret={secret_name}",
                 f"--project={project_id}",
             ],
@@ -77,6 +77,13 @@ def _read_gsm_secret(project_id: str, secret_name: str) -> str:
         .decode()
         .strip()
     )
+
+
+def _de_api_base(cfg: Dict[str, Any]) -> str:
+    ge_loc = str(cfg.get("ge_location", "global")).strip() or "global"
+    api_ver = str(cfg.get("discovery_engine_api_version", "v1alpha")).strip() or "v1alpha"
+    host = "https://discoveryengine.googleapis.com" if ge_loc == "global" else f"https://{ge_loc}-discoveryengine.googleapis.com"
+    return f"{host}/{api_ver}"
 
 
 def _api_request(method: str, url: str, project_id: str, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
@@ -103,18 +110,21 @@ def ensure_ge_oauth_authorization(cfg: Dict[str, Any], proj_num: str, dry_run: b
     project_id = cfg["project_id"]
     auth_id = cfg["ge_authorization_id"]
     secret_name = cfg["oauth_client_secret_gsm_name"]
-    auth_resource = f"projects/{proj_num}/locations/global/authorizations/{auth_id}"
+    secret_version = str(cfg.get("oauth_client_secret_gsm_version", "latest")).strip() or "latest"
+    ge_loc = str(cfg.get("ge_location", "global")).strip() or "global"
+    api_base = _de_api_base(cfg)
+    auth_resource = f"projects/{proj_num}/locations/{ge_loc}/authorizations/{auth_id}"
 
     if dry_run:
-        log.info("[DRY-RUN] Would read OAuth secret '%s' from Secret Manager in memory.", secret_name)
+        log.info("[DRY-RUN] Would read OAuth secret '%s' (version=%s) from Secret Manager in memory.", secret_name, secret_version)
         log.info("[DRY-RUN] Would create/patch Discovery Engine Authorization: %s", auth_resource)
         return auth_resource
 
-    client_secret = _read_gsm_secret(project_id, secret_name)
+    client_secret = _read_gsm_secret(project_id, secret_name, secret_version)
     try:
         create_url = (
-            f"https://discoveryengine.googleapis.com/v1alpha/projects/{proj_num}"
-            f"/locations/global/authorizations?authorizationId={urllib.parse.quote(auth_id)}"
+            f"{api_base}/projects/{proj_num}"
+            f"/locations/{ge_loc}/authorizations?authorizationId={urllib.parse.quote(auth_id)}"
         )
         auth_uri = cfg["oauth_authorize_url"]
         sep = "&" if "?" in auth_uri else "?"
@@ -141,10 +151,7 @@ def ensure_ge_oauth_authorization(cfg: Dict[str, Any], proj_num: str, dry_run: b
             log.info("✅ Created Discovery Engine OAuth Authorization: %s", auth_resource)
         except RuntimeError as exc:
             if "409" in str(exc) or "ALREADY_EXISTS" in str(exc):
-                patch_url = (
-                    f"https://discoveryengine.googleapis.com/v1alpha/{auth_resource}"
-                    f"?updateMask=serverSideOauth2"
-                )
+                patch_url = f"{api_base}/{auth_resource}?updateMask=serverSideOauth2"
                 _api_request("PATCH", patch_url, project_id, payload)
                 log.info("✅ Updated existing Discovery Engine OAuth Authorization: %s", auth_resource)
             else:
@@ -156,16 +163,21 @@ def ensure_ge_oauth_authorization(cfg: Dict[str, Any], proj_num: str, dry_run: b
 
 
 def upsert_ge_assistant_agent(
-    project_id: str,
+    cfg: Dict[str, Any],
     proj_num: str,
-    engine_id: str,
     display_name: str,
     agent_payload: Dict[str, Any],
     dry_run: bool,
 ) -> str:
+    project_id = cfg["project_id"]
+    engine_id = cfg["gemini_enterprise_engine_id"]
+    ge_loc = str(cfg.get("ge_location", "global")).strip() or "global"
+    ge_col = str(cfg.get("ge_collection", "default_collection")).strip() or "default_collection"
+    ge_asst = str(cfg.get("ge_assistant_id", "default_assistant")).strip() or "default_assistant"
+    api_base = _de_api_base(cfg)
     agents_url = (
-        f"https://discoveryengine.googleapis.com/v1alpha/projects/{proj_num}/locations/global"
-        f"/collections/default_collection/engines/{engine_id}/assistants/default_assistant/agents"
+        f"{api_base}/projects/{proj_num}/locations/{ge_loc}"
+        f"/collections/{ge_col}/engines/{engine_id}/assistants/{ge_asst}/agents"
     )
     if dry_run:
         log.info("[DRY-RUN] Would upsert agent '%s' on %s", display_name, agents_url)
@@ -181,7 +193,7 @@ def upsert_ge_assistant_agent(
     if existing_name:
         res = _api_request(
             "PATCH",
-            f"https://discoveryengine.googleapis.com/v1alpha/{existing_name}",
+            f"{api_base}/{existing_name}",
             project_id,
             agent_payload,
         )
@@ -234,7 +246,7 @@ def run_registration(cfg: Dict[str, Any], dry_run: bool = False) -> None:
             "authorizationConfig": {"toolAuthorizations": [auth_resource]},
             "sharingConfig": {"scope": cfg.get("sharing_scope", "ALL_USERS")},
         }
-        upsert_ge_assistant_agent(project_id, proj_num, engine_id, display_name, payload, dry_run=dry_run)
+        upsert_ge_assistant_agent(cfg, proj_num, display_name, payload, dry_run=dry_run)
 
     elif pattern == "joule_a2a":
         card_url = cfg["joule_agent_card_url"]
@@ -259,7 +271,7 @@ def run_registration(cfg: Dict[str, Any], dry_run: bool = False) -> None:
             "authorizationConfig": {"toolAuthorizations": [auth_resource]},
             "sharingConfig": {"scope": cfg.get("sharing_scope", "ALL_USERS")},
         }
-        upsert_ge_assistant_agent(project_id, proj_num, engine_id, display_name, payload, dry_run=dry_run)
+        upsert_ge_assistant_agent(cfg, proj_num, display_name, payload, dry_run=dry_run)
 
     else:
         raise ValueError(f"Unsupported frontdoor_pattern: {pattern}")

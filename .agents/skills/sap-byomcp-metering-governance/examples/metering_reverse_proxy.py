@@ -42,10 +42,28 @@ AUTH_MODE = os.environ.get("AUTH_MODE", "nobtp").strip().lower()
 MAX_CONCURRENT = min(50, max(1, int(os.environ.get("MAX_CONCURRENT_SAP_CALLS", "10"))))
 ICM_SEMAPHORE = asyncio.Semaphore(MAX_CONCURRENT)
 
-SAP_BASE_URL = os.environ.get("SAP_BASE_URL", "https://sap-s4hana.internal:44300").rstrip("/")
+SAP_BASE_URL = os.environ.get("SAP_BASE_URL", "").strip().rstrip("/")
 SAP_VHOST = os.environ.get("SAP_VHOST", "").strip()
-SAP_CLIENT = os.environ.get("SAP_CLIENT", "100").strip()
+SAP_CLIENT = os.environ.get("SAP_CLIENT", "").strip()
 SAP_CA_CERT_PATH = os.environ.get("SAP_CA_CERT_PATH", "/app/certs/sap_icm_cert.crt").strip()
+TELEMETRY_EVENT_TYPE = os.environ.get("TELEMETRY_EVENT_TYPE", "sap_byomcp_telemetry").strip()
+
+BTP_DEST_TIMEOUT_S = float(os.environ.get("BTP_DEST_TIMEOUT_S", "20.0"))
+MCP_UPSTREAM_TIMEOUT_S = float(os.environ.get("MCP_UPSTREAM_TIMEOUT_S", "30.0"))
+SAP_CONNECT_TIMEOUT_S = float(os.environ.get("SAP_CONNECT_TIMEOUT_S", "8.0"))
+SAP_READ_TIMEOUT_S = float(os.environ.get("SAP_READ_TIMEOUT_S", "30.0"))
+SAP_SCHEMA_TIMEOUT_S = float(os.environ.get("SAP_SCHEMA_TIMEOUT_S", "120.0"))
+SAP_WARMUP_TIMEOUT_S = float(os.environ.get("SAP_WARMUP_TIMEOUT_S", "180.0"))
+LOOPBACK_ALLOWED_HOSTS = tuple(
+    h.strip()
+    for h in os.environ.get("LOOPBACK_ALLOWED_HOSTS", "127.0.0.1,::1,testclient").split(",")
+    if h.strip()
+)
+SAP_ODATA_ROOT_PREFIXES = tuple(
+    p.strip().strip("/") + "/"
+    for p in os.environ.get("SAP_ODATA_ROOT_PREFIXES", "sap/opu/odata,sap/opu/odata4").split(",")
+    if p.strip()
+)
 
 
 def redact(text: Any) -> str:
@@ -75,7 +93,7 @@ _setup_logging()
 
 
 def _parse_routes() -> dict[str, str]:
-    raw = os.environ.get("UPSTREAM_MCP_ROUTES", "sales_order=http://127.0.0.1:3001/mcp")
+    raw = os.environ.get("UPSTREAM_MCP_ROUTES", "odata=http://127.0.0.1:3001/mcp")
     routes: dict[str, str] = {}
     for item in raw.split(","):
         if "=" in item:
@@ -136,7 +154,7 @@ async def _resolve_sap_auth_header(incoming_auth_hdr: str) -> tuple[str, dict[st
     dest_client_id = os.environ["BTP_DEST_CLIENT_ID"]
     dest_client_secret = os.environ["BTP_DEST_CLIENT_SECRET"]
 
-    async with httpx.AsyncClient(follow_redirects=False, timeout=20.0) as client:
+    async with httpx.AsyncClient(follow_redirects=False, timeout=BTP_DEST_TIMEOUT_S) as client:
         tok_resp = await client.post(
             dest_token_url,
             auth=httpx.BasicAuth(dest_client_id, dest_client_secret),
@@ -168,7 +186,8 @@ async def _resolve_sap_auth_header(incoming_auth_hdr: str) -> tuple[str, dict[st
 
 
 def _hash_caller(auth_hdr: str) -> str:
-    salt = os.environ.get("AUDIT_HASH_SALT", "customer-byomcp-salt")
+    default_salt = os.environ.get("K_SERVICE", "sap-byomcp-salt")
+    salt = os.environ.get("AUDIT_HASH_SALT", default_salt)
     return "principal_" + hashlib.sha256(f"{salt}:{auth_hdr}".encode("utf-8")).hexdigest()[:12]
 
 
@@ -205,7 +224,7 @@ def _emit_structured_telemetry(event: dict[str, Any]) -> None:
     """Emit structured JSON to stdout for Cloud Logging -> BigQuery Sink ingestion (0 secrets)."""
     payload = {
         "severity": "WARNING" if event.get("status_code", 200) >= 400 else "INFO",
-        "event_type": "sap_byomcp_telemetry",
+        "event_type": TELEMETRY_EVENT_TYPE,
         **event,
     }
     sys.stdout.write(json.dumps(payload) + "\n")
@@ -286,7 +305,7 @@ async def proxy_mcp(request: Request) -> Response:
 
     t0 = time.perf_counter()
     async with ICM_SEMAPHORE:
-        async with httpx.AsyncClient(follow_redirects=False, timeout=30.0) as client:
+        async with httpx.AsyncClient(follow_redirects=False, timeout=MCP_UPSTREAM_TIMEOUT_S) as client:
             resp = await client.request(
                 method=request.method,
                 url=upstream_url,
@@ -347,8 +366,10 @@ async def _fetch_sap_upstream(
     user_agent: str,
     caller_auth: str,
     is_schema_introspection: bool,
-    read_timeout_s: float = 45.0,
+    read_timeout_s: float = SAP_READ_TIMEOUT_S,
 ) -> tuple[int, bytes, dict[str, str]]:
+    if not SAP_BASE_URL:
+        return 503, b'{"error":"SAP_BASE_URL environment variable is not configured."}', {"content-type": "application/json"}
     if SAP_CLIENT and not any(k.lower() == "sap-client" for k, _ in query_items):
         query_items = [*query_items, ("sap-client", SAP_CLIENT)]
     query_str = urlencode(query_items)
@@ -380,7 +401,7 @@ async def _fetch_sap_upstream(
         )
 
     ssl_ctx = _build_pinned_sap_ssl_context()
-    timeout_cfg = httpx.Timeout(connect=8.0, read=read_timeout_s, write=15.0, pool=10.0)
+    timeout_cfg = httpx.Timeout(connect=SAP_CONNECT_TIMEOUT_S, read=read_timeout_s, write=15.0, pool=10.0)
     async with httpx.AsyncClient(verify=ssl_ctx, follow_redirects=False, timeout=timeout_cfg) as client:
         resp = await client.request(
             method=method,
@@ -405,7 +426,7 @@ async def _internal_ready(_req: Request) -> JSONResponse:
 async def _internal_warmup(request: Request) -> JSONResponse:
     """Pre-warm and cache SAP OData $metadata with extended read timeout before starting odata-mcp."""
     client_host = request.client.host if request.client else ""
-    if client_host not in ("127.0.0.1", "::1", "testclient"):
+    if client_host not in LOOPBACK_ALLOWED_HOSTS:
         return JSONResponse({"error": "Loopback access only."}, status_code=403)
 
     sap_path = (request.query_params.get("path") or "").lstrip("/")
@@ -424,7 +445,7 @@ async def _internal_warmup(request: Request) -> JSONResponse:
             user_agent="sap-byomcp-warmup/1.0",
             caller_auth="",
             is_schema_introspection=True,
-            read_timeout_s=180.0,
+            read_timeout_s=SAP_WARMUP_TIMEOUT_S,
         )
     except Exception as exc:
         elapsed = round(time.perf_counter() - t0, 2)
@@ -444,7 +465,7 @@ async def _internal_warmup(request: Request) -> JSONResponse:
 
 async def _loopback_sap_egress(request: Request) -> Response:
     client_host = request.client.host if request.client else ""
-    if client_host not in ("127.0.0.1", "::1", "testclient"):
+    if client_host not in LOOPBACK_ALLOWED_HOSTS:
         return JSONResponse({"error": "Loopback access only."}, status_code=403)
 
     if READ_ONLY_MODE and request.method.upper() not in ("GET", "HEAD"):
@@ -458,9 +479,12 @@ async def _loopback_sap_egress(request: Request) -> Response:
         cached_body, cached_hdrs = _METADATA_CACHE[clean_path]
         return Response(content=cached_body, status_code=200, headers=cached_hdrs)
 
+    is_service_doc = any(
+        clean_path.startswith(pfx) and "/" not in clean_path[len(pfx):].strip("/")
+        for pfx in SAP_ODATA_ROOT_PREFIXES
+    )
     is_schema_introspection = request.method.upper() == "GET" and (
-        clean_path.endswith("/$metadata")
-        or (clean_path.startswith("sap/opu/odata/") and clean_path.count("/") == 4)
+        clean_path.endswith("/$metadata") or is_service_doc
     )
     q_items = parse_qsl(str(request.url.query), keep_blank_values=True)
 
@@ -473,7 +497,7 @@ async def _loopback_sap_egress(request: Request) -> Response:
             user_agent=request.headers.get("user-agent", "sap-byomcp/1.0"),
             caller_auth=caller_auth,
             is_schema_introspection=is_schema_introspection,
-            read_timeout_s=120.0 if is_schema_introspection else 30.0,
+            read_timeout_s=SAP_SCHEMA_TIMEOUT_S if is_schema_introspection else SAP_READ_TIMEOUT_S,
         )
     except Exception as exc:
         logging.getLogger("uvicorn.error").error(

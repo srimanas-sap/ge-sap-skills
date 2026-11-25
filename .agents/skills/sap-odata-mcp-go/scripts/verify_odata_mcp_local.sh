@@ -29,12 +29,13 @@ async def main() -> None:
     assert ctx.verify_mode == ssl.CERT_REQUIRED
     assert ctx.check_hostname is True
 
+    first_slug = next(iter(mrp.UPSTREAM_ROUTES.keys()))
     transport = httpx.ASGITransport(app=mrp.app)
     async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
         r_health = await client.get("/health")
         assert r_health.status_code == 200 and r_health.json()["zero_jwt_leak"] is True
 
-        r_unauth = await client.post("/mcp/sales_order", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+        r_unauth = await client.post(f"/mcp/{first_slug}", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
         assert r_unauth.status_code == 401
 
         fake_jwt = "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ0ZXN0In0.sig123456"
@@ -43,16 +44,16 @@ async def main() -> None:
         sys.stdout = buf
         try:
             r_mut = await client.post(
-                "/mcp/sales_order",
+                f"/mcp/{first_slug}",
                 headers={"Authorization": f"Bearer {fake_jwt}"},
-                json={"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "odata", "arguments": {"action": "create", "target": "A_SalesOrder"}}},
+                json={"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "odata", "arguments": {"action": "create", "target": "SampleEntitySet"}}},
             )
         finally:
             sys.stdout = orig
         assert r_mut.status_code == 403
         assert "eyJ" not in buf.getvalue()
         assert json.loads(buf.getvalue().strip())["policy_decision"] == "BLOCKED_READ_ONLY_MODE"
-    print("✅ Local ASGI smoke tests passed (/health=200, unauth=401, mutation=403, TLS CERT_REQUIRED, 0% JWT leak).")
+    print(f"✅ Local ASGI smoke tests passed on /mcp/{first_slug} (/health=200, unauth=401, mutation=403, TLS CERT_REQUIRED, 0% JWT leak).")
 
 asyncio.run(main())
 PY

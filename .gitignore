@@ -6,7 +6,8 @@
 frontdoor_config.json
 .env
 .env.*
-sap-odata-go-sandbox/
+*-sandbox/
+deployments/
 __pycache__/
 *.pyc
 .venv/

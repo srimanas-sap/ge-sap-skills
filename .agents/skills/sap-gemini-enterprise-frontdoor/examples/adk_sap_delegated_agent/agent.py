@@ -28,16 +28,17 @@ from google.adk.tools.mcp_tool.mcp_session_manager import (
 from google.adk.tools.mcp_tool.mcp_toolset import McpToolset
 
 GE_AUTH_ID = os.environ.get("GE_AUTHORIZATION_ID", "sap-enterprise-oauth")
-MCP_SERVER_URL = os.environ.get(
-    "SAP_MCP_SERVER_URL",
-    "https://sap-odata-mcp-example.us-central1.run.app/mcp/sales_order",
-)
+MCP_SERVER_URL = os.environ.get("SAP_MCP_SERVER_URL", "https://127.0.0.1:8080/mcp/odata")
 CLOUD_RUN_AUDIENCE = os.environ.get(
     "SAP_MCP_CLOUD_RUN_AUDIENCE",
     MCP_SERVER_URL.split("/mcp/")[0],
 )
 AGENT_MODEL = os.environ.get("AGENT_MODEL", "gemini-3-flash-preview")
 AGENT_MODEL_LOCATION = os.environ.get("AGENT_MODEL_LOCATION", "global")
+AGENT_NAME = os.environ.get("AGENT_NAME", "sap_enterprise_frontdoor_specialist")
+MCP_TIMEOUT_S = float(os.environ.get("SAP_MCP_TIMEOUT_S", "45.0"))
+MCP_SSE_READ_TIMEOUT_S = float(os.environ.get("SAP_MCP_SSE_READ_TIMEOUT_S", "120.0"))
+ID_TOKEN_TTL_S = float(os.environ.get("SAP_ID_TOKEN_TTL_S", "3000.0"))
 
 
 class _CloudRunDualTokenAuth(httpx.Auth):
@@ -62,7 +63,7 @@ class _CloudRunDualTokenAuth(httpx.Auth):
                 .strip()
             )
         self._cached_token = tok
-        self._expires_at = now + 3000.0
+        self._expires_at = now + ID_TOKEN_TTL_S
         return tok
 
     def auth_flow(self, request: httpx.Request) -> Generator[httpx.Request, httpx.Response, None]:
@@ -133,18 +134,18 @@ def _sap_mcp_client_factory(
 sap_odata_toolset = McpToolset(
     connection_params=StreamableHTTPConnectionParams(
         url=MCP_SERVER_URL,
-        timeout=45.0,
-        sse_read_timeout=120.0,
+        timeout=MCP_TIMEOUT_S,
+        sse_read_timeout=MCP_SSE_READ_TIMEOUT_S,
         httpx_client_factory=_sap_mcp_client_factory,
     ),
     header_provider=_sap_delegated_header_provider,
 )
 
-SYSTEM_INSTRUCTION = """You are an Enterprise SAP S/4HANA Specialist operating inside Google Cloud Gemini Enterprise.
+DEFAULT_SYSTEM_INSTRUCTION = """You are an Enterprise SAP Specialist operating inside Google Cloud Gemini Enterprise.
 Rules:
 1. Always execute SAP OData queries using the logged-in user's delegated authorization via `sap_odata_toolset`.
 2. Enforce SAP OData best practices:
-   - Pad numeric SAP SalesOrder, Customer, and Supplier IDs to 10 characters with leading zeros (e.g., '0000005160', '0001000330').
+   - Pad numeric SAP document, customer, and supplier IDs to 10 characters with leading zeros when required by SAP ALPHA conversion (e.g., '0000001000', '0001000330').
    - Always supply explicit `select` fields and keep `top` <= 25 when listing large SAP entity sets.
    - Use `expand` (e.g., `to_Item`) when header and line items are needed together to avoid N+1 queries.
 3. Combine unstructured enterprise context (contracts, customer emails, PDFs from Google Drive/GCS) and BigQuery analytics with live SAP OData entities.
@@ -152,13 +153,16 @@ Rules:
 5. If SAP returns HTTP 401 or 403, report the SAP OAuth (`S_SCOPE`) or `PFCG` authorization boundary (e.g., Sales Org `VKORG` or Company Code `BUKRS`) clearly without exposing raw tokens.
 """
 
+SYSTEM_INSTRUCTION = os.environ.get("AGENT_SYSTEM_INSTRUCTION", DEFAULT_SYSTEM_INSTRUCTION)
+AGENT_DESCRIPTION = os.environ.get(
+    "AGENT_DESCRIPTION",
+    "Executes live, user-authorized SAP OData workflows alongside unstructured enterprise documents and BigQuery analytics inside Gemini Enterprise.",
+)
+
 root_agent = LlmAgent(
-    name="sap_enterprise_frontdoor_specialist",
+    name=AGENT_NAME,
     model=Gemini(model=AGENT_MODEL, client_kwargs={"location": AGENT_MODEL_LOCATION}),
-    description=(
-        "Executes live, user-authorized SAP S/4HANA OData workflows alongside unstructured "
-        "enterprise documents and BigQuery analytics inside Gemini Enterprise."
-    ),
+    description=AGENT_DESCRIPTION,
     instruction=SYSTEM_INSTRUCTION,
     tools=[sap_odata_toolset],
 )
