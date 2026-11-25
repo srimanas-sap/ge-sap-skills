@@ -5,6 +5,14 @@
 
 ---
 
+## Step 0: Identify Required SAP OData APIs for Your Business Use Case (`sap-usecase-api-advisor`)
+
+Don't know which SAP technical OData services (`API_*` or `Z*`) your business scenario needs? Open this repository in **Google Antigravity** and describe your industry use case in plain English (for example, *"Automotive Vehicle Recall traceability"* or *"AP/AR Duplicate Invoice detection & 3-way match"*):
+1. **`sap-usecase-api-advisor`** maps your scenario against its industry catalog ([sap_usecase_api_catalog.md](../.agents/skills/sap-usecase-api-advisor/references/sap_usecase_api_catalog.md)) across **Automotive/Manufacturing, Finance (`AP/AR/R2R`), Retail/CPG, Pharma/Chemicals, Utilities/Asset Management, High Tech**, and **SAP ECC 6.0**.
+2. It generates a ready-to-share **`SAP_BASIS_HANDOFF.md`** checklist containing the exact `/n/IWFND/MAINT_SERVICE` technical names, `ZAPI_*` OAuth scopes, and `PFCG` authorization objects for your SAP Basis team—and can run a complete **offline dry-run scaffold** while Basis completes activation.
+
+---
+
 ## Choose Your Integration Path
 
 | Path | When to Use | SAP BTP Required? | Identity & Principal Propagation | Runtime Used |

@@ -4,9 +4,11 @@
 *.key
 *.token
 frontdoor_config.json
+SAP_BASIS_HANDOFF*.md
 .env
 .env.*
 *-sandbox/
+*-dryrun/
 deployments/
 __pycache__/
 *.pyc
