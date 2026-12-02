@@ -27,6 +27,11 @@ Before running scripts, confirm which of the three Gemini Enterprise registratio
 | **Pattern A: Direct Custom MCP Connector** (`direct_custom_mcp`) | Gemini Enterprise App $\rightarrow$ Cloud Run (`odata_mcp_go` + Metering Proxy) $\rightarrow$ SAP | Zero Python agent maintenance for quick POCs where Gemini Enterprise's native planner calls MCP directly (requires Private Agent Gateway or Cloud Run IAM allowance since `custom_mcp` sends a single `Authorization` header). |
 | **Pattern C: Federated SAP Joule Agent** (`joule_a2a`) | Gemini Enterprise App $\rightarrow$ Open `A2A` (`/.well-known/agent.json`) $\rightarrow$ SAP Joule (BTP) $\rightarrow$ SAP | Customer already licensed SAP Joule and wants Gemini Enterprise as the cross-enterprise front door orchestrating Workspace + BigQuery + Joule. |
 
+Also confirm the customer's **Autonomy Mode (`AUTONOMY_MODE`)** (pass to both the Cloud Run proxy and ADK agent):
+- **`read_only`** *(Default Day-1 CISO Pilot)*: `PFCG ACTVT=03` only, `$0` Digital Access.
+- **`hitl_crud`** *(Governed CRUD)*: Per-service `ACTVT=01/02` (`DELETE` blocked by default) + mandatory Simulate $\rightarrow$ Confirm (`HTTP 409` HMAC preflight token).
+- **`autonomous_crud`** *(Autonomous ERP Agent)*: Auto-commits verified CRUD within `AUTONOMOUS_MAX_AMOUNT`, escalates above threshold or `DELETE` to HITL, and enforces prompt-injection screening + Digital Access metering.
+
 ---
 
 ## 2. Non-Negotiable Security & Principal Propagation Guardrails
@@ -75,3 +80,15 @@ Copy [resources/frontdoor_config.example.json](./resources/frontdoor_config.exam
 
 ### Step 4: Unify Structured SAP + Unstructured Enterprise Context
 Confirm that unstructured data stores (Google Drive, Gmail, GCS contract buckets, SharePoint, BigQuery Cortex views) are attached to the **same** Gemini Enterprise App (`engine_id`), then run a cross-source verification prompt (see [references/ge_discovery_engine_reference.md](./references/ge_discovery_engine_reference.md)).
+
+---
+
+## 4. Output & Communication Rules (Keep Chat Concise)
+
+When this skill runs (solo or chained with `sap-odata-mcp-go` and `sap-byomcp-metering-governance`), **do NOT dump long technical walls of text into chat**:
+1. **Use a crisp 3-part chat summary (~20–25 lines max)**:
+   - **Recommended SAP APIs, Pattern & Autonomy Mode** (compact table showing `ACTVT` `03` vs. `01`/`02` per service + chosen GE Front-Door pattern A/B/C and `AUTONOMY_MODE`).
+   - **Verification Status** (1-line `PASS/FAIL` line + clickable links to `SAP_BASIS_HANDOFF.md` and `VALIDATION_REPORT.md`).
+   - **Your 3 Next Actions** (1. Send `SAP_BASIS_HANDOFF.md` to Basis $\rightarrow$ 2. Store secrets & run deploy script $\rightarrow$ 3. Run `register_ge_frontdoor.py` to go live in Gemini Enterprise).
+2. **Put deep verification telemetry in `VALIDATION_REPORT.md`**: Save `cloudpickle` byte sizes, ASGI test traces, IAM JSON, and file trees inside `VALIDATION_REPORT.md` instead of pasting them into chat unless the user asks for details.
+3. **Tailor tone to user familiarity**: If the user indicates they are new to SAP APIs or Gemini Enterprise, explain next steps in plain English and offer *"Ask me if you'd like to inspect any generated script or test log."*

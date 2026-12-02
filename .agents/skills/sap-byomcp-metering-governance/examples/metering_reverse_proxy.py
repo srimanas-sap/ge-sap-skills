@@ -1,8 +1,11 @@
 """
-Customer-Owned Zero-JWT-Leak Governance, Auth & Metering Reverse Proxy (metering_reverse_proxy.py)
+Customer-Owned Zero-JWT-Leak Governance, Autonomy, Auth & Metering Reverse Proxy (metering_reverse_proxy.py)
 Fronts local 127.0.0.1:3001..300N MCP workers (e.g., oisee/odata_mcp_go) on Cloud Run 0.0.0.0:8080:
 - Enforces Zero-JWT-Leak redaction across all logs & errors
-- Enforces READ_ONLY_MODE=true mutation blocking & SAP ICM concurrency backpressure
+- Enforces 3 Autonomy Modes (`read_only`, `hitl_crud`, `autonomous_crud`) & SAP ICM concurrency backpressure
+- Enforces per-service SoD CRUD method matrices (`SERVICE_PERMISSIONS_MAP`, DELETE blocked by default)
+- Screens mutating payloads for indirect prompt-injection / bank-hijack patterns
+- Enforces stateless HMAC HITL preflight confirmation (`X-HITL-Preflight-Token`) & thresholds (`AUTONOMOUS_MAX_AMOUNT`)
 - Supports both Path 1 (AUTH_MODE=nobtp) OAuth pass-through and Path 2 (AUTH_MODE=btp_pp)
   in-memory SAP BTP Destination Service OAuth2SAMLBearerAssertion exchange
 - Provides a loopback-only (127.0.0.1:3000) strict-TLS SAP ICM & $metadata warmup bridge
@@ -14,10 +17,12 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import hmac
 import json
 import logging
 import os
 import re
+import secrets
 import ssl
 import sys
 import time
@@ -37,8 +42,52 @@ _REDACT_PATTERNS = [
     (re.compile(r"(?i)(SAP_SESSIONID[^\s=;:]*|MYSAPSSO2)\s*=\s*[^\s;\"']+"), r"\1=[REDACTED_COOKIE]"),
 ]
 
-READ_ONLY_MODE = os.environ.get("READ_ONLY_MODE", "true").strip().lower() != "false"
+_INJECTION_PATTERNS = [
+    re.compile(r"(?i)ignore\s+(all\s+)?(previous|prior|above)\s+instructions"),
+    re.compile(r"(?i)system\s*prompt|override\s+policy|bypass\s+(approval|hitl|sox)"),
+    re.compile(r"(?i)(change|update|reroute)\s+(vendor\s+)?(bank|iban|routing)\s+(account|details)"),
+    re.compile(r"(?i)<\s*script\b|javascript:|eval\("),
+]
+
+_AMOUNT_FIELD_KEYS = {
+    "netamount",
+    "totalnetamount",
+    "invoicegrossamount",
+    "grossamount",
+    "amountintransactioncurrency",
+    "documentamount",
+    "amount",
+}
+
+
+def _resolve_autonomy_mode() -> str:
+    explicit = os.environ.get("AUTONOMY_MODE", "").strip().lower()
+    if explicit in ("read_only", "hitl_crud", "autonomous_crud"):
+        return explicit
+    legacy_ro = os.environ.get("READ_ONLY_MODE", "true").strip().lower() != "false"
+    return "read_only" if legacy_ro else "hitl_crud"
+
+
+def _parse_permissions_map() -> dict[str, set[str]]:
+    raw = os.environ.get("SERVICE_PERMISSIONS_MAP", "").strip()
+    perms: dict[str, set[str]] = {}
+    if not raw:
+        return perms
+    for item in raw.split(";"):
+        if "=" in item:
+            slug, verbs_csv = item.split("=", 1)
+            verbs = {v.strip().lower() for v in verbs_csv.split(",") if v.strip()}
+            perms[slug.strip()] = verbs
+    return perms
+
+
+AUTONOMY_MODE = _resolve_autonomy_mode()
+READ_ONLY_MODE = AUTONOMY_MODE == "read_only"
 AUTH_MODE = os.environ.get("AUTH_MODE", "nobtp").strip().lower()
+AUTONOMOUS_MAX_AMOUNT = float(os.environ.get("AUTONOMOUS_MAX_AMOUNT", "5000.0"))
+HITL_TTL_SECONDS = int(os.environ.get("HITL_TTL_SECONDS", "600"))
+_EPHEMERAL_HITL_KEY = secrets.token_hex(32)
+SERVICE_PERMISSIONS = _parse_permissions_map()
 MAX_CONCURRENT = min(50, max(1, int(os.environ.get("MAX_CONCURRENT_SAP_CALLS", "10"))))
 ICM_SEMAPHORE = asyncio.Semaphore(MAX_CONCURRENT)
 
@@ -191,11 +240,82 @@ def _hash_caller(auth_hdr: str) -> str:
     return "principal_" + hashlib.sha256(f"{salt}:{auth_hdr}".encode("utf-8")).hexdigest()[:12]
 
 
-def _classify_mcp_call(service_slug: str, rpc_body: dict[str, Any]) -> tuple[str, str, str, bool]:
-    """Return (mcp_method, tool_name, digital_access_category, is_mutating)."""
+def _hmac_key() -> bytes:
+    return (os.environ.get("HITL_SIGNING_SECRET") or _EPHEMERAL_HITL_KEY).encode("utf-8")
+
+
+def _payload_digest(rpc_body: dict[str, Any]) -> str:
+    params = rpc_body.get("params") or {}
+    canonical = json.dumps(params, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+
+
+def issue_preflight_token(caller_ref: str, slug: str, rpc_body: dict[str, Any], now: int | None = None) -> str:
+    ts = int(now if now is not None else time.time())
+    digest = _payload_digest(rpc_body)
+    msg = f"{caller_ref}:{slug}:{digest}:{ts}".encode("utf-8")
+    sig = hmac.new(_hmac_key(), msg, hashlib.sha256).hexdigest()[:24]
+    return f"{ts}.{sig}"
+
+
+def verify_preflight_token(token: str, caller_ref: str, slug: str, rpc_body: dict[str, Any]) -> bool:
+    if not token or "." not in token:
+        return False
+    ts_str, provided_sig = token.split(".", 1)
+    if not ts_str.isdigit():
+        return False
+    ts = int(ts_str)
+    if abs(int(time.time()) - ts) > HITL_TTL_SECONDS:
+        return False
+    expected = issue_preflight_token(caller_ref, slug, rpc_body, now=ts).split(".", 1)[1]
+    return hmac.compare_digest(expected, provided_sig)
+
+
+def scan_prompt_injection(obj: Any) -> str | None:
+    """Recursively inspect untrusted mutating arguments for prompt-injection or bank-hijack patterns."""
+    if isinstance(obj, str):
+        for pat in _INJECTION_PATTERNS:
+            if pat.search(obj):
+                return pat.pattern
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            hit = scan_prompt_injection(v)
+            if hit:
+                return hit
+    elif isinstance(obj, list):
+        for item in obj:
+            hit = scan_prompt_injection(item)
+            if hit:
+                return hit
+    return None
+
+
+def extract_monetary_amount(obj: Any) -> float | None:
+    """Extract the highest monetary amount from SAP OData payload fields for threshold checks."""
+    found: list[float] = []
+
+    def _walk(node: Any) -> None:
+        if isinstance(node, dict):
+            for k, v in node.items():
+                if str(k).lower() in _AMOUNT_FIELD_KEYS:
+                    try:
+                        found.append(abs(float(v)))
+                    except (TypeError, ValueError):
+                        pass
+                _walk(v)
+        elif isinstance(node, list):
+            for item in node:
+                _walk(item)
+
+    _walk(obj)
+    return max(found) if found else None
+
+
+def _classify_mcp_call(service_slug: str, rpc_body: dict[str, Any]) -> tuple[str, str, str, str, bool]:
+    """Return (mcp_method, tool_name, crud_verb, digital_access_category, is_mutating)."""
     mcp_method = str(rpc_body.get("method") or "unknown")
     if mcp_method != "tools/call":
-        return mcp_method, "", "MCP_CONTROL_PLANE", False
+        return mcp_method, "", "control", "MCP_CONTROL_PLANE", False
 
     params = rpc_body.get("params") or {}
     tool_name = str(params.get("name") or "")
@@ -210,14 +330,28 @@ def _classify_mcp_call(service_slug: str, rpc_body: dict[str, Any]) -> tuple[str
         or "simulation" in str(args.get("target") or "").lower()
     )
     if is_sim:
-        return mcp_method, tool_name, "FREE_SIMULATION", False
+        return mcp_method, tool_name, "simulate", "FREE_SIMULATION", False
 
     if action in ("create", "post") or t_lower.startswith("create_"):
-        return mcp_method, tool_name, "BILLABLE_DOCUMENT_CREATE", True
-    if action in ("update", "patch", "put", "delete", "call") or t_lower.startswith(("update_", "delete_")):
-        return mcp_method, tool_name, "FREE_MODIFICATION", True
+        return mcp_method, tool_name, "create", "BILLABLE_DOCUMENT_CREATE", True
+    if action == "delete" or t_lower.startswith("delete_"):
+        return mcp_method, tool_name, "delete", "FREE_MODIFICATION", True
+    if action in ("update", "patch", "put") or t_lower.startswith("update_"):
+        return mcp_method, tool_name, "update", "FREE_MODIFICATION", True
+    if action == "call" or t_lower.startswith("call_"):
+        return mcp_method, tool_name, "call", "FREE_MODIFICATION", True
 
-    return mcp_method, tool_name, "FREE_READ", False
+    return mcp_method, tool_name, "read", "FREE_READ", False
+
+
+def _verb_permitted_for_service(slug: str, verb: str) -> bool:
+    if verb in ("control", "read", "simulate"):
+        return True
+    if SERVICE_PERMISSIONS:
+        allowed = SERVICE_PERMISSIONS.get(slug, {"read"})
+        return verb in allowed
+    # Default safe matrix when SERVICE_PERMISSIONS_MAP is omitted: DELETE stays disabled unless opted in
+    return verb in ("create", "update", "call")
 
 
 def _emit_structured_telemetry(event: dict[str, Any]) -> None:
@@ -225,6 +359,7 @@ def _emit_structured_telemetry(event: dict[str, Any]) -> None:
     payload = {
         "severity": "WARNING" if event.get("status_code", 200) >= 400 else "INFO",
         "event_type": TELEMETRY_EVENT_TYPE,
+        "autonomy_mode": AUTONOMY_MODE,
         **event,
     }
     sys.stdout.write(json.dumps(payload) + "\n")
@@ -235,7 +370,9 @@ async def healthz(_req: Request) -> JSONResponse:
     return JSONResponse({
         "status": "healthy",
         "auth_mode": AUTH_MODE,
+        "autonomy_mode": AUTONOMY_MODE,
         "read_only_mode": READ_ONLY_MODE,
+        "autonomous_max_amount": AUTONOMOUS_MAX_AMOUNT,
         "zero_jwt_leak": True,
         "mounted_services": sorted(UPSTREAM_ROUTES.keys()),
     })
@@ -258,26 +395,122 @@ async def proxy_mcp(request: Request) -> Response:
     except Exception:
         rpc_json = {}
 
-    mcp_method, tool_name, da_category, is_mutating = _classify_mcp_call(slug, rpc_json)
+    mcp_method, tool_name, crud_verb, da_category, is_mutating = _classify_mcp_call(slug, rpc_json)
+    policy_decision = "ALLOWED"
 
-    if READ_ONLY_MODE and is_mutating:
-        _emit_structured_telemetry({
-            "caller_hash": caller_ref,
-            "service_slug": slug,
-            "mcp_method": mcp_method,
-            "tool_name": tool_name,
-            "digital_access_category": "BLOCKED_MUTATION",
-            "billable_items": 0,
-            "status_code": 403,
-            "latency_ms": 0.1,
-            "response_bytes": 0,
-            "estimated_llm_tokens": 0,
-            "policy_decision": "BLOCKED_READ_ONLY_MODE",
-        })
-        return JSONResponse(
-            {"error": "Write/mutation blocked because READ_ONLY_MODE=true is enforced."},
-            status_code=403,
+    if is_mutating:
+        # Gate 1: Global read_only mode
+        if AUTONOMY_MODE == "read_only":
+            _emit_structured_telemetry({
+                "caller_hash": caller_ref,
+                "service_slug": slug,
+                "mcp_method": mcp_method,
+                "tool_name": tool_name,
+                "crud_verb": crud_verb,
+                "digital_access_category": "BLOCKED_MUTATION",
+                "billable_items": 0,
+                "status_code": 403,
+                "latency_ms": 0.1,
+                "response_bytes": 0,
+                "estimated_llm_tokens": 0,
+                "policy_decision": "BLOCKED_READ_ONLY_MODE",
+            })
+            return JSONResponse(
+                {"error": "Write/mutation blocked because AUTONOMY_MODE=read_only is enforced."},
+                status_code=403,
+            )
+
+        # Gate 2: Per-service SoD verb matrix (DELETE blocked unless explicitly granted)
+        if not _verb_permitted_for_service(slug, crud_verb):
+            _emit_structured_telemetry({
+                "caller_hash": caller_ref,
+                "service_slug": slug,
+                "mcp_method": mcp_method,
+                "tool_name": tool_name,
+                "crud_verb": crud_verb,
+                "digital_access_category": "BLOCKED_MUTATION",
+                "billable_items": 0,
+                "status_code": 403,
+                "latency_ms": 0.1,
+                "response_bytes": 0,
+                "estimated_llm_tokens": 0,
+                "policy_decision": "BLOCKED_SOD_METHOD",
+            })
+            return JSONResponse(
+                {"error": f"CRUD verb '{crud_verb}' is not permitted on service '/mcp/{slug}' by SoD policy."},
+                status_code=403,
+            )
+
+        # Gate 3: Indirect prompt-injection / bank-hijack screen on untrusted inputs
+        injection_hit = scan_prompt_injection((rpc_json.get("params") or {}).get("arguments"))
+        if injection_hit:
+            _emit_structured_telemetry({
+                "caller_hash": caller_ref,
+                "service_slug": slug,
+                "mcp_method": mcp_method,
+                "tool_name": tool_name,
+                "crud_verb": crud_verb,
+                "digital_access_category": "BLOCKED_MUTATION",
+                "billable_items": 0,
+                "status_code": 403,
+                "latency_ms": 0.1,
+                "response_bytes": 0,
+                "estimated_llm_tokens": 0,
+                "policy_decision": "BLOCKED_PROMPT_INJECTION",
+            })
+            return JSONResponse(
+                {"error": "Mutating payload blocked by Indirect Prompt-Injection Shield."},
+                status_code=403,
+            )
+
+        # Gate 4: HITL Confirmation vs. Autonomous Policy Threshold
+        hitl_token = (request.headers.get("x-hitl-preflight-token") or "").strip()
+        amount = extract_monetary_amount((rpc_json.get("params") or {}).get("arguments"))
+        auto_eligible = (
+            AUTONOMY_MODE == "autonomous_crud"
+            and crud_verb != "delete"
+            and amount is not None
+            and amount <= AUTONOMOUS_MAX_AMOUNT
         )
+
+        if auto_eligible:
+            policy_decision = "ALLOWED_AUTONOMOUS_THRESHOLD"
+        elif verify_preflight_token(hitl_token, caller_ref, slug, rpc_json):
+            policy_decision = "ALLOWED_HITL_CONFIRMED"
+        else:
+            preflight_tok = issue_preflight_token(caller_ref, slug, rpc_json)
+            _emit_structured_telemetry({
+                "caller_hash": caller_ref,
+                "service_slug": slug,
+                "mcp_method": mcp_method,
+                "tool_name": tool_name,
+                "crud_verb": crud_verb,
+                "digital_access_category": "PREFLIGHT_CONFIRMATION_REQUIRED",
+                "billable_items": 0,
+                "status_code": 409,
+                "latency_ms": 0.1,
+                "response_bytes": 0,
+                "estimated_llm_tokens": 0,
+                "policy_decision": "HITL_CONFIRMATION_REQUIRED",
+            })
+            return JSONResponse(
+                {
+                    "status": "confirmation_required",
+                    "autonomy_mode": AUTONOMY_MODE,
+                    "service_slug": slug,
+                    "crud_verb": crud_verb,
+                    "detected_amount": amount,
+                    "autonomous_max_amount": AUTONOMOUS_MAX_AMOUNT,
+                    "digital_access_category": da_category,
+                    "preflight_token": preflight_tok,
+                    "message": (
+                        "Human confirmation required before committing SAP ERP mutation. "
+                        "Present payload & Digital Access impact to the user, then retry with header "
+                        "'X-HITL-Preflight-Token'."
+                    ),
+                },
+                status_code=409,
+            )
 
     sap_auth_hdr = auth_hdr
     extra_sap_headers: dict[str, str] = {}
@@ -316,7 +549,6 @@ async def proxy_mcp(request: Request) -> Response:
     latency_ms = round((time.perf_counter() - t0) * 1000.0, 1)
     resp_content = resp.content
     effective_status = resp.status_code
-    policy_decision = "ALLOWED"
 
     # Reconstruct valid JSON-RPC error if upstream odata_mcp_go v1.0.0 drops >=400 error frame
     if resp.status_code == 200 and len(resp_content) == 0 and mcp_method == "tools/call":
@@ -340,6 +572,7 @@ async def proxy_mcp(request: Request) -> Response:
         "service_slug": slug,
         "mcp_method": mcp_method,
         "tool_name": tool_name,
+        "crud_verb": crud_verb,
         "digital_access_category": da_category,
         "billable_items": billable,
         "status_code": effective_status,
@@ -367,6 +600,8 @@ async def _fetch_sap_upstream(
     caller_auth: str,
     is_schema_introspection: bool,
     read_timeout_s: float = SAP_READ_TIMEOUT_S,
+    body_bytes: bytes | None = None,
+    extra_headers: dict[str, str] | None = None,
 ) -> tuple[int, bytes, dict[str, str]]:
     if not SAP_BASE_URL:
         return 503, b'{"error":"SAP_BASE_URL environment variable is not configured."}', {"content-type": "application/json"}
@@ -380,6 +615,8 @@ async def _fetch_sap_upstream(
         "Accept": accept_hdr,
         "User-Agent": user_agent,
     }
+    if extra_headers:
+        headers.update(extra_headers)
     extensions: dict[str, Any] = {}
     if SAP_VHOST and parsed_base.scheme == "https":
         port_suffix = f":{parsed_base.port}" if parsed_base.port else ""
@@ -407,13 +644,18 @@ async def _fetch_sap_upstream(
             method=method,
             url=target_url,
             headers=headers,
+            content=body_bytes if body_bytes else None,
             auth=req_auth,
             extensions=extensions,
         )
 
-    # Strip Set-Cookie so SAP_SESSIONID/MYSAPSSO2 are never cached across stateless MCP requests
+    # Strip Set-Cookie in read_only mode so SAP_SESSIONID/MYSAPSSO2 are never cached across stateless MCP requests;
+    # forward x-csrf-token only when CRUD writes are explicitly enabled (still scrubbed from all logs by ZeroLeakFilter).
     safe_headers: dict[str, str] = {}
-    for hdr in ("content-type", "dataserviceversion", "odata-version", "etag", "sap-metadata-last-modified"):
+    allowed_resp_hdrs = ["content-type", "dataserviceversion", "odata-version", "etag", "sap-metadata-last-modified"]
+    if not READ_ONLY_MODE:
+        allowed_resp_hdrs.append("x-csrf-token")
+    for hdr in allowed_resp_hdrs:
         if resp.headers.get(hdr):
             safe_headers[hdr] = resp.headers[hdr]
     return resp.status_code, resp.content, safe_headers
@@ -487,6 +729,12 @@ async def _loopback_sap_egress(request: Request) -> Response:
         clean_path.endswith("/$metadata") or is_service_doc
     )
     q_items = parse_qsl(str(request.url.query), keep_blank_values=True)
+    req_body = await request.body() if request.method.upper() not in ("GET", "HEAD") else None
+    extra_req_hdrs: dict[str, str] = {}
+    if not READ_ONLY_MODE:
+        for hdr in ("content-type", "if-match", "x-csrf-token", "x-requested-with"):
+            if request.headers.get(hdr):
+                extra_req_hdrs[hdr] = request.headers[hdr]
 
     try:
         status, body, safe_headers = await _fetch_sap_upstream(
@@ -498,6 +746,8 @@ async def _loopback_sap_egress(request: Request) -> Response:
             caller_auth=caller_auth,
             is_schema_introspection=is_schema_introspection,
             read_timeout_s=SAP_SCHEMA_TIMEOUT_S if is_schema_introspection else SAP_READ_TIMEOUT_S,
+            body_bytes=req_body,
+            extra_headers=extra_req_hdrs or None,
         )
     except Exception as exc:
         logging.getLogger("uvicorn.error").error(

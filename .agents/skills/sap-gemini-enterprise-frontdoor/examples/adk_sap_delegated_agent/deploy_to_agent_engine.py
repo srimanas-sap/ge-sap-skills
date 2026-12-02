@@ -64,6 +64,8 @@ def main() -> None:
     agent_name = os.environ.get("AGENT_NAME", "sap_enterprise_frontdoor_specialist")
     display_name = os.environ.get("AGENT_DISPLAY_NAME") or file_cfg.get("agent_display_name", "SAP Enterprise Specialist")
     agent_description = os.environ.get("AGENT_DESCRIPTION") or file_cfg.get("agent_description", "")
+    autonomy_mode = os.environ.get("AUTONOMY_MODE", "read_only").strip().lower()
+    autonomous_max_amount = os.environ.get("AUTONOMOUS_MAX_AMOUNT", "5000").strip()
     enable_memory_bank = os.environ.get("ENABLE_MEMORY_BANK", "true").strip().lower() != "false"
     vertex_api_version = os.environ.get("VERTEX_API_VERSION", "v1beta1")
 
@@ -75,6 +77,8 @@ def main() -> None:
     os.environ["AGENT_MODEL"] = agent_model
     os.environ["AGENT_MODEL_LOCATION"] = agent_model_location
     os.environ["AGENT_NAME"] = agent_name
+    os.environ["AUTONOMY_MODE"] = autonomy_mode
+    os.environ["AUTONOMOUS_MAX_AMOUNT"] = autonomous_max_amount
     if agent_description:
         os.environ["AGENT_DESCRIPTION"] = agent_description
 
@@ -97,6 +101,8 @@ def main() -> None:
         "AGENT_MODEL": agent_model,
         "AGENT_MODEL_LOCATION": agent_model_location,
         "AGENT_NAME": agent_name,
+        "AUTONOMY_MODE": autonomy_mode,
+        "AUTONOMOUS_MAX_AMOUNT": autonomous_max_amount,
         "GOOGLE_CLOUD_AGENT_ENGINE_ENABLE_TELEMETRY": os.environ.get("ENABLE_TELEMETRY", "true"),
     }
     if mcp_audience:
