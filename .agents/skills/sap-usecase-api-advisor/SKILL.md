@@ -40,22 +40,30 @@ Keep questions brief and jargon-free:
 
 ---
 
-### Step 3: Generate the Shareable SAP Basis Handoff Checklist
-Populate [resources/sap_basis_handoff_template.md](./resources/sap_basis_handoff_template.md) and write `SAP_BASIS_HANDOFF.md` in the user's target folder (gitignored by default) so the user can hand a single, self-contained checklist to their SAP Basis & Security administrator covering:
-- Exact `/n/IWFND/MAINT_SERVICE` (v2) / `/n/IWFND/V4_ADMIN` (v4) services to activate with **Enable OAuth for Service**
-- Exact `ZAPI_*` OAuth scopes and `/nPFCG` role authorizations (`S_SCOPE` + `ACTVT = 03` Display + org levels)
-- Path 1 (`/nSOAUTH2` + `/nSTRUST`) or Path 2 (SAP BTP `XSUAA` + `Destination` + Cloud Connector `CERTRULE`) setup steps
+### Step 3: Generate the Shareable SAP Basis Handoff Checklist — Then **STOP & WAIT FOR APPROVAL**
+1. Populate [resources/sap_basis_handoff_template.md](./resources/sap_basis_handoff_template.md) and write `SAP_BASIS_HANDOFF.md` in an isolated target folder (e.g., `<usecase>-sandbox/SAP_BASIS_HANDOFF.md`, gitignored by default) so the user can hand a single, self-contained checklist to their SAP Basis & Security administrator covering:
+   - Exact `/n/IWFND/MAINT_SERVICE` (v2) / `/n/IWFND/V4_ADMIN` (v4) services to activate with **Enable OAuth for Service**
+   - Exact `ZAPI_*` OAuth scopes and `/nPFCG` role authorizations (`S_SCOPE` + `ACTVT = 03` Display + org levels)
+   - Path 1 (`/nSOAUTH2` + `/nSTRUST`) or Path 2 (SAP BTP `XSUAA` + `Destination` + Cloud Connector `CERTRULE`) setup steps
+2. **MANDATORY STOP GATE (Do NOT Auto-Scaffold Skills 1–3)**:
+   - **STOP HERE by default** after presenting the SAP API Blueprint table and link to `SAP_BASIS_HANDOFF.md`.
+   - Do **not** generate `Dockerfile`, `entrypoint.sh`, `metering_reverse_proxy.py`, `hints.json`, `agent.py`, or `frontdoor_config.json`, and do **not** chain into `sap-odata-mcp-go`, `sap-byomcp-metering-governance`, or `sap-gemini-enterprise-frontdoor` until the user reviews the API list and explicitly confirms how to proceed (unless the user explicitly wrote *"skip the review pause and scaffold immediately"*).
+   - End your Step 3 reply cleanly by asking which option the user wants next:
+     1. **Pause here** — review/adjust the SAP APIs or send `SAP_BASIS_HANDOFF.md` to SAP Basis first.
+     2. **Run an offline dry-run scaffold** — build `<usecase>-sandbox/` and validate Read-Only gating, Zero-JWT-Leak, and Gemini Enterprise registration locally without live SAP.
+     3. **Proceed to live deployment** — deploy to private Cloud Run, provision BigQuery metering/monitoring, and publish into Gemini Enterprise (if Basis is already complete).
 
 ---
 
-### Step 4: Execute Dry-Run Scaffolding OR Proceed to Live Deployment
+### Step 4: Execute Offline Dry-Run Scaffolding OR Live Deployment *(Only After User Confirms)*
 
-- **If User Chose Dry-Run Mode (Testing a New Use Case Without Live SAP Yet)**:
-  1. Create an isolated `<usecase>-sandbox/` directory (auto-ignored by `.gitignore`).
-  2. Scaffold the complete multi-API deployment for the recommended SAP services using **`sap-odata-mcp-go`**, **`sap-byomcp-metering-governance`**, and **`sap-gemini-enterprise-frontdoor`**:
-     - `ODATA_SERVICES_MAP` pre-wired with all recommended SAP OData paths
+- **If User Confirms Offline Dry-Run Mode (Testing Before Live SAP)**:
+  1. Reuse `<usecase>-sandbox/` (auto-ignored by `.gitignore`).
+  2. Scaffold the complete multi-API deployment for the confirmed SAP services using **`sap-odata-mcp-go`**, **`sap-byomcp-metering-governance`**, and **`sap-gemini-enterprise-frontdoor`**:
+     - `ODATA_SERVICES_MAP` pre-wired with all confirmed SAP OData paths
      - Use-case-specific `hints.json` (key-padding rules, `$expand` navigation properties, mandatory `$filter` keys for those exact SAP tables)
      - Domain-tailored `agent.py` (`AGENT_SYSTEM_INSTRUCTION` & multi-API `SAP_MCP_SERVER_URLS` with automatic `<slug>_` tool prefixes) and `frontdoor_config.json` (with all required `oauth_scopes` and `mcp_paths`)
-  3. Run **`verify_odata_mcp_local.sh`** and **`register_ge_frontdoor.py --config frontdoor_config.json --dry-run`** (plus `python3 -m py_compile` / `cloudpickle` multi-toolset verification) to prove the entire multi-API SAP agent architecture passes static security, TLS pinning, read-only governance, Zero-JWT-Leak, and Gemini Enterprise registration checks end-to-end!
-- **If SAP Basis Prerequisites Are Already Active (Live Mode)**:
-  - Hand the generated `ODATA_SERVICES_MAP`, `hints.json`, `oauth_scopes`, and `AGENT_SYSTEM_INSTRUCTION` directly into **`sap-odata-mcp-go`** $\rightarrow$ **`sap-byomcp-metering-governance`** $\rightarrow$ **`sap-gemini-enterprise-frontdoor`** for live Cloud Run + Gemini Enterprise deployment.
+  3. Run **`verify_odata_mcp_local.sh`** and **`register_ge_frontdoor.py --config frontdoor_config.json --dry-run`** (plus `python3 -m py_compile` / `cloudpickle` multi-toolset verification) and write detailed outputs to `VALIDATION_REPORT.md`.
+- **If User Confirms Live Deployment (SAP Basis Prerequisites Complete)**:
+  - Hand the confirmed `ODATA_SERVICES_MAP`, `hints.json`, `oauth_scopes`, and `AGENT_SYSTEM_INSTRUCTION` directly into **`sap-odata-mcp-go`** $\rightarrow$ **`sap-byomcp-metering-governance`** $\rightarrow$ **`sap-gemini-enterprise-frontdoor`** for live Cloud Run + BigQuery metering + Gemini Enterprise deployment.
+

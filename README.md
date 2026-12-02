@@ -29,14 +29,33 @@ Customer-owned **Antigravity Skills** and step-by-step OAuth 2.0 configuration g
 
 ---
 
-## Quickstart in Google Antigravity
+## Quickstart in Google Antigravity (4 Simple Steps)
 
-1. **Clone this repository** and open it in **Google Antigravity**.
-2. **Step 0 — Discover Required SAP APIs (or Run an Offline Dry-Run)** by prompting Antigravity:
-   > *"I want to build an agent for Vehicle Recall in Manufacturing (or Duplicate Invoice Processing in AP/AR) on SAP S/4HANA. Advise which SAP OData APIs and scopes are needed, generate the SAP Basis handoff checklist, and run a local dry-run scaffold."*
-3. **Complete SAP Basis Prerequisites**: Hand the generated `SAP_BASIS_HANDOFF.md` + [docs/GE_SAP_3_PATH_STEP_BY_STEP_GUIDE.md](./docs/GE_SAP_3_PATH_STEP_BY_STEP_GUIDE.md) (**Path 1: Without SAP BTP** or **Path 2: With SAP BTP**) to your SAP Basis/Security admin to activate the recommended APIs and store the OAuth secret in Google Secret Manager.
-4. **Deploy Private SAP MCP + Metering & Publish into Gemini Enterprise**:
-   > *"Deploy our scaffolded read-only SAP MCP stack to private Cloud Run in project `<YOUR_GCP_PROJECT>` (`<YOUR_REGION>`), provision BigQuery metering, and publish it into Gemini Enterprise App `<YOUR_GE_APP_ID>` using Secret Manager secret `<YOUR_OAUTH_SECRET>`."*
+1. **Clone & Open in Google Antigravity** *(no install required — Antigravity loads `.agents/skills/` and `GEMINI.md` automatically)*:
+   ```bash
+   git clone https://github.com/srimanas-sap/ge-sap-skills.git
+   ```
+2. **Step 1 — Discover SAP APIs & Generate the Basis Checklist *(Stops Here for Review)***:
+   Prompt Antigravity in plain English:
+   > *"I want to build a Gemini Enterprise agent for Duplicate Invoice Processing (or Vehicle Recall) on SAP S/4HANA (Direct No-BTP mode). Recommend the SAP OData APIs and scopes I need and generate `SAP_BASIS_HANDOFF.md`."*
+   - Antigravity recommends the exact SAP OData APIs, writes `SAP_BASIS_HANDOFF.md`, and **stops** so you can review the API scope or send the checklist to SAP Basis before any code is scaffolded.
+3. **Step 2 *(Optional)* — Run an Offline Dry-Run Before SAP Basis Finishes**:
+   Once you approve the API list, reply:
+   > *"Approved — run the offline dry-run scaffold and validate Read-Only gating, Zero-JWT-Leak, and Gemini Enterprise config locally."*
+4. **Step 3 — Complete SAP Basis Prerequisites**:
+   Share `SAP_BASIS_HANDOFF.md` + [docs/GE_SAP_3_PATH_STEP_BY_STEP_GUIDE.md](./docs/GE_SAP_3_PATH_STEP_BY_STEP_GUIDE.md) (**Path 1: Direct No-BTP `SOAUTH2`** or **Path 2: SAP BTP Principal Propagation**) with your SAP Basis/Security admin so they activate the services and store the OAuth secret in Google Secret Manager.
+5. **Step 4 — Deploy Private SAP MCP + Turn On Gating, Metering & Monitoring + Go Live**:
+   Prompt Antigravity:
+   > *"Deploy our scaffolded SAP MCP stack to private Cloud Run in project `<YOUR_GCP_PROJECT>` (`<YOUR_REGION>`) with Read-Only gating ON (`READ_ONLY_MODE=true`), run `provision_customer_metering.sh` for BigQuery SAP Digital Access metering & the Cloud Monitoring dashboard, and publish into Gemini Enterprise App `<YOUR_GE_APP_ID>` using Secret Manager secret `<YOUR_OAUTH_SECRET>`."*
+
+---
+
+## Built-In Gating, Metering & Monitoring (Zero Extra Code)
+
+- **Gating (Safety Switches)**: Enforces `READ_ONLY_MODE=true` + `--read-only` (blocks all SAP writes with `403` on Day 1), `--no-allow-unauthenticated` private Cloud Run, `MAX_CONCURRENT_SAP_CALLS=10` ICM backpressure, per-user SAP `PFCG` (`sy-uname`), and `Zero-JWT-Leak` log redaction. Flip to Phase 2 writes only when ready (`READ_ONLY_MODE=false` + HITL approval).
+- **Metering (BigQuery FinOps & SAP Licensing)**: `provision_customer_metering.sh` creates `sap_mcp_governance` with executive SQL views separating **`$0 FREE_READ` / `FREE_SIMULATION`** from **`BILLABLE_DOCUMENT_CREATE`**, plus `v_pfcg_authorization_denials` (`401`/`403`) and `v_mcp_latency_and_token_finops`.
+- **Monitoring (Live Cockpit)**: Automatically provisions a **Cloud Monitoring Dashboard** tracking `2xx` vs. `401`/`403` `PFCG` blocks and p50/p95 SAP latency.
+
 
 ---
 
