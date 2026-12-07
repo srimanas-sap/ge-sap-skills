@@ -1080,9 +1080,9 @@ function renderStep4() {
       </div>
       ${
         serverCapabilities.available && !serverCapabilities.readonly_hosting
-          ? `<button type="button" id="btn-gcp-autodiscover" class="btn btn-tonal" ${gcpDiscovery.loading ? 'disabled' : ''}>
+          ? `<button type="button" id="btn-gcp-autodiscover" class="btn btn-tonal" title="Convenience only — skip if starting on a blank Day-0 GCP project" ${gcpDiscovery.loading ? 'disabled' : ''}>
                <span class="material-symbols-outlined">auto_fix_high</span>
-               <span>${gcpDiscovery.loading ? 'Detecting from gcloud...' : 'Auto-Detect from gcloud'}</span>
+               <span>${gcpDiscovery.loading ? 'Detecting from gcloud...' : 'Optional: Auto-Fill from gcloud'}</span>
              </button>`
           : ''
       }
@@ -1094,8 +1094,8 @@ function renderStep4() {
              <span class="material-symbols-outlined">key_off</span>
              <div>
                <strong>gcloud session expired (${esc(gcpDiscovery.account)}):</strong> Pre-filled Project <code>${esc(gcpDiscovery.project_id)}</code>,
-               but could not list VPCs, Secret Manager secrets, or Gemini Enterprise Apps.<br>
-               Run <code>gcloud auth login</code> in your terminal, then click <strong>Auto-Detect from gcloud</strong> again.
+               but could not list existing VPCs, secrets, or Gemini Enterprise Apps.<br>
+               You can type values directly below (auto-fill is strictly optional), or run <code>gcloud auth login</code> in your terminal and click <strong>Optional: Auto-Fill from gcloud</strong> again.
              </div>
            </div>`
         : ''
@@ -1182,12 +1182,24 @@ function renderStep4() {
     <section class="m3-card">
       <div class="m3-card-header">
         <div class="m3-card-title"><span class="step-sub-badge">4C</span>Google Cloud &amp; Gemini Enterprise Targets</div>
+        <span class="pill-tag green">Day-0 Blank-Project Ready</span>
+      </div>
+
+      <div class="info-banner blue">
+        <span class="material-symbols-outlined">rocket_launch</span>
+        <div>
+          <strong>Zero Prior GCP Setup Required:</strong> <code>deploy_commands.sh</code> automatically enables all required APIs,
+          creates dedicated least-privilege Cloud Run &amp; Agent Engine Service Accounts + Secret IAM, creates the GCS staging bucket,
+          and provisions BigQuery + Cloud Monitoring. Only 2 one-time GCP prerequisites exist: <strong>(1)</strong> create your Gemini Enterprise App
+          in <em>Cloud Console → AI Applications → Apps</em>, and <strong>(2)</strong> store your SAP/OAuth passwords in Secret Manager using the CLI commands above.
+        </div>
       </div>
 
       <div class="grid-3">
         <div class="field">
           <label>GCP Project ID<span class="req-star">*</span></label>
           <input type="text" class="mono" data-bind="gcp.project_id" value="${esc(state.gcp.project_id)}" placeholder="e.g. my-sap-gcp-project">
+          <span class="field-hint">Auto-suggests Day-0 bucket &amp; SA names below.</span>
         </div>
         <div class="field">
           <label>GCP Region<span class="req-star">*</span></label>
@@ -1204,10 +1216,12 @@ function renderStep4() {
         <div class="field">
           <label>Gemini Enterprise Engine (App) ID<span class="req-star">*</span></label>
           <input type="text" class="mono" list="dl-ge-engines" data-bind="gcp.gemini_enterprise_engine_id" value="${esc(state.gcp.gemini_enterprise_engine_id)}" placeholder="e.g. ge-sap-enterprise-app">
+          <span class="field-hint">Create once in Cloud Console → AI Applications → Apps.</span>
         </div>
         <div class="field">
           <label>Discovery Engine Authorization ID<span class="req-star">*</span></label>
           <input type="text" class="mono" data-bind="gcp.ge_authorization_id" value="${esc(state.gcp.ge_authorization_id)}" placeholder="sap-enterprise-oauth">
+          <span class="field-hint">Auto-created by <code>register_ge_frontdoor.py</code>.</span>
         </div>
         <div class="field">
           <label>Agent Display Name</label>
@@ -1223,12 +1237,14 @@ function renderStep4() {
                  <div class="field">
                    <label>Cloud Run Service Name</label>
                    <input type="text" class="mono" data-bind="gcp.cloud_run_service" value="${esc(state.gcp.cloud_run_service)}" placeholder="sap-odata-mcp">
+                   <span class="field-hint">Deployed with dedicated least-privilege runtime SA.</span>
                  </div>
                  ${
                    opt.id === 'nobtp'
                      ? `<div class="field">
                           <label>Direct VPC Network<span class="req-star">*</span></label>
-                          <input type="text" class="mono" list="dl-vpcs" data-bind="gcp.vpc_network" value="${esc(state.gcp.vpc_network)}" placeholder="Select or type VPC reaching SAP">
+                          <input type="text" class="mono" list="dl-vpcs" data-bind="gcp.vpc_network" value="${esc(state.gcp.vpc_network)}" placeholder="e.g. default or sap-vpc">
+                          <span class="field-hint">VPC with private routing to SAP ICM.</span>
                         </div>
                         <div class="field">
                           <label>VPC Subnet (Optional)</label>
@@ -1239,10 +1255,12 @@ function renderStep4() {
                  <div class="field">
                    <label>BigQuery Metering Dataset</label>
                    <input type="text" class="mono" data-bind="metering.bq_dataset" value="${esc(state.metering.bq_dataset)}" placeholder="sap_mcp_governance">
+                   <span class="field-hint">Auto-created by <code>deploy_commands.sh</code> if missing.</span>
                  </div>
                  <div class="field">
                    <label>Cloud Logging Sink Name</label>
                    <input type="text" class="mono" data-bind="metering.sink_name" value="${esc(state.metering.sink_name)}" placeholder="sap-byomcp-telemetry-sink">
+                   <span class="field-hint">Auto-created by <code>deploy_commands.sh</code> if missing.</span>
                  </div>
                  <div class="field">
                    <label>BigQuery Location</label>
@@ -1261,10 +1279,12 @@ function renderStep4() {
                  <div class="field">
                    <label>GCS Staging Bucket<span class="req-star">*</span></label>
                    <input type="text" class="mono" list="dl-buckets" data-bind="gcp.staging_bucket" value="${esc(state.gcp.staging_bucket)}" placeholder="gs://<project>-adk-staging">
+                   <span class="field-hint">Auto-created by <code>deploy_commands.sh</code> if it does not exist yet.</span>
                  </div>
                  <div class="field">
                    <label>Agent Engine Service Account<span class="req-star">*</span></label>
                    <input type="text" class="mono" list="dl-service-accounts" data-bind="gcp.agent_engine_sa" value="${esc(state.gcp.agent_engine_sa)}" placeholder="agent-engine-sa@<project>.iam.gserviceaccount.com">
+                   <span class="field-hint">Auto-created with least-privilege IAM if it does not exist yet.</span>
                  </div>
                  <div class="field">
                    <label>Gemini Model (Global Endpoint)</label>
@@ -1799,7 +1819,25 @@ function attachStageEvents() {
     const evt = input.tagName === 'SELECT' ? 'change' : 'input';
     input.addEventListener(evt, (e) => {
       const [section, key] = input.dataset.bind.split('.');
-      state[section][key] = e.target.value.trim();
+      const prevVal = state[section][key];
+      const nextVal = e.target.value.trim();
+      state[section][key] = nextVal;
+
+      // Day-0 blank-project ergonomics: auto-suggest bucket & Agent Engine SA from Project ID
+      if (section === 'gcp' && key === 'project_id' && nextVal) {
+        const prevDefaultBucket = prevVal ? `gs://${prevVal}-adk-staging` : '';
+        const prevDefaultSa = prevVal ? `agent-engine-sa@${prevVal}.iam.gserviceaccount.com` : '';
+        if (!state.gcp.staging_bucket || state.gcp.staging_bucket === prevDefaultBucket) {
+          state.gcp.staging_bucket = `gs://${nextVal}-adk-staging`;
+          const bktInput = stage.querySelector('[data-bind="gcp.staging_bucket"]');
+          if (bktInput) bktInput.value = state.gcp.staging_bucket;
+        }
+        if (!state.gcp.agent_engine_sa || state.gcp.agent_engine_sa === prevDefaultSa) {
+          state.gcp.agent_engine_sa = `agent-engine-sa@${nextVal}.iam.gserviceaccount.com`;
+          const saInput = stage.querySelector('[data-bind="gcp.agent_engine_sa"]');
+          if (saInput) saInput.value = state.gcp.agent_engine_sa;
+        }
+      }
       updateTopBarAndRail();
     });
     if (input.tagName !== 'SELECT') {

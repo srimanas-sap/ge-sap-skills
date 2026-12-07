@@ -363,18 +363,59 @@ def render_deploy_commands(params: dict[str, Any], target_dir_name: str) -> str:
     vpc = gcp.get("vpc_network") or "<VPC_NETWORK>"
     subnet = gcp.get("vpc_subnet") or ""
     agent_sa = gcp.get("agent_engine_sa") or f"agent-engine-sa@{proj}.iam.gserviceaccount.com"
-    staging_bucket = gcp.get("staging_bucket") or f"gs://{proj}-adk-staging"
+    raw_bucket = (gcp.get("staging_bucket") or f"gs://{proj}-adk-staging").strip()
+    staging_bucket = raw_bucket if raw_bucket.startswith("gs://") else f"gs://{raw_bucket}"
     autonomy_mode = autonomy.get("mode", "read_only")
     max_amt = str(autonomy.get("autonomous_max_amount", 5000))
     odata_map = _build_odata_services_map(apis)
     perms_map = _build_permissions_map(apis, autonomy_mode)
 
+    fd_pattern = "joule_a2a" if opt == "joule_a2a" else (gcp.get("frontdoor_pattern") or "adk_agent_engine")
+    runtime_sa_name = f"{sanitize_slug(cr_svc, 'sap-mcp')[:24]}-sa"
+    runtime_sa = f"{runtime_sa_name}@{proj}.iam.gserviceaccount.com"
+    agent_sa_short = agent_sa.split("@", 1)[0] if "@" in agent_sa else "agent-engine-sa"
+
+    required_secrets = [auth.get("oauth_client_secret_gsm_name") or "sap-oauth-client-secret"]
+    mounted_secrets: list[str] = []
+    if opt in ("nobtp", "btp_pp"):
+        meta_sec = auth.get("sap_metadata_password_gsm_secret") or "sap-metadata-password"
+        required_secrets.append(meta_sec)
+        mounted_secrets.append(meta_sec)
+    if opt == "btp_pp":
+        btp_sec = auth.get("btp_dest_client_secret_gsm_name") or "sap-btp-dest-secret"
+        required_secrets.append(btp_sec)
+        mounted_secrets.append(btp_sec)
+    if autonomy.get("hitl_signing_secret_gsm_name"):
+        required_secrets.append(autonomy["hitl_signing_secret_gsm_name"])
+        mounted_secrets.append(autonomy["hitl_signing_secret_gsm_name"])
+
+    apis_to_enable = [
+        "cloudresourcemanager.googleapis.com",
+        "serviceusage.googleapis.com",
+        "iam.googleapis.com",
+        "discoveryengine.googleapis.com",
+        "secretmanager.googleapis.com",
+    ]
+    if opt in ("nobtp", "btp_pp"):
+        apis_to_enable.extend([
+            "run.googleapis.com",
+            "cloudbuild.googleapis.com",
+            "artifactregistry.googleapis.com",
+            "bigquery.googleapis.com",
+            "logging.googleapis.com",
+            "monitoring.googleapis.com",
+        ])
+    if opt == "nobtp":
+        apis_to_enable.append("compute.googleapis.com")
+    if fd_pattern == "adk_agent_engine":
+        apis_to_enable.extend(["aiplatform.googleapis.com", "storage.googleapis.com"])
+
     lines = [
         "#!/usr/bin/env bash",
         "set -euo pipefail",
         "",
-        f"# Parameter-Driven Deployment Script ({opt} | autonomy={autonomy_mode})",
-        f"# Generated from {target_dir_name}/install_params.json — zero plaintext secrets embedded.",
+        f"# Parameter-Driven Day-0 Deployment Script ({opt} | frontdoor={fd_pattern} | autonomy={autonomy_mode})",
+        f"# Generated from {target_dir_name}/install_params.json — zero prior GCP setup assumed & zero plaintext secrets.",
         "",
         f'export PROJECT_ID="{proj}"',
         f'export REGION="{region}"',
@@ -382,14 +423,93 @@ def render_deploy_commands(params: dict[str, Any], target_dir_name: str) -> str:
         f'export ENGINE_ID="{engine_id}"',
         f'export AUTONOMY_MODE="{autonomy_mode}"',
         f'export AUTONOMOUS_MAX_AMOUNT="{max_amt}"',
+        f'export AGENT_ENGINE_SA="{agent_sa}"',
+        f'export STAGING_BUCKET="{staging_bucket}"',
         "",
-        "# Step 0: Local Security & Governance Validation",
+        "# Step 00: Verify Active gcloud Auth Session (Day-0 friendly fail-fast)",
+        'if ! gcloud auth print-access-token >/dev/null 2>&1; then',
+        '  echo "❌ No active gcloud login session found. Run: gcloud auth login" >&2',
+        '  exit 1',
+        'fi',
+        'export PROJECT_NUMBER="$(gcloud projects describe "${PROJECT_ID}" --format="value(projectNumber)")"',
+        'export DE_SERVICE_AGENT="service-${PROJECT_NUMBER}@gcp-sa-discoveryengine.iam.gserviceaccount.com"',
+        "",
+        "# Step 0A: Enable Required Google Cloud APIs (Idempotent — safe on blank Day-0 projects)",
+        'echo "🔧 [0A] Enabling required Google Cloud APIs on ${PROJECT_ID}..."',
+        f'gcloud services enable {" ".join(dict.fromkeys(apis_to_enable))} --project="${{PROJECT_ID}}"',
+        'gcloud beta services identity create --service=discoveryengine.googleapis.com --project="${PROJECT_ID}" >/dev/null 2>&1 || true',
+        "",
+        "# Step 0B: Verify Required Secret Manager Secrets Exist Before Deploying",
+        'echo "🔐 [0B] Verifying Secret Manager secrets exist (never hardcoded)..."',
+        "MISSING_SECRETS=0",
+        f'for sec in {" ".join(shlex.quote(s) for s in dict.fromkeys(required_secrets))}; do',
+        '  if ! gcloud secrets describe "${sec}" --project="${PROJECT_ID}" >/dev/null 2>&1; then',
+        '    echo "  ❌ Missing Secret Manager secret: ${sec}" >&2',
+        '    echo "     Create it first: printf \'%s\' \'<SECRET_VALUE>\' | gcloud secrets create ${sec} --data-file=- --project=${PROJECT_ID}" >&2',
+        '    MISSING_SECRETS=1',
+        '  fi',
+        'done',
+        'if [[ "${MISSING_SECRETS}" -ne 0 ]]; then',
+        '  echo "Aborting before build — create the missing Secret Manager secret(s) above and re-run." >&2',
+        '  exit 1',
+        'fi',
+        "",
     ]
 
+    if fd_pattern == "adk_agent_engine":
+        lines.extend([
+            "# Step 0C: Ensure Dedicated Agent Engine Service Account, IAM & GCS Staging Bucket Exist",
+            'echo "🪪 [0C] Ensuring Agent Engine Service Account & GCS Staging Bucket exist..."',
+            'if ! gcloud iam service-accounts describe "${AGENT_ENGINE_SA}" --project="${PROJECT_ID}" >/dev/null 2>&1; then',
+            f'  gcloud iam service-accounts create "{agent_sa_short}" \\',
+            '    --display-name="Gemini Enterprise SAP ADK Agent SA" \\',
+            '    --project="${PROJECT_ID}"',
+            '  sleep 5',
+            'fi',
+            'for role in roles/aiplatform.user roles/logging.logWriter roles/monitoring.metricWriter; do',
+            '  gcloud projects add-iam-policy-binding "${PROJECT_ID}" \\',
+            '    --member="serviceAccount:${AGENT_ENGINE_SA}" \\',
+            '    --role="${role}" --condition=None --quiet >/dev/null',
+            'done',
+            'gcloud projects add-iam-policy-binding "${PROJECT_ID}" \\',
+            '  --member="serviceAccount:${DE_SERVICE_AGENT}" \\',
+            '  --role="roles/aiplatform.user" --condition=None --quiet >/dev/null || true',
+            'if ! gcloud storage buckets describe "${STAGING_BUCKET}" --project="${PROJECT_ID}" >/dev/null 2>&1; then',
+            '  gcloud storage buckets create "${STAGING_BUCKET}" \\',
+            '    --project="${PROJECT_ID}" \\',
+            '    --location="${REGION}" \\',
+            '    --uniform-bucket-level-access',
+            'fi',
+            'gcloud storage buckets add-iam-policy-binding "${STAGING_BUCKET}" \\',
+            '  --member="serviceAccount:${AGENT_ENGINE_SA}" \\',
+            '  --role="roles/storage.objectViewer" --quiet >/dev/null || true',
+            "",
+        ])
+
     if opt in ("nobtp", "btp_pp"):
-        lines.append('bash ../.agents/skills/sap-odata-mcp-go/scripts/verify_odata_mcp_local.sh')
-        lines.append("")
-        lines.append("# Step 1: Build & Deploy Private Cloud Run BYO-MCP + Autonomy & Metering Proxy")
+        lines.extend([
+            "# Step 0D: Ensure Dedicated Least-Privilege Cloud Run Runtime SA Holds Secret Accessor",
+            f'export RUNTIME_SA="{runtime_sa}"',
+            'echo "🛡️ [0D] Ensuring dedicated Cloud Run Runtime SA (${RUNTIME_SA}) & Secret IAM..."',
+            'if ! gcloud iam service-accounts describe "${RUNTIME_SA}" --project="${PROJECT_ID}" >/dev/null 2>&1; then',
+            f'  gcloud iam service-accounts create "{runtime_sa_name}" \\',
+            '    --display-name="SAP BYO-MCP Cloud Run Runtime SA" \\',
+            '    --project="${PROJECT_ID}"',
+            '  sleep 5',
+            'fi',
+            f'for sec in {" ".join(shlex.quote(s) for s in dict.fromkeys(mounted_secrets))}; do',
+            '  gcloud secrets add-iam-policy-binding "${sec}" \\',
+            '    --project="${PROJECT_ID}" \\',
+            '    --member="serviceAccount:${RUNTIME_SA}" \\',
+            '    --role="roles/secretmanager.secretAccessor" \\',
+            '    --quiet >/dev/null',
+            'done',
+            "",
+            "# Step 0E: Local Security, Autonomy Gate & Zero-JWT-Leak Validation",
+            'bash ../.agents/skills/sap-odata-mcp-go/scripts/verify_odata_mcp_local.sh',
+            "",
+            "# Step 1: Build & Deploy Private Cloud Run BYO-MCP + Autonomy & Metering Proxy",
+        ])
 
         env_pairs = [
             f"AUTH_MODE={opt}",
@@ -434,6 +554,7 @@ def render_deploy_commands(params: dict[str, Any], target_dir_name: str) -> str:
             '  --source . \\',
             '  --project="${PROJECT_ID}" \\',
             '  --region="${REGION}" \\',
+            '  --service-account="${RUNTIME_SA}" \\',
             '  --no-allow-unauthenticated \\',
             '  --min-instances=1 \\',
             f'  --set-env-vars={shlex.quote(env_arg)} \\',
@@ -461,14 +582,27 @@ def render_deploy_commands(params: dict[str, Any], target_dir_name: str) -> str:
             f'export CLOUD_RUN_URL="$(gcloud run services describe "{cr_svc}" --project="${{PROJECT_ID}}" --region="${{REGION}}" --format="value(status.url)")"',
             'python3 -c \'import json, os, pathlib; p = pathlib.Path("frontdoor_config.json"); c = json.loads(p.read_text()); c["mcp_cloud_run_url"] = os.environ["CLOUD_RUN_URL"]; p.write_text(json.dumps(c, indent=2) + "\\n")\'',
             "",
-            "# Grant Private Cloud Run IAM strictly to Agent Engine SA (0% allUsers)",
-            f'gcloud run services add-iam-policy-binding "{cr_svc}" \\',
-            f'  --member="serviceAccount:{agent_sa}" \\',
-            '  --role="roles/run.invoker" \\',
-            '  --region="${REGION}" \\',
-            '  --project="${PROJECT_ID}"',
-            "",
         ])
+        if fd_pattern == "adk_agent_engine":
+            lines.extend([
+                "# Grant Private Cloud Run IAM strictly to Agent Engine SA (0% allUsers)",
+                f'gcloud run services add-iam-policy-binding "{cr_svc}" \\',
+                '  --member="serviceAccount:${AGENT_ENGINE_SA}" \\',
+                '  --role="roles/run.invoker" \\',
+                '  --region="${REGION}" \\',
+                '  --project="${PROJECT_ID}"',
+                "",
+            ])
+        else:
+            lines.extend([
+                "# Grant Private Cloud Run IAM strictly to Discovery Engine Service Agent (Pattern A, 0% allUsers)",
+                f'gcloud run services add-iam-policy-binding "{cr_svc}" \\',
+                '  --member="serviceAccount:${DE_SERVICE_AGENT}" \\',
+                '  --role="roles/run.invoker" \\',
+                '  --region="${REGION}" \\',
+                '  --project="${PROJECT_ID}"',
+                "",
+            ])
 
     # Preflight
     lines.append("# Step 3: Gemini Enterprise Front-Door Preflight")
@@ -481,27 +615,38 @@ def render_deploy_commands(params: dict[str, Any], target_dir_name: str) -> str:
     ]
     if opt in ("nobtp", "btp_pp"):
         preflight_cmd.append(f'  --mcp-service "{cr_svc}" \\')
-        preflight_cmd.append(f'  --agent-sa "{agent_sa}"')
+        if fd_pattern == "adk_agent_engine":
+            preflight_cmd.append('  --agent-sa "${AGENT_ENGINE_SA}"')
+        else:
+            preflight_cmd[-1] = preflight_cmd[-1].rstrip(" \\")
     else:
         preflight_cmd[-1] = preflight_cmd[-1].rstrip(" \\")
     lines.extend(preflight_cmd)
     lines.append("")
 
     # Agent Engine Deploy (Options 1, 2, 3 when adk_agent_engine)
-    fd_pattern = "joule_a2a" if opt == "joule_a2a" else (gcp.get("frontdoor_pattern") or "adk_agent_engine")
     if fd_pattern == "adk_agent_engine":
         lines.extend([
             "# Step 4: Deploy Delegated-OAuth ADK Specialist to Vertex AI Agent Engine",
+            'ADK_PYTHON="python3"',
+            'if ! python3 -c "import vertexai, google.adk, mcp" >/dev/null 2>&1; then',
+            '  echo "📦 [4] Bootstrapping isolated .venv-adk with Vertex AI Agent Engine & Google ADK SDKs..."',
+            '  python3 -m venv .venv-adk',
+            '  .venv-adk/bin/pip install --quiet --upgrade pip \\',
+            '    "google-cloud-aiplatform[adk,agent_engines]>=1.110.0" \\',
+            '    "google-adk>=2.6.0" "mcp>=1.20.0" "httpx>=0.27.0,<1.0.0" "cloudpickle>=3.0.0" "pydantic>=2.10.0"',
+            '  ADK_PYTHON=".venv-adk/bin/python3"',
+            'fi',
             'GOOGLE_CLOUD_PROJECT="${PROJECT_ID}" \\',
             'GOOGLE_CLOUD_REGION="${REGION}" \\',
-            f'STAGING_BUCKET="{staging_bucket}" \\',
-            f'AGENT_ENGINE_SA="{agent_sa}" \\',
+            'STAGING_BUCKET="${STAGING_BUCKET}" \\',
+            'AGENT_ENGINE_SA="${AGENT_ENGINE_SA}" \\',
             f'AGENT_MODEL="{gcp.get("agent_model") or "gemini-3-flash-preview"}" \\',
             f'AGENT_MODEL_LOCATION="{gcp.get("agent_model_location") or "global"}" \\',
             f'SAP_MCP_SKIP_CLOUD_RUN_IAM="{"true" if opt == "sap_mcp_btp" else "false"}" \\',
             'AUTONOMY_MODE="${AUTONOMY_MODE}" \\',
             'AUTONOMOUS_MAX_AMOUNT="${AUTONOMOUS_MAX_AMOUNT}" \\',
-            'python3 deploy_to_agent_engine.py',
+            '"${ADK_PYTHON}" deploy_to_agent_engine.py',
             "",
         ])
 
