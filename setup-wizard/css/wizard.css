@@ -157,6 +157,10 @@ body {
   flex-direction: column;
   justify-content: space-between;
   gap: 20px;
+  position: sticky;
+  top: 64px;
+  height: calc(100vh - 64px);
+  overflow-y: auto;
 }
 
 .rail-section-label {
@@ -811,9 +815,116 @@ input.input-error {
   transform: translateY(0);
 }
 
+/* ── Cert Dropzone, Discovery Strip & Helper Chips ──────────────────────── */
+.cert-panel {
+  border: 1.5px dashed var(--md-ref-palette-blue70, #76acff);
+  background: var(--md-ref-palette-blue98);
+  border-radius: var(--radius-md);
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  transition: all var(--transition-fast);
+}
+.cert-panel.dragover {
+  border-color: var(--md-sys-color-primary);
+  background: var(--md-ref-palette-blue95);
+}
+.cert-panel.verified {
+  border-style: solid;
+  border-color: var(--md-ref-palette-green50);
+  background: var(--md-ref-palette-green98);
+}
+.cert-panel-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.cert-chip-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.cert-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 11px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--md-sys-color-outline-variant);
+  background: var(--md-sys-color-surface);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  cursor: pointer;
+  transition: all var(--transition-fast);
+}
+.cert-chip:hover {
+  border-color: var(--md-sys-color-primary);
+}
+.cert-chip.active {
+  background: var(--md-ref-palette-green95);
+  border-color: var(--md-ref-palette-green50);
+  color: var(--md-ref-palette-green30);
+  font-weight: 600;
+}
+
+.quick-builder-strip {
+  display: flex;
+  align-items: flex-end;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  background: var(--md-sys-color-surface-container-low);
+  border: 1px solid var(--md-sys-color-outline-variant);
+  flex-wrap: wrap;
+}
+.quick-builder-strip .field {
+  flex: 1;
+  min-width: 220px;
+}
+
+.gsm-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 8px;
+  border-radius: var(--radius-pill);
+  font-size: 10.5px;
+  font-weight: 700;
+}
+.gsm-badge.exists {
+  background: var(--md-ref-palette-green95);
+  color: var(--md-ref-palette-green30);
+}
+.gsm-badge.missing {
+  background: var(--md-ref-palette-yellow95);
+  color: var(--md-ref-palette-yellow30);
+}
+
+.step-sub-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: var(--md-sys-color-primary-container);
+  color: var(--md-sys-color-on-primary-container);
+  font-family: var(--font-display);
+  font-size: 11.5px;
+  font-weight: 700;
+}
+
 @media (max-width: 960px) {
   .app-shell { grid-template-columns: 1fr; }
-  .stepper-rail { border-right: none; border-bottom: 1px solid var(--md-sys-color-outline-variant); }
+  .stepper-rail {
+    position: static;
+    height: auto;
+    border-right: none;
+    border-bottom: 1px solid var(--md-sys-color-outline-variant);
+  }
   .grid-2, .grid-3 { grid-template-columns: 1fr; }
   .wizard-stage { padding: 20px 16px 40px; }
 }

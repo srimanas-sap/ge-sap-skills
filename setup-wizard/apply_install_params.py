@@ -40,6 +40,60 @@ SECRET_VALUE_PATTERNS = [
 
 VALID_OPTIONS = ("nobtp", "btp_pp", "sap_mcp_btp", "joule_a2a")
 VALID_AUTONOMY = ("read_only", "hitl_crud", "autonomous_crud")
+WIZARD_CERTS_DIR = REPO_ROOT / ".wizard_certs"
+
+
+def inspect_public_cert_pem(pem_text: str) -> dict[str, str]:
+    """Validate an X.509 public certificate PEM (hard-rejecting private keys) and extract CN & expiry."""
+    if re.search(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----", pem_text):
+        raise ValueError(
+            "Private key detected! Never upload private keys here — export ONLY the SAP public X.509 certificate from /nSTRUST."
+        )
+    if "-----BEGIN CERTIFICATE-----" not in pem_text or "-----END CERTIFICATE-----" not in pem_text:
+        raise ValueError("Invalid PEM certificate. Expected a public X.509 certificate containing '-----BEGIN CERTIFICATE-----'.")
+
+    info = {"cn": "", "subject": "", "not_after": ""}
+    try:
+        proc = subprocess.run(
+            ["openssl", "x509", "-noout", "-subject", "-enddate"],
+            input=pem_text,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if proc.returncode != 0:
+            raise ValueError(f"Certificate failed OpenSSL validation: {(proc.stderr or proc.stdout).strip()}")
+        for line in proc.stdout.splitlines():
+            line = line.strip()
+            if line.lower().startswith("subject="):
+                info["subject"] = line.split("=", 1)[1].strip()
+                m = re.search(r"(?:^|[,/\s])CN\s*=\s*([^,/\n]+)", info["subject"])
+                if m:
+                    info["cn"] = m.group(1).strip()
+            elif line.lower().startswith("notafter="):
+                info["not_after"] = line.split("=", 1)[1].strip()
+    except FileNotFoundError:
+        pass
+    return info
+
+
+def resolve_workspace_cert(cert_ref: str) -> pathlib.Path | None:
+    """Resolve a public cert path safely inside the repository root or .wizard_certs/."""
+    raw = (cert_ref or "").strip()
+    if not raw:
+        return None
+    candidates = [
+        (REPO_ROOT / raw).resolve(),
+        (WIZARD_CERTS_DIR / pathlib.Path(raw).name).resolve(),
+    ]
+    for cand in candidates:
+        try:
+            cand.relative_to(REPO_ROOT)
+        except ValueError:
+            continue
+        if cand.is_file():
+            return cand
+    return None
 
 
 def sanitize_slug(raw: str, fallback: str = "sap_usecase") -> str:
@@ -152,13 +206,18 @@ def render_basis_handoff(params: dict[str, Any]) -> str:
     edition = uc.get("sap_edition", "S/4HANA")
 
     if opt == "nobtp":
+        cert_line = (
+            "- Public Trusted CA selected (`use_public_ca = true`) — no custom `/nSTRUST` cert export required."
+            if auth.get("use_public_ca")
+            else f"- Export **SSL Server Standard** public cert as `{auth.get('sap_ca_cert_file') or 'sap_icm_cert.pem'}` (share CN/SAN for `SAP_VHOST`: `{auth.get('sap_vhost') or '<CERT_CN>'}`)."
+        )
         oauth_section = f"""### Path 1 — Direct SAP NetWeaver OAuth 2.0 (No SAP BTP)
 1. **`/nSU01` + `/nSOAUTH2`**:
    - Create System User (`USTYP = B`) for Client ID **`{auth.get('oauth_client_id') or '<OAUTH_CLIENT_ID>'}`**.
    - Register Client ID in `/nSOAUTH2` with **Authorization Code + PKCE**, **Token Lifetime = `900`s**, **Redirect URI = `https://vertexaisearch.cloud.google.com/oauth-redirect`**, and assign all `ZAPI_*` scopes above.
    - Verify `/nSICF` active on `/sap/bc/sec/oauth2/authorize`, `/sap/bc/sec/oauth2/token`, `/sap/public/bc/icf/logoff`, and each `/sap/opu/odata/...` path.
 2. **`/nSTRUST`**:
-   - Export **SSL Server Standard** public cert as `{auth.get('sap_ca_cert_file') or 'sap_icm_cert.pem'}` (share CN/SAN for `SAP_VHOST`: `{auth.get('sap_vhost') or '<CERT_CN>'}`).
+   {cert_line}
 3. **Google Secret Manager (Zero Plaintext in Git/Chat)**:
    - Store OAuth client secret in Secret Manager secret: **`{auth.get('oauth_client_secret_gsm_name') or 'sap-oauth-client-secret'}`**
    - Store startup `$metadata`-only password (`{auth.get('sap_metadata_user') or '<SAP_METADATA_USER>'}`) in Secret Manager secret: **`{auth.get('sap_metadata_password_gsm_secret') or 'sap-metadata-password'}`**"""
@@ -520,8 +579,16 @@ def scaffold_from_params(params: dict[str, Any], target_dir: pathlib.Path | None
         (target_dir / "hints.json").write_text(json.dumps(build_tailored_hints(params), indent=2) + "\n", encoding="utf-8")
         certs_dir = target_dir / "certs"
         certs_dir.mkdir(exist_ok=True)
-        cert_src = REPO_ROOT / str((params.get("auth") or {}).get("sap_ca_cert_file") or "sap_icm_cert.pem")
-        if cert_src.is_file():
+        use_public_ca = bool((params.get("auth") or {}).get("use_public_ca"))
+        cert_src = None if use_public_ca else resolve_workspace_cert(str((params.get("auth") or {}).get("sap_ca_cert_file") or "sap_icm_cert.pem"))
+        if use_public_ca:
+            (certs_dir / "README.txt").write_text(
+                "Configured for Public Trusted CA (use_public_ca=true). Container uses system CA store with strict TLSv1.2 CERT_REQUIRED verification.\n",
+                encoding="utf-8",
+            )
+            generated_files.append("certs/README.txt")
+        elif cert_src is not None:
+            inspect_public_cert_pem(cert_src.read_text(encoding="utf-8"))
             shutil.copy2(cert_src, certs_dir / "sap_icm_cert.crt")
             generated_files.append("certs/sap_icm_cert.crt")
         else:

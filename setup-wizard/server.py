@@ -13,19 +13,148 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import functools
 import http.server
 import json
 import os
 import pathlib
+import re
 import socketserver
+import subprocess
+import urllib.parse
+import urllib.request
 import webbrowser
 from typing import Any
 
-from apply_install_params import scaffold_from_params, validate_scaffold
+from apply_install_params import (
+    REPO_ROOT,
+    WIZARD_CERTS_DIR,
+    inspect_public_cert_pem,
+    scaffold_from_params,
+    validate_scaffold,
+)
 
 WIZARD_DIR = pathlib.Path(__file__).resolve().parent
 READONLY_HOSTING = os.environ.get("WIZARD_READONLY_HOSTING", "false").strip().lower() == "true"
+
+
+def _run_cmd(args: list[str], timeout: float = 10.0) -> str:
+    try:
+        proc = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+        return proc.stdout.strip() if proc.returncode == 0 else ""
+    except Exception:
+        return ""
+
+
+def discover_workspace_certs() -> list[dict[str, str]]:
+    """Find valid public X.509 certificates (.pem/.crt) in the repo root and .wizard_certs/."""
+    found: list[dict[str, str]] = []
+    seen: set[str] = set()
+    search_dirs = [WIZARD_CERTS_DIR, REPO_ROOT]
+    for base in search_dirs:
+        if not base.is_dir():
+            continue
+        for pat in ("*.pem", "*.crt"):
+            for p in sorted(base.glob(pat)):
+                if not p.is_file():
+                    continue
+                rel = str(p.relative_to(REPO_ROOT))
+                if rel in seen:
+                    continue
+                seen.add(rel)
+                try:
+                    meta = inspect_public_cert_pem(p.read_text(encoding="utf-8", errors="replace"))
+                    found.append({
+                        "path": rel,
+                        "name": p.name,
+                        "cn": meta.get("cn", ""),
+                        "subject": meta.get("subject", ""),
+                        "not_after": meta.get("not_after", ""),
+                    })
+                except ValueError:
+                    continue
+    return found
+
+
+def discover_gcp_context(project_override: str = "", ge_location: str = "global") -> dict[str, Any]:
+    """Read-only auto-discovery of active gcloud project, VPCs, GSM secret names, buckets, SAs, and GE apps."""
+    account = _run_cmd(["gcloud", "config", "get-value", "account"])
+    active_project = project_override.strip() or _run_cmd(["gcloud", "config", "get-value", "project"])
+    region = _run_cmd(["gcloud", "config", "get-value", "run/region"]) or _run_cmd(["gcloud", "config", "get-value", "compute/region"]) or "us-central1"
+    access_tok = _run_cmd(["gcloud", "auth", "print-access-token"], timeout=8) if account else ""
+
+    result: dict[str, Any] = {
+        "authenticated": bool(account and active_project and access_tok),
+        "token_expired": bool(account and not access_tok),
+        "auth_error": (
+            f"gcloud session for '{account}' needs reauthentication. Run 'gcloud auth login' in your terminal, then click Auto-Detect again."
+            if (account and not access_tok)
+            else ""
+        ),
+        "account": account,
+        "project_id": active_project,
+        "region": region,
+        "vpc_networks": [],
+        "secrets": [],
+        "buckets": [],
+        "service_accounts": [],
+        "ge_engines": [],
+    }
+    if not active_project or not access_tok:
+        return result
+
+    def _list_vpcs() -> list[str]:
+        out = _run_cmd(["gcloud", "compute", "networks", "list", f"--project={active_project}", "--format=value(name)"], timeout=12)
+        return [ln.strip() for ln in out.splitlines() if ln.strip()]
+
+    def _list_secrets() -> list[str]:
+        out = _run_cmd(["gcloud", "secrets", "list", f"--project={active_project}", "--format=value(name)"], timeout=12)
+        return [ln.strip().rsplit("/", 1)[-1] for ln in out.splitlines() if ln.strip()]
+
+    def _list_buckets() -> list[str]:
+        out = _run_cmd(["gcloud", "storage", "buckets", "list", f"--project={active_project}", "--format=value(name)"], timeout=12)
+        return [f"gs://{ln.strip()}" for ln in out.splitlines() if ln.strip()]
+
+    def _list_sas() -> list[str]:
+        out = _run_cmd(["gcloud", "iam", "service-accounts", "list", f"--project={active_project}", "--format=value(email)"], timeout=12)
+        return [ln.strip() for ln in out.splitlines() if ln.strip()]
+
+    def _list_ge_engines() -> list[dict[str, str]]:
+        proj_num = _run_cmd(["gcloud", "projects", "describe", active_project, "--format=value(projectNumber)"], timeout=10)
+        tok = _run_cmd(["gcloud", "auth", "print-access-token"], timeout=10)
+        if not proj_num or not tok:
+            return []
+        loc = ge_location if ge_location in ("global", "us", "eu") else "global"
+        host = "https://discoveryengine.googleapis.com" if loc == "global" else f"https://{loc}-discoveryengine.googleapis.com"
+        url = f"{host}/v1alpha/projects/{proj_num}/locations/{loc}/collections/default_collection/engines"
+        try:
+            req = urllib.request.Request(
+                url,
+                headers={"Authorization": f"Bearer {tok}", "X-Goog-User-Project": active_project, "Accept": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                return [
+                    {"id": str(e.get("name", "")).rsplit("/", 1)[-1], "display_name": str(e.get("displayName") or "")}
+                    for e in (data.get("engines") or [])
+                ]
+        except Exception:
+            return []
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
+        f_vpc = pool.submit(_list_vpcs)
+        f_sec = pool.submit(_list_secrets)
+        f_bkt = pool.submit(_list_buckets)
+        f_sa = pool.submit(_list_sas)
+        f_ge = pool.submit(_list_ge_engines)
+        result["vpc_networks"] = f_vpc.result()
+        result["secrets"] = f_sec.result()
+        result["buckets"] = f_bkt.result()
+        result["service_accounts"] = f_sa.result()
+        result["ge_engines"] = f_ge.result()
+
+    return result
 
 
 class WizardRequestHandler(http.server.SimpleHTTPRequestHandler):
@@ -52,18 +181,39 @@ class WizardRequestHandler(http.server.SimpleHTTPRequestHandler):
         return data
 
     def do_GET(self) -> None:
-        if self.path.split("?")[0] in ("/api/health", "/health"):
+        parsed = urllib.parse.urlparse(self.path)
+        clean_path = parsed.path
+        qs = urllib.parse.parse_qs(parsed.query)
+
+        if clean_path in ("/api/health", "/health"):
             self._send_json({
                 "status": "healthy",
                 "readonly_hosting": READONLY_HOSTING,
                 "service": "ge-sap-setup-wizard",
             })
             return
+
+        if clean_path == "/api/workspace-detect":
+            if READONLY_HOSTING:
+                self._send_json({"certs": [], "readonly_hosting": True})
+                return
+            self._send_json({"certs": discover_workspace_certs(), "readonly_hosting": False})
+            return
+
+        if clean_path == "/api/gcp-discover":
+            if READONLY_HOSTING:
+                self._send_json({"authenticated": False, "readonly_hosting": True})
+                return
+            proj = (qs.get("project") or [""])[0]
+            ge_loc = (qs.get("ge_location") or ["global"])[0]
+            self._send_json(discover_gcp_context(project_override=proj, ge_location=ge_loc))
+            return
+
         super().do_GET()
 
     def do_POST(self) -> None:
         clean_path = self.path.split("?")[0]
-        if clean_path not in ("/api/scaffold", "/api/validate", "/api/scaffold-and-validate"):
+        if clean_path not in ("/api/scaffold", "/api/validate", "/api/scaffold-and-validate", "/api/upload-cert"):
             self._send_json({"error": f"Unknown API endpoint: {clean_path}"}, status=404)
             return
 
@@ -80,19 +230,37 @@ class WizardRequestHandler(http.server.SimpleHTTPRequestHandler):
             return
 
         try:
-            params = self._read_json_body()
+            body = self._read_json_body()
+            if clean_path == "/api/upload-cert":
+                raw_name = str(body.get("filename") or "sap_icm_cert.pem")
+                pem_content = str(body.get("content") or "")
+                meta = inspect_public_cert_pem(pem_content)
+                safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", pathlib.Path(raw_name).name)
+                if not safe_name.lower().endswith((".pem", ".crt")):
+                    safe_name += ".pem"
+                WIZARD_CERTS_DIR.mkdir(parents=True, exist_ok=True)
+                dest = WIZARD_CERTS_DIR / safe_name
+                dest.write_text(pem_content.strip() + "\n", encoding="utf-8")
+                self._send_json({
+                    "ok": True,
+                    "path": str(dest.relative_to(REPO_ROOT)),
+                    "name": safe_name,
+                    **meta,
+                })
+                return
+
             if clean_path == "/api/scaffold":
-                res = scaffold_from_params(params)
+                res = scaffold_from_params(body)
                 self._send_json({"ok": True, "scaffold": res})
                 return
             if clean_path == "/api/scaffold-and-validate":
-                res = scaffold_from_params(params)
-                val = validate_scaffold(pathlib.Path(res["target_dir"]), params)
+                res = scaffold_from_params(body)
+                val = validate_scaffold(pathlib.Path(res["target_dir"]), body)
                 self._send_json({"ok": val["overall_pass"], "scaffold": res, "validation": val})
                 return
             if clean_path == "/api/validate":
-                res = scaffold_from_params(params)
-                val = validate_scaffold(pathlib.Path(res["target_dir"]), params)
+                res = scaffold_from_params(body)
+                val = validate_scaffold(pathlib.Path(res["target_dir"]), body)
                 self._send_json({"ok": val["overall_pass"], "validation": val})
                 return
         except ValueError as exc:

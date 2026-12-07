@@ -7,6 +7,20 @@ const SECRET_LEAK_RE = new RegExp(
 );
 
 let serverCapabilities = { available: false, readonly_hosting: false };
+let workspaceCerts = [];
+let gcpDiscovery = {
+  loaded: false,
+  loading: false,
+  authenticated: false,
+  account: '',
+  project_id: '',
+  region: '',
+  vpc_networks: [],
+  secrets: [],
+  buckets: [],
+  service_accounts: [],
+  ge_engines: []
+};
 
 function cloneUseCaseApis(uc) {
   return uc.apis.map((a) => ({
@@ -35,45 +49,51 @@ function createInitialState() {
     },
     integrationOption: 'nobtp',
     frontdoorPattern: 'adk_agent_engine',
+    oauthEdgeQuickHost: '',
+    btpQuickSubdomain: '',
+    btpQuickRegion: 'us10',
+    certMeta: null,
+    certError: '',
     auth: {
-      sap_base_url: 'https://sap-s4hana.internal:44300',
+      sap_base_url: '',
       sap_client: '100',
       sap_vhost: '',
-      sap_ca_cert_file: 'sap_icm_cert.pem',
-      sap_metadata_user: 'SAP_META_RO',
+      use_public_ca: false,
+      sap_ca_cert_file: '',
+      sap_metadata_user: '',
       sap_metadata_password_gsm_secret: 'sap-metadata-password',
-      oauth_client_id: 'GE_SAP_OAUTH_CLIENT',
+      oauth_client_id: '',
       oauth_client_secret_gsm_name: 'sap-oauth-client-secret',
       oauth_client_secret_gsm_version: 'latest',
-      oauth_authorize_url: 'https://sap-oauth-edge.customer.example.com/sap/bc/sec/oauth2/authorize',
-      oauth_token_url: 'https://sap-oauth-edge.customer.example.com/sap/bc/sec/oauth2/token',
+      oauth_authorize_url: '',
+      oauth_token_url: '',
       oauth_basic_auth_enabled: true,
       oauth_pkce_enabled: true,
       oauth_scopes_override: '',
-      btp_dest_token_url: 'https://subdomain.authentication.us10.hana.ondemand.com/oauth/token',
-      btp_dest_api_url: 'https://destination-configuration.cfapps.us10.hana.ondemand.com',
+      btp_dest_token_url: '',
+      btp_dest_api_url: '',
       btp_destination_name: 'S4HANA_PP',
-      btp_dest_client_id: 'sb-destination-client',
+      btp_dest_client_id: '',
       btp_dest_client_secret_gsm_name: 'sap-btp-dest-secret',
       scc_location_id: '',
-      btp_mcp_server_urls: 'https://sap-mcp-gateway.cfapps.us10.hana.ondemand.com/mcp',
-      joule_agent_card_url: 'https://joule.btp.customer.example.com/.well-known/agent.json'
+      btp_mcp_server_urls: '',
+      joule_agent_card_url: ''
     },
     gcp: {
-      project_id: 'your-customer-gcp-project',
+      project_id: '',
       region: 'us-central1',
       ge_location: 'global',
       ge_collection: 'default_collection',
       ge_assistant_id: 'default_assistant',
-      gemini_enterprise_engine_id: 'your-gemini-enterprise-app-id',
+      gemini_enterprise_engine_id: '',
       ge_authorization_id: 'sap-enterprise-oauth',
       cloud_run_service: 'sap-vehicle-recall-mcp',
-      vpc_network: 'your-sap-vpc',
+      vpc_network: '',
       vpc_subnet: '',
       max_concurrent_sap_calls: 10,
       odata_max_items: 50,
-      staging_bucket: 'gs://your-customer-gcp-project-adk-staging',
-      agent_engine_sa: 'agent-engine-sa@your-customer-gcp-project.iam.gserviceaccount.com',
+      staging_bucket: '',
+      agent_engine_sa: '',
       agent_model: 'gemini-3-flash-preview',
       agent_model_location: 'global',
       agent_display_name: 'SAP Vehicle Recall Specialist',
@@ -106,7 +126,7 @@ function showToast(msg) {
   el.textContent = msg;
   el.classList.add('show');
   clearTimeout(el._t);
-  el._t = setTimeout(() => el.classList.remove('show'), 2600);
+  el._t = setTimeout(() => el.classList.remove('show'), 2800);
 }
 
 function copyText(text, label = 'Copied to clipboard') {
@@ -159,6 +179,14 @@ function getComputedScopes() {
       .filter(Boolean);
   }
   return [];
+}
+
+function gsmStatusBadge(secretName) {
+  if (!gcpDiscovery.loaded || !gcpDiscovery.authenticated || !secretName) return '';
+  if (gcpDiscovery.secrets.includes(secretName)) {
+    return '<span class="gsm-badge exists"><span class="material-symbols-outlined" style="font-size:12px">check_circle</span>Exists in GSM</span>';
+  }
+  return '<span class="gsm-badge missing"><span class="material-symbols-outlined" style="font-size:12px">add_circle</span>Not in GSM yet</span>';
 }
 
 function buildInstallParams() {
@@ -215,7 +243,7 @@ function buildFrontdoorPreview(params) {
   const apis = params.apis;
   const pattern = opt === 'joule_a2a' ? 'joule_a2a' : gcp.frontdoor_pattern;
 
-  let mcpUrl = `https://${gcp.cloud_run_service}-REPLACE.${gcp.region}.run.app`;
+  let mcpUrl = `https://${gcp.cloud_run_service || 'sap-odata-mcp'}-REPLACE.${gcp.region || 'us-central1'}.run.app`;
   let mcpPaths = apis.map((a) => `/mcp/${a.slug.replace(/[^a-zA-Z0-9_]/g, '_')}`);
   if (opt === 'sap_mcp_btp') {
     const urls = (auth.btp_mcp_server_urls || '').split(',').map((u) => u.trim()).filter(Boolean);
@@ -230,19 +258,19 @@ function buildFrontdoorPreview(params) {
 
   return {
     integration_option: opt,
-    project_id: gcp.project_id,
-    region: gcp.region,
-    ge_location: gcp.ge_location,
-    ge_collection: gcp.ge_collection,
-    ge_assistant_id: gcp.ge_assistant_id,
-    gemini_enterprise_engine_id: gcp.gemini_enterprise_engine_id,
+    project_id: gcp.project_id || '<YOUR_GCP_PROJECT_ID>',
+    region: gcp.region || 'us-central1',
+    ge_location: gcp.ge_location || 'global',
+    ge_collection: gcp.ge_collection || 'default_collection',
+    ge_assistant_id: gcp.ge_assistant_id || 'default_assistant',
+    gemini_enterprise_engine_id: gcp.gemini_enterprise_engine_id || '<YOUR_GE_ENGINE_ID>',
     frontdoor_pattern: pattern,
-    ge_authorization_id: gcp.ge_authorization_id,
-    oauth_client_id: auth.oauth_client_id,
-    oauth_client_secret_gsm_name: auth.oauth_client_secret_gsm_name,
-    oauth_client_secret_gsm_version: auth.oauth_client_secret_gsm_version,
-    oauth_authorize_url: auth.oauth_authorize_url,
-    oauth_token_url: auth.oauth_token_url,
+    ge_authorization_id: gcp.ge_authorization_id || 'sap-enterprise-oauth',
+    oauth_client_id: auth.oauth_client_id || '<YOUR_OAUTH_CLIENT_ID>',
+    oauth_client_secret_gsm_name: auth.oauth_client_secret_gsm_name || 'sap-oauth-client-secret',
+    oauth_client_secret_gsm_version: auth.oauth_client_secret_gsm_version || 'latest',
+    oauth_authorize_url: auth.oauth_authorize_url || '<YOUR_OAUTH_AUTHORIZE_URL>',
+    oauth_token_url: auth.oauth_token_url || '<YOUR_OAUTH_TOKEN_URL>',
     oauth_basic_auth_enabled: Boolean(auth.oauth_basic_auth_enabled),
     oauth_pkce_enabled: Boolean(auth.oauth_pkce_enabled),
     oauth_scopes: auth.oauth_scopes,
@@ -250,8 +278,8 @@ function buildFrontdoorPreview(params) {
     mcp_paths: mcpPaths.length ? mcpPaths : ['/mcp/odata'],
     reasoning_engine_id: gcp.reasoning_engine_id || '',
     agent_display_name: gcp.agent_display_name,
-    joule_agent_card_url: auth.joule_agent_card_url,
-    sharing_scope: gcp.sharing_scope,
+    joule_agent_card_url: auth.joule_agent_card_url || '<YOUR_JOULE_AGENT_CARD_URL>',
+    sharing_scope: gcp.sharing_scope || 'ALL_USERS',
     unstructured_datastore_ids: []
   };
 }
@@ -268,6 +296,10 @@ function buildBasisHandoffPreview(params) {
     .join('\n');
 
   const notes = (params.use_case.customizing_notes || []).map((n) => `- ${n}`).join('\n');
+  const certSummary = params.auth.use_public_ca
+    ? 'Public Trusted CA (no custom `/nSTRUST` cert needed)'
+    : `\`${params.auth.sap_ca_cert_file || 'sap_icm_cert.pem'}\` (SNI \`SAP_VHOST=${params.auth.sap_vhost || '<CERT_CN>'}\`)`;
+
   return `# SAP Basis & Security Prerequisite Handoff Checklist
 
 **Business Use Case**: ${params.use_case.name}
@@ -278,6 +310,7 @@ function buildBasisHandoffPreview(params) {
     params.autonomy.mode === 'autonomous_crud' ? `(Auto threshold <= $${params.autonomy.autonomous_max_amount})` : ''
   }
 **API Enablement Confirmed**: ${params.all_apis_enabled ? 'YES (Live Deployment Ready)' : 'PENDING (Offline Dry-Run Ready)'}
+**SAP TLS Trust**: ${certSummary}
 
 ## 1. Required SAP OData Services & Scopes
 | Slug | Technical OData Service | OData Path | OAuth Scope | Verbs | Status |
@@ -286,10 +319,10 @@ ${rows || '| *(Managed by SAP BTP / Joule)* | - | - | - | - | - |'}
 
 ## 2. OAuth 2.0 Callback & Secret Manager Targets
 - **Allowed Redirect URI**: \`${REDIRECT_URI}\`
-- **OAuth Client ID**: \`${params.auth.oauth_client_id}\`
-- **OAuth Secret Manager Name**: \`${params.auth.oauth_client_secret_gsm_name}\` *(never share plaintext)*
-- **Authorize URL**: \`${params.auth.oauth_authorize_url}\`
-- **Token URL**: \`${params.auth.oauth_token_url}\`
+- **OAuth Client ID**: \`${params.auth.oauth_client_id || '<TBD>'}\`
+- **OAuth Secret Manager Name**: \`${params.auth.oauth_client_secret_gsm_name || 'sap-oauth-client-secret'}\` *(never share plaintext)*
+- **Authorize URL**: \`${params.auth.oauth_authorize_url || '<TBD>'}\`
+- **Token URL**: \`${params.auth.oauth_token_url || '<TBD>'}\`
 
 ## 3. Functional & Customizing Notes
 ${notes}
@@ -300,10 +333,10 @@ function buildAntigravityPrompt(params) {
   const slug = params.use_case.id.replace(/[^a-zA-Z0-9_-]/g, '-');
   const folder = `${slug}-sandbox`;
   const modeLine = params.all_apis_enabled
-    ? 'All SAP OData APIs are confirmed enabled in SAP. Proceed with local verification and guide me through executing deploy_commands.sh for live Cloud Run / Gemini Enterprise deployment.'
+    ? 'All SAP OData APIs are confirmed enabled in SAP. Run local verification and guide me through executing deploy_commands.sh for live Cloud Run / Gemini Enterprise deployment.'
     : 'SAP Basis activation is still pending. Run this in Offline Dry-Run mode (scaffold, verify_odata_mcp_local.sh, and register_ge_frontdoor.py --dry-run only — do not run billable live gcloud deploys yet).';
 
-  return `Read ${folder}/install_params.json generated by the GE <-> SAP Setup Studio and execute a parameter-driven installation using setup-wizard/apply_install_params.py and the workspace skills (integration_option="${params.integration_option}", autonomy_mode="${params.autonomy.mode}", project_id="${params.gcp.project_id}"). ${modeLine}`;
+  return `Read ${folder}/install_params.json generated by the GE <-> SAP Setup Studio and execute a parameter-driven installation using setup-wizard/apply_install_params.py and the workspace skills (integration_option="${params.integration_option}", autonomy_mode="${params.autonomy.mode}", project_id="${params.gcp.project_id || '<YOUR_GCP_PROJECT>'}"). ${modeLine}`;
 }
 
 function detectSecurityWarnings(params) {
@@ -322,10 +355,45 @@ function detectSecurityWarnings(params) {
   ];
   for (const [label, val] of gsmChecks) {
     if (val && !GSM_NAME_RE.test(val)) {
-      warnings.push(`${label} must be a Secret Manager secret name (letters, digits, hyphens, underscores only).`);
+      warnings.push(`${label} must be a Secret Manager secret name (letters, digits, hyphens, underscores only — never a raw password).`);
     }
   }
   return warnings;
+}
+
+function detectMissingLiveFields(params) {
+  const missing = [];
+  const opt = params.integration_option;
+  const gcp = params.gcp;
+  const auth = params.auth;
+
+  if (!gcp.project_id) missing.push('GCP Project ID');
+  if (!gcp.gemini_enterprise_engine_id) missing.push('Gemini Enterprise Engine (App) ID');
+  if (!auth.oauth_client_id) missing.push('OAuth 2.0 Client ID');
+  if (!auth.oauth_authorize_url) missing.push('OAuth Authorize Endpoint URL');
+  if (!auth.oauth_token_url) missing.push('OAuth Token Endpoint URL');
+
+  if (opt === 'nobtp') {
+    if (!auth.sap_base_url) missing.push('SAP Base URL (ICM HTTPS)');
+    if (!auth.use_public_ca && !auth.sap_ca_cert_file) missing.push('SAP ICM Public Certificate (upload or toggle Public CA)');
+    if (!auth.sap_metadata_user) missing.push('Startup $metadata User');
+    if (!gcp.vpc_network) missing.push('Direct VPC Network');
+  } else if (opt === 'btp_pp') {
+    if (!auth.sap_base_url) missing.push('SAP Virtual Host URL (SCC)');
+    if (!auth.btp_dest_api_url || !auth.btp_dest_token_url || !auth.btp_dest_client_id) {
+      missing.push('SAP BTP Destination Service URLs & Client ID');
+    }
+  } else if (opt === 'sap_mcp_btp') {
+    if (!auth.btp_mcp_server_urls) missing.push('Managed SAP BTP MCP Server URL(s)');
+  } else if (opt === 'joule_a2a') {
+    if (!auth.joule_agent_card_url) missing.push('SAP Joule A2A Agent Card URL');
+  }
+
+  if (gcp.frontdoor_pattern === 'adk_agent_engine' && opt !== 'joule_a2a') {
+    if (!gcp.staging_bucket) missing.push('GCS Staging Bucket');
+    if (!gcp.agent_engine_sa) missing.push('Agent Engine Service Account');
+  }
+  return missing;
 }
 
 function updateTopBarAndRail() {
@@ -346,6 +414,8 @@ function updateTopBarAndRail() {
   const opt = getCurrentIntegration();
   const selectedCount = getSelectedApis().length;
   const enabledCount = getSelectedApis().filter((a) => a.enabled_in_sap).length;
+  const params = buildInstallParams();
+  const missingCount = detectMissingLiveFields(params).length;
 
   const steps = [
     {
@@ -369,8 +439,8 @@ function updateTopBarAndRail() {
     {
       num: 4,
       title: 'Endpoints & GCP Params',
-      meta: `${state.gcp.project_id || 'Set GCP project'}`,
-      done: state.step > 4 && detectSecurityWarnings(buildInstallParams()).length === 0
+      meta: state.gcp.project_id ? `${state.gcp.project_id} (${missingCount} missing)` : 'Click Auto-Detect or fill',
+      done: state.step > 4 && detectSecurityWarnings(params).length === 0 && missingCount === 0
     },
     {
       num: 5,
@@ -501,7 +571,7 @@ function renderStep1() {
 
       <div class="grid-3" style="align-items:end;padding-top:6px;border-top:1px solid var(--md-sys-color-outline-variant)">
         <div class="field">
-          <label>Add Custom SAP Service (Slug &amp; Name)</label>
+          <label>Add Custom SAP Service (Name)</label>
           <input type="text" id="new-api-name" class="mono" placeholder="e.g. ZAPI_WARRANTY_SRV">
         </div>
         <div class="field">
@@ -640,8 +710,8 @@ function renderStep2() {
                    : '<div></div>'
                }
                <div class="field">
-                 <label>Optional HITL Signing Secret (Google Secret Manager Name)</label>
-                 <input type="text" id="input-hitl-gsm" class="mono" placeholder="e.g. sap-hitl-hmac-secret (leave blank for single-instance ephemeral key)" value="${esc(state.autonomy.hitl_signing_secret_gsm_name)}">
+                 <label>Optional HITL Signing Secret (Google Secret Manager Name) ${gsmStatusBadge(state.autonomy.hitl_signing_secret_gsm_name)}</label>
+                 <input type="text" id="input-hitl-gsm" list="dl-gsm-secrets" class="mono" placeholder="e.g. sap-hitl-hmac-secret (leave blank for ephemeral key)" value="${esc(state.autonomy.hitl_signing_secret_gsm_name)}">
                  <span class="field-hint">Recommended when Cloud Run scales to >1 instance in hitl_crud or autonomous_crud mode.</span>
                </div>
              </div>`
@@ -730,173 +800,321 @@ function renderStep3() {
   `;
 }
 
+function renderCertControl() {
+  const certChips = workspaceCerts
+    .map(
+      (c) => `
+      <button type="button" class="cert-chip ${!state.auth.use_public_ca && state.auth.sap_ca_cert_file === c.path ? 'active' : ''}" data-pick-cert="${esc(c.path)}">
+        <span class="material-symbols-outlined" style="font-size:15px">verified</span>
+        <span>${esc(c.path)}</span>
+        ${c.cn ? `<span class="field-hint">(CN=${esc(c.cn)})</span>` : ''}
+      </button>`
+    )
+    .join('');
+
+  const isVerified = state.auth.use_public_ca || Boolean(state.certMeta || (state.auth.sap_ca_cert_file && workspaceCerts.some((c) => c.path === state.auth.sap_ca_cert_file)));
+  const activeMeta = state.certMeta || workspaceCerts.find((c) => c.path === state.auth.sap_ca_cert_file);
+
+  return `
+    <div id="cert-dropzone" class="cert-panel ${isVerified ? 'verified' : ''}">
+      <div class="cert-panel-row">
+        <div>
+          <strong style="font-size:13px">SAP ICM Public TLS Certificate (from <code>/nSTRUST</code> — Public Cert Only, Never Private Key)</strong>
+          <div class="field-hint">
+            Upload your exported <code>.pem</code>/<code>.crt</code> here (copied into <code>.wizard_certs/</code> &amp; gitignored), pick one found in your workspace, or check Public CA below.
+          </div>
+        </div>
+        ${
+          !state.auth.use_public_ca
+            ? `<label class="btn btn-tonal btn-sm" for="cert-upload-input" style="cursor:pointer">
+                 <span class="material-symbols-outlined" style="font-size:16px">upload_file</span>
+                 <span>Upload .pem / .crt</span>
+                 <input id="cert-upload-input" type="file" accept=".pem,.crt,.cer,application/x-x509-ca-cert" hidden>
+               </label>`
+            : ''
+        }
+      </div>
+
+      <label style="display:inline-flex;align-items:center;gap:8px;font-size:12.5px;font-weight:500;cursor:pointer">
+        <input type="checkbox" id="chk-use-public-ca" ${state.auth.use_public_ca ? 'checked' : ''} style="width:16px;height:16px;accent-color:var(--md-sys-color-primary)">
+        <span>My SAP ICM uses a Commercial Public Trusted CA (e.g., DigiCert / GlobalSign / Let's Encrypt — no <code>/nSTRUST</code> cert export needed)</span>
+      </label>
+
+      ${
+        !state.auth.use_public_ca
+          ? `${
+              certChips
+                ? `<div class="cert-chip-row"><span class="field-hint" style="font-weight:600">Detected in workspace:</span>${certChips}</div>`
+                : ''
+            }
+             ${
+               activeMeta
+                 ? `<div class="info-banner green" style="padding:8px 12px">
+                      <span class="material-symbols-outlined" style="font-size:17px">lock</span>
+                      <div><strong>Verified Public X.509 Cert:</strong> <code>${esc(activeMeta.path || state.auth.sap_ca_cert_file)}</code>
+                      ${activeMeta.cn ? ` · Subject CN=<code>${esc(activeMeta.cn)}</code>` : ''}
+                      ${activeMeta.not_after ? ` · Expires <code>${esc(activeMeta.not_after)}</code>` : ''}</div>
+                    </div>`
+                 : `<div class="field">
+                      <label>Or Enter Relative Workspace Cert Path</label>
+                      <input type="text" class="mono" data-bind="auth.sap_ca_cert_file" value="${esc(state.auth.sap_ca_cert_file)}" placeholder="e.g. sap_icm_cert.pem">
+                    </div>`
+             }`
+          : `<div class="info-banner green" style="padding:8px 12px">
+               <span class="material-symbols-outlined" style="font-size:17px">public</span>
+               <div>Public Trusted CA enabled — Cloud Run container will validate SAP TLS strictly against the system CA trust store (<code>TLSv1.2 + CERT_REQUIRED</code>).</div>
+             </div>`
+      }
+
+      ${
+        state.certError
+          ? `<div class="info-banner error" style="padding:8px 12px">
+               <span class="material-symbols-outlined" style="font-size:17px">gpp_bad</span>
+               <div>${esc(state.certError)}</div>
+             </div>`
+          : ''
+      }
+    </div>
+  `;
+}
+
+function renderDatalists() {
+  const vpcOpts = gcpDiscovery.vpc_networks.map((v) => `<option value="${esc(v)}">`).join('');
+  const secOpts = gcpDiscovery.secrets.map((s) => `<option value="${esc(s)}">`).join('');
+  const bktOpts = gcpDiscovery.buckets.map((b) => `<option value="${esc(b)}">`).join('');
+  const saOpts = gcpDiscovery.service_accounts.map((s) => `<option value="${esc(s)}">`).join('');
+  const geOpts = gcpDiscovery.ge_engines
+    .map((e) => `<option value="${esc(e.id)}">${esc(e.display_name || e.id)}</option>`)
+    .join('');
+
+  return `
+    <datalist id="dl-vpcs">${vpcOpts}</datalist>
+    <datalist id="dl-gsm-secrets">${secOpts}</datalist>
+    <datalist id="dl-buckets">${bktOpts}</datalist>
+    <datalist id="dl-service-accounts">${saOpts}</datalist>
+    <datalist id="dl-ge-engines">${geOpts}</datalist>
+  `;
+}
+
 function renderStep4() {
   const opt = getCurrentIntegration();
   const params = buildInstallParams();
   const warnings = detectSecurityWarnings(params);
   const scopesText = state.auth.oauth_scopes_override || getComputedScopes().join(', ');
+  const projDisplay = state.gcp.project_id || '<PROJECT_ID>';
 
-  let sapAuthFields = '';
-  if (opt.id === 'nobtp') {
-    sapAuthFields = `
-      <div class="grid-2">
-        <div class="field">
-          <label>SAP Base URL (ICM HTTPS)<span class="req-star">*</span></label>
-          <input type="url" class="mono" data-bind="auth.sap_base_url" value="${esc(state.auth.sap_base_url)}" placeholder="https://10.x.x.x:44300">
-          <span class="field-hint">Private SAP ICM endpoint reached over Direct VPC Egress / Interconnect.</span>
-        </div>
-        <div class="field">
-          <label>SAP Client<span class="req-star">*</span></label>
-          <input type="text" class="mono" data-bind="auth.sap_client" value="${esc(state.auth.sap_client)}" placeholder="100">
-        </div>
-        <div class="field">
-          <label>SAP Virtual Host / Cert CN (SAP_VHOST)</label>
-          <input type="text" class="mono" data-bind="auth.sap_vhost" value="${esc(state.auth.sap_vhost)}" placeholder="Optional TLS SNI hostname from /nSTRUST">
-        </div>
-        <div class="field">
-          <label>Exported SAP ICM Certificate File</label>
-          <input type="text" class="mono" data-bind="auth.sap_ca_cert_file" value="${esc(state.auth.sap_ca_cert_file)}" placeholder="sap_icm_cert.pem">
-        </div>
-        <div class="field">
-          <label>Startup $metadata User (/nSU01)<span class="req-star">*</span></label>
-          <input type="text" class="mono" data-bind="auth.sap_metadata_user" value="${esc(state.auth.sap_metadata_user)}" placeholder="SAP_META_RO">
-          <span class="field-hint">Schema-only user isolated to container startup; never used for user queries.</span>
-        </div>
-        <div class="field">
-          <label>Startup $metadata Password (GSM Secret Name)<span class="req-star">*</span></label>
-          <input type="text" class="mono" data-bind="auth.sap_metadata_password_gsm_secret" value="${esc(state.auth.sap_metadata_password_gsm_secret)}" placeholder="sap-metadata-password">
-        </div>
-        <div class="field">
-          <label>SAP SOAUTH2 Client ID<span class="req-star">*</span></label>
-          <input type="text" class="mono" data-bind="auth.oauth_client_id" value="${esc(state.auth.oauth_client_id)}">
-        </div>
-        <div class="field">
-          <label>SOAUTH2 Client Secret (GSM Secret Name)<span class="req-star">*</span></label>
-          <input type="text" class="mono" data-bind="auth.oauth_client_secret_gsm_name" value="${esc(state.auth.oauth_client_secret_gsm_name)}">
-        </div>
-        <div class="field">
-          <label>SOAUTH2 Authorize Endpoint URL<span class="req-star">*</span></label>
-          <input type="url" class="mono" data-bind="auth.oauth_authorize_url" value="${esc(state.auth.oauth_authorize_url)}">
-        </div>
-        <div class="field">
-          <label>SOAUTH2 Token Endpoint URL<span class="req-star">*</span></label>
-          <input type="url" class="mono" data-bind="auth.oauth_token_url" value="${esc(state.auth.oauth_token_url)}">
-        </div>
-      </div>`;
-  } else if (opt.id === 'btp_pp') {
-    sapAuthFields = `
-      <div class="grid-2">
-        <div class="field">
-          <label>SAP Virtual Host URL (via Cloud Connector)<span class="req-star">*</span></label>
-          <input type="url" class="mono" data-bind="auth.sap_base_url" value="${esc(state.auth.sap_base_url)}" placeholder="https://s4hana.virtual:44300">
-        </div>
-        <div class="field">
-          <label>SAP Client<span class="req-star">*</span></label>
-          <input type="text" class="mono" data-bind="auth.sap_client" value="${esc(state.auth.sap_client)}">
-        </div>
-        <div class="field">
-          <label>BTP XSUAA Client ID (User Login)<span class="req-star">*</span></label>
-          <input type="text" class="mono" data-bind="auth.oauth_client_id" value="${esc(state.auth.oauth_client_id)}">
-        </div>
-        <div class="field">
-          <label>XSUAA Client Secret (GSM Secret Name)<span class="req-star">*</span></label>
-          <input type="text" class="mono" data-bind="auth.oauth_client_secret_gsm_name" value="${esc(state.auth.oauth_client_secret_gsm_name)}">
-        </div>
-        <div class="field">
-          <label>XSUAA Authorize URL<span class="req-star">*</span></label>
-          <input type="url" class="mono" data-bind="auth.oauth_authorize_url" value="${esc(state.auth.oauth_authorize_url)}">
-        </div>
-        <div class="field">
-          <label>XSUAA Token URL<span class="req-star">*</span></label>
-          <input type="url" class="mono" data-bind="auth.oauth_token_url" value="${esc(state.auth.oauth_token_url)}">
-        </div>
-        <div class="field">
-          <label>BTP Destination Name (OAuth2SAMLBearerAssertion)<span class="req-star">*</span></label>
-          <input type="text" class="mono" data-bind="auth.btp_destination_name" value="${esc(state.auth.btp_destination_name)}">
-        </div>
-        <div class="field">
-          <label>BTP Destination Service API URL<span class="req-star">*</span></label>
-          <input type="url" class="mono" data-bind="auth.btp_dest_api_url" value="${esc(state.auth.btp_dest_api_url)}">
-        </div>
-        <div class="field">
-          <label>BTP Destination Token URL<span class="req-star">*</span></label>
-          <input type="url" class="mono" data-bind="auth.btp_dest_token_url" value="${esc(state.auth.btp_dest_token_url)}">
-        </div>
-        <div class="field">
-          <label>BTP Destination Client ID<span class="req-star">*</span></label>
-          <input type="text" class="mono" data-bind="auth.btp_dest_client_id" value="${esc(state.auth.btp_dest_client_id)}">
-        </div>
-        <div class="field">
-          <label>BTP Destination Secret (GSM Secret Name)<span class="req-star">*</span></label>
-          <input type="text" class="mono" data-bind="auth.btp_dest_client_secret_gsm_name" value="${esc(state.auth.btp_dest_client_secret_gsm_name)}">
-        </div>
-        <div class="field">
-          <label>Startup $metadata Password (GSM Secret Name)<span class="req-star">*</span></label>
-          <input type="text" class="mono" data-bind="auth.sap_metadata_password_gsm_secret" value="${esc(state.auth.sap_metadata_password_gsm_secret)}">
-        </div>
-      </div>`;
-  } else if (opt.id === 'sap_mcp_btp') {
-    sapAuthFields = `
-      <div class="field">
-        <label>Managed SAP BTP MCP Server URL(s) (Comma-Separated)<span class="req-star">*</span></label>
-        <input type="text" class="mono" data-bind="auth.btp_mcp_server_urls" value="${esc(state.auth.btp_mcp_server_urls)}" placeholder="https://sap-mcp.cfapps.us10.hana.ondemand.com/mcp/sales,https://.../mcp/stock">
-        <span class="field-hint">ADK skips Cloud Run IAM (SAP_MCP_SKIP_CLOUD_RUN_IAM=true) and sends delegated XSUAA/IAS Bearer tokens directly to SAP BTP.</span>
-      </div>
-      <div class="grid-2">
-        <div class="field">
-          <label>BTP XSUAA / SAP IAS Client ID<span class="req-star">*</span></label>
-          <input type="text" class="mono" data-bind="auth.oauth_client_id" value="${esc(state.auth.oauth_client_id)}">
-        </div>
-        <div class="field">
-          <label>OAuth Client Secret (GSM Secret Name)<span class="req-star">*</span></label>
-          <input type="text" class="mono" data-bind="auth.oauth_client_secret_gsm_name" value="${esc(state.auth.oauth_client_secret_gsm_name)}">
-        </div>
-        <div class="field">
-          <label>XSUAA / IAS Authorize Endpoint URL<span class="req-star">*</span></label>
-          <input type="url" class="mono" data-bind="auth.oauth_authorize_url" value="${esc(state.auth.oauth_authorize_url)}">
-        </div>
-        <div class="field">
-          <label>XSUAA / IAS Token Endpoint URL<span class="req-star">*</span></label>
-          <input type="url" class="mono" data-bind="auth.oauth_token_url" value="${esc(state.auth.oauth_token_url)}">
-        </div>
-      </div>`;
-  } else {
-    sapAuthFields = `
-      <div class="field">
-        <label>SAP Joule Open A2A Agent Card URL (/.well-known/agent.json)<span class="req-star">*</span></label>
-        <input type="url" class="mono" data-bind="auth.joule_agent_card_url" value="${esc(state.auth.joule_agent_card_url)}">
-        <span class="field-hint">Validated live by register_ge_frontdoor.py before registering a2aAgentDefinition in Gemini Enterprise.</span>
-      </div>
-      <div class="grid-2">
-        <div class="field">
-          <label>SAP IAS / XSUAA Client ID<span class="req-star">*</span></label>
-          <input type="text" class="mono" data-bind="auth.oauth_client_id" value="${esc(state.auth.oauth_client_id)}">
-        </div>
-        <div class="field">
-          <label>OAuth Client Secret (GSM Secret Name)<span class="req-star">*</span></label>
-          <input type="text" class="mono" data-bind="auth.oauth_client_secret_gsm_name" value="${esc(state.auth.oauth_client_secret_gsm_name)}">
-        </div>
-        <div class="field">
-          <label>IAS / XSUAA Authorize Endpoint URL<span class="req-star">*</span></label>
-          <input type="url" class="mono" data-bind="auth.oauth_authorize_url" value="${esc(state.auth.oauth_authorize_url)}">
-        </div>
-        <div class="field">
-          <label>IAS / XSUAA Token Endpoint URL<span class="req-star">*</span></label>
-          <input type="url" class="mono" data-bind="auth.oauth_token_url" value="${esc(state.auth.oauth_token_url)}">
-        </div>
-      </div>`;
+  // Build secret helper commands for every secret required by this option
+  const requiredSecrets = [
+    { label: 'OAuth Client Secret', name: state.auth.oauth_client_secret_gsm_name || 'sap-oauth-client-secret' }
+  ];
+  if (opt.id === 'nobtp' || opt.id === 'btp_pp') {
+    requiredSecrets.push({
+      label: 'SAP $metadata User Password',
+      name: state.auth.sap_metadata_password_gsm_secret || 'sap-metadata-password'
+    });
+  }
+  if (opt.id === 'btp_pp') {
+    requiredSecrets.push({
+      label: 'BTP Destination Secret',
+      name: state.auth.btp_dest_client_secret_gsm_name || 'sap-btp-dest-secret'
+    });
   }
 
-  const gsmHelperCmd = `printf '%s' '<YOUR_SECRET>' | gcloud secrets create ${state.auth.oauth_client_secret_gsm_name || 'sap-oauth-client-secret'} --data-file=- --project=${state.gcp.project_id || '<PROJECT_ID>'}`;
+  const secretCmdStrips = requiredSecrets
+    .map((s, idx) => {
+      const exists = gcpDiscovery.loaded && gcpDiscovery.secrets.includes(s.name);
+      if (exists) return '';
+      const cmd = `printf '%s' '<SECRET_VALUE>' | gcloud secrets create ${s.name} --data-file=- --project=${projDisplay}`;
+      return `
+        <div class="copy-cmd-strip">
+          <code># ${esc(s.label)}: ${esc(cmd)}</code>
+          <button type="button" class="btn btn-tonal btn-sm" data-copy-secret-cmd="${idx}">Copy</button>
+        </div>`;
+    })
+    .filter(Boolean)
+    .join('');
+
+  // Section 4A: SAP Backend & TLS (Options 1 & 2, or BTP MCP / Joule URLs for 3 & 4)
+  let card4A = '';
+  if (opt.id === 'nobtp') {
+    card4A = `
+      <section class="m3-card">
+        <div class="m3-card-header">
+          <div class="m3-card-title"><span class="step-sub-badge">4A</span>SAP Backend &amp; TLS Trust (From SAP Basis)</div>
+          <span class="pill-tag blue">Direct Private VPC</span>
+        </div>
+        <div class="grid-3">
+          <div class="field">
+            <label>SAP Base URL (ICM HTTPS)<span class="req-star">*</span></label>
+            <input type="url" class="mono" data-bind="auth.sap_base_url" value="${esc(state.auth.sap_base_url)}" placeholder="https://10.x.x.x:44300">
+            <span class="field-hint">Private SAP ICM endpoint reached over Direct VPC Egress.</span>
+          </div>
+          <div class="field">
+            <label>SAP Client<span class="req-star">*</span></label>
+            <input type="text" class="mono" data-bind="auth.sap_client" value="${esc(state.auth.sap_client)}" placeholder="100">
+          </div>
+          <div class="field">
+            <label>SAP Cert Hostname (SAP_VHOST)</label>
+            <input type="text" class="mono" data-bind="auth.sap_vhost" value="${esc(state.auth.sap_vhost)}" placeholder="Auto-filled from uploaded cert CN">
+            <span class="field-hint">TLS SNI hostname when SAP_BASE_URL uses a private IP.</span>
+          </div>
+        </div>
+
+        ${renderCertControl()}
+
+        <div class="grid-2">
+          <div class="field">
+            <label>Startup $metadata Technical User (/nSU01)<span class="req-star">*</span></label>
+            <input type="text" class="mono" data-bind="auth.sap_metadata_user" value="${esc(state.auth.sap_metadata_user)}" placeholder="e.g. SAP_META_RO">
+            <span class="field-hint">Isolated to startup $metadata compilation; never used on runtime user queries.</span>
+          </div>
+          <div class="field">
+            <label>Startup $metadata Password (GSM Secret Name)<span class="req-star">*</span> ${gsmStatusBadge(state.auth.sap_metadata_password_gsm_secret)}</label>
+            <input type="text" class="mono" list="dl-gsm-secrets" data-bind="auth.sap_metadata_password_gsm_secret" value="${esc(state.auth.sap_metadata_password_gsm_secret)}" placeholder="sap-metadata-password">
+          </div>
+        </div>
+      </section>`;
+  } else if (opt.id === 'btp_pp') {
+    card4A = `
+      <section class="m3-card">
+        <div class="m3-card-header">
+          <div class="m3-card-title"><span class="step-sub-badge">4A</span>SAP Cloud Connector &amp; BTP Destination Service</div>
+          <span class="pill-tag blue">OAuth2SAMLBearerAssertion</span>
+        </div>
+        <div class="grid-3">
+          <div class="field">
+            <label>SAP Virtual Host URL (SCC)<span class="req-star">*</span></label>
+            <input type="url" class="mono" data-bind="auth.sap_base_url" value="${esc(state.auth.sap_base_url)}" placeholder="https://s4hana.virtual:44300">
+          </div>
+          <div class="field">
+            <label>SAP Client<span class="req-star">*</span></label>
+            <input type="text" class="mono" data-bind="auth.sap_client" value="${esc(state.auth.sap_client)}" placeholder="100">
+          </div>
+          <div class="field">
+            <label>BTP Destination Name<span class="req-star">*</span></label>
+            <input type="text" class="mono" data-bind="auth.btp_destination_name" value="${esc(state.auth.btp_destination_name)}" placeholder="S4HANA_PP">
+          </div>
+          <div class="field">
+            <label>BTP Destination API URL<span class="req-star">*</span></label>
+            <input type="url" class="mono" data-bind="auth.btp_dest_api_url" value="${esc(state.auth.btp_dest_api_url)}" placeholder="https://destination-configuration.cfapps.us10.hana.ondemand.com">
+          </div>
+          <div class="field">
+            <label>BTP Destination Token URL<span class="req-star">*</span></label>
+            <input type="url" class="mono" data-bind="auth.btp_dest_token_url" value="${esc(state.auth.btp_dest_token_url)}" placeholder="https://<subdomain>.authentication.us10.hana.ondemand.com/oauth/token">
+          </div>
+          <div class="field">
+            <label>BTP Destination Client ID<span class="req-star">*</span></label>
+            <input type="text" class="mono" data-bind="auth.btp_dest_client_id" value="${esc(state.auth.btp_dest_client_id)}" placeholder="sb-destination-...">
+          </div>
+          <div class="field">
+            <label>BTP Destination Secret (GSM Name)<span class="req-star">*</span> ${gsmStatusBadge(state.auth.btp_dest_client_secret_gsm_name)}</label>
+            <input type="text" class="mono" list="dl-gsm-secrets" data-bind="auth.btp_dest_client_secret_gsm_name" value="${esc(state.auth.btp_dest_client_secret_gsm_name)}" placeholder="sap-btp-dest-secret">
+          </div>
+          <div class="field">
+            <label>Startup $metadata User (/nSU01)</label>
+            <input type="text" class="mono" data-bind="auth.sap_metadata_user" value="${esc(state.auth.sap_metadata_user)}" placeholder="SAP_META_RO">
+          </div>
+          <div class="field">
+            <label>Startup $metadata Password (GSM Name)<span class="req-star">*</span> ${gsmStatusBadge(state.auth.sap_metadata_password_gsm_secret)}</label>
+            <input type="text" class="mono" list="dl-gsm-secrets" data-bind="auth.sap_metadata_password_gsm_secret" value="${esc(state.auth.sap_metadata_password_gsm_secret)}" placeholder="sap-metadata-password">
+          </div>
+        </div>
+      </section>`;
+  } else if (opt.id === 'sap_mcp_btp') {
+    card4A = `
+      <section class="m3-card">
+        <div class="m3-card-header">
+          <div class="m3-card-title"><span class="step-sub-badge">4A</span>Managed SAP BTP MCP Gateway Endpoints</div>
+          <span class="pill-tag green">Skips Cloud Run &amp; SAP Cert</span>
+        </div>
+        <div class="field">
+          <label>BTP-Hosted StreamableHTTP MCP Server URL(s) (Comma-Separated)<span class="req-star">*</span></label>
+          <input type="text" class="mono" data-bind="auth.btp_mcp_server_urls" value="${esc(state.auth.btp_mcp_server_urls)}" placeholder="https://sap-mcp-gw.cfapps.us10.hana.ondemand.com/mcp">
+          <span class="field-hint">ADK sets <code>SAP_MCP_SKIP_CLOUD_RUN_IAM=true</code> and forwards the user's delegated XSUAA/IAS OAuth Bearer token directly to SAP BTP.</span>
+        </div>
+      </section>`;
+  } else {
+    card4A = `
+      <section class="m3-card">
+        <div class="m3-card-header">
+          <div class="m3-card-title"><span class="step-sub-badge">4A</span>SAP Joule Open Agent2Agent (A2A) Card</div>
+          <span class="pill-tag green">Skips Cloud Run &amp; ADK</span>
+        </div>
+        <div class="field">
+          <label>SAP Joule Agent Card URL (<code>/.well-known/agent.json</code>)<span class="req-star">*</span></label>
+          <input type="url" class="mono" data-bind="auth.joule_agent_card_url" value="${esc(state.auth.joule_agent_card_url)}" placeholder="https://joule.btp.company.com/.well-known/agent.json">
+          <span class="field-hint">Validated live by <code>register_ge_frontdoor.py</code> before wiring <code>a2aAgentDefinition</code> in Gemini Enterprise.</span>
+        </div>
+      </section>`;
+  }
+
+  // OAuth Quick Builder strip
+  const oauthQuickBuilder =
+    opt.id === 'nobtp'
+      ? `<div class="quick-builder-strip">
+           <div class="field">
+             <label>Quick-Fill SAP OAuth URLs from Browser-Reachable Edge Host</label>
+             <input type="url" id="input-oauth-edge-host" class="mono" value="${esc(state.oauthEdgeQuickHost)}" placeholder="e.g. https://sap-oauth.company.com (ALB / Cloud Armor edge)">
+           </div>
+           <button type="button" id="btn-build-oauth-urls" class="btn btn-tonal btn-sm">Build Authorize &amp; Token URLs</button>
+         </div>`
+      : `<div class="quick-builder-strip">
+           <div class="field">
+             <label>Quick-Fill BTP XSUAA URLs · Subdomain</label>
+             <input type="text" id="input-btp-subdomain" class="mono" value="${esc(state.btpQuickSubdomain)}" placeholder="e.g. acme-prod">
+           </div>
+           <div class="field" style="max-width:160px">
+             <label>BTP Region</label>
+             <input type="text" id="input-btp-region" class="mono" value="${esc(state.btpQuickRegion)}" placeholder="us10 / eu10">
+           </div>
+           <button type="button" id="btn-build-btp-urls" class="btn btn-tonal btn-sm">Build XSUAA URLs</button>
+         </div>`;
 
   return `
+    ${renderDatalists()}
     <div class="hero-header">
       <div>
         <div class="hero-kicker">Step 4 of 5 · Dynamic Parameters (${esc(opt.shortLabel)})</div>
-        <h2 class="hero-title">Configure Endpoints, OAuth Secret Names &amp; Google Cloud Targets</h2>
-        <p class="hero-desc">Only parameters required for <strong>${esc(opt.label)}</strong> are shown below. Never enter plaintext passwords—provide Google Secret Manager secret names only.</p>
+        <h2 class="hero-title">Configure SAP Endpoints, OAuth Identity &amp; Google Cloud Targets</h2>
+        <p class="hero-desc">Only parameters required for <strong>${esc(opt.label)}</strong> appear below. Never paste raw passwords—provide Google Secret Manager secret names only.</p>
       </div>
+      ${
+        serverCapabilities.available && !serverCapabilities.readonly_hosting
+          ? `<button type="button" id="btn-gcp-autodiscover" class="btn btn-tonal" ${gcpDiscovery.loading ? 'disabled' : ''}>
+               <span class="material-symbols-outlined">auto_fix_high</span>
+               <span>${gcpDiscovery.loading ? 'Detecting from gcloud...' : 'Auto-Detect from gcloud'}</span>
+             </button>`
+          : ''
+      }
     </div>
+
+    ${
+      gcpDiscovery.loaded && gcpDiscovery.token_expired
+        ? `<div class="info-banner amber">
+             <span class="material-symbols-outlined">key_off</span>
+             <div>
+               <strong>gcloud session expired (${esc(gcpDiscovery.account)}):</strong> Pre-filled Project <code>${esc(gcpDiscovery.project_id)}</code>,
+               but could not list VPCs, Secret Manager secrets, or Gemini Enterprise Apps.<br>
+               Run <code>gcloud auth login</code> in your terminal, then click <strong>Auto-Detect from gcloud</strong> again.
+             </div>
+           </div>`
+        : ''
+    }
+
+    ${
+      gcpDiscovery.loaded && gcpDiscovery.authenticated
+        ? `<div class="info-banner green">
+             <span class="material-symbols-outlined">cloud_done</span>
+             <div>
+               <strong>Connected to active <code>gcloud</code> context:</strong> Project <code>${esc(gcpDiscovery.project_id)}</code>
+               (${esc(gcpDiscovery.account)}) · Found <strong>${gcpDiscovery.vpc_networks.length}</strong> VPC(s),
+               <strong>${gcpDiscovery.secrets.length}</strong> Secret Manager secret(s),
+               <strong>${gcpDiscovery.buckets.length}</strong> bucket(s), and
+               <strong>${gcpDiscovery.ge_engines.length}</strong> Gemini Enterprise App(s) — autocomplete enabled below!
+             </div>
+           </div>`
+        : ''
+    }
 
     ${
       warnings.length
@@ -907,9 +1125,11 @@ function renderStep4() {
         : ''
     }
 
+    ${card4A}
+
     <section class="m3-card">
       <div class="m3-card-header">
-        <div class="m3-card-title"><span class="material-symbols-outlined">vpn_key</span>SAP Endpoints &amp; OAuth 2.0 Authentication (${esc(opt.shortLabel)})</div>
+        <div class="m3-card-title"><span class="step-sub-badge">4B</span>OAuth 2.0 Identity &amp; Principal Propagation</div>
         <span class="pill-tag green">Zero Plaintext Secrets</span>
       </div>
 
@@ -918,12 +1138,28 @@ function renderStep4() {
         <button type="button" class="btn btn-tonal btn-sm" id="btn-copy-redirect">Copy URI</button>
       </div>
 
-      ${sapAuthFields}
+      ${oauthQuickBuilder}
 
-      <div class="grid-2" style="padding-top:4px">
+      <div class="grid-2">
+        <div class="field">
+          <label>${opt.id === 'nobtp' ? 'SAP SOAUTH2 Client ID' : 'BTP XSUAA / IAS Client ID'}<span class="req-star">*</span></label>
+          <input type="text" class="mono" data-bind="auth.oauth_client_id" value="${esc(state.auth.oauth_client_id)}" placeholder="${opt.id === 'nobtp' ? 'e.g. GE_SAP_CONN' : 'e.g. sb-ge-sap-btp!...'}">
+        </div>
+        <div class="field">
+          <label>OAuth Client Secret (GSM Secret Name)<span class="req-star">*</span> ${gsmStatusBadge(state.auth.oauth_client_secret_gsm_name)}</label>
+          <input type="text" class="mono" list="dl-gsm-secrets" data-bind="auth.oauth_client_secret_gsm_name" value="${esc(state.auth.oauth_client_secret_gsm_name)}" placeholder="sap-oauth-client-secret">
+        </div>
+        <div class="field">
+          <label>OAuth Authorize Endpoint URL (Browser-Reachable HTTPS)<span class="req-star">*</span></label>
+          <input type="url" class="mono" data-bind="auth.oauth_authorize_url" value="${esc(state.auth.oauth_authorize_url)}" placeholder="${opt.id === 'nobtp' ? 'https://sap-oauth.company.com/sap/bc/sec/oauth2/authorize?sap-client=100' : 'https://<subdomain>.authentication.us10.hana.ondemand.com/oauth/authorize'}">
+        </div>
+        <div class="field">
+          <label>OAuth Token Endpoint URL<span class="req-star">*</span></label>
+          <input type="url" class="mono" data-bind="auth.oauth_token_url" value="${esc(state.auth.oauth_token_url)}" placeholder="${opt.id === 'nobtp' ? 'https://sap-oauth.company.com/sap/bc/sec/oauth2/token?sap-client=100' : 'https://<subdomain>.authentication.us10.hana.ondemand.com/oauth/token'}">
+        </div>
         <div class="field">
           <label>OAuth Scopes (Comma-Separated)</label>
-          <input type="text" class="mono" data-bind="auth.oauth_scopes_override" value="${esc(scopesText)}" placeholder="${opt.id === 'nobtp' ? 'Auto-derived from Step 1 ZAPI_* scopes' : 'Optional custom XSUAA/IAS scopes'}">
+          <input type="text" class="mono" data-bind="auth.oauth_scopes_override" value="${esc(scopesText)}" placeholder="${opt.id === 'nobtp' ? 'Auto-derived from Step 1 ZAPI_* scopes' : 'Optional XSUAA/IAS scopes'}">
         </div>
         <div class="field">
           <label>Discovery Engine OAuth Protocol Flags</label>
@@ -940,25 +1176,22 @@ function renderStep4() {
         </div>
       </div>
 
-      <div class="copy-cmd-strip">
-        <code>${esc(gsmHelperCmd)}</code>
-        <button type="button" class="btn btn-tonal btn-sm" id="btn-copy-gsm-cmd">Copy gcloud</button>
-      </div>
+      ${secretCmdStrips ? `<div style="display:flex;flex-direction:column;gap:6px"><div class="field-hint" style="font-weight:600">Create missing Secret Manager entries via CLI (never paste passwords in UI):</div>${secretCmdStrips}</div>` : ''}
     </section>
 
     <section class="m3-card">
       <div class="m3-card-header">
-        <div class="m3-card-title"><span class="material-symbols-outlined">cloud</span>Google Cloud &amp; Gemini Enterprise Parameters</div>
+        <div class="m3-card-title"><span class="step-sub-badge">4C</span>Google Cloud &amp; Gemini Enterprise Targets</div>
       </div>
 
       <div class="grid-3">
         <div class="field">
           <label>GCP Project ID<span class="req-star">*</span></label>
-          <input type="text" class="mono" data-bind="gcp.project_id" value="${esc(state.gcp.project_id)}">
+          <input type="text" class="mono" data-bind="gcp.project_id" value="${esc(state.gcp.project_id)}" placeholder="e.g. my-sap-gcp-project">
         </div>
         <div class="field">
           <label>GCP Region<span class="req-star">*</span></label>
-          <input type="text" class="mono" data-bind="gcp.region" value="${esc(state.gcp.region)}">
+          <input type="text" class="mono" data-bind="gcp.region" value="${esc(state.gcp.region)}" placeholder="us-central1">
         </div>
         <div class="field">
           <label>Gemini Enterprise Location</label>
@@ -970,32 +1203,32 @@ function renderStep4() {
         </div>
         <div class="field">
           <label>Gemini Enterprise Engine (App) ID<span class="req-star">*</span></label>
-          <input type="text" class="mono" data-bind="gcp.gemini_enterprise_engine_id" value="${esc(state.gcp.gemini_enterprise_engine_id)}">
+          <input type="text" class="mono" list="dl-ge-engines" data-bind="gcp.gemini_enterprise_engine_id" value="${esc(state.gcp.gemini_enterprise_engine_id)}" placeholder="e.g. ge-sap-enterprise-app">
         </div>
         <div class="field">
           <label>Discovery Engine Authorization ID<span class="req-star">*</span></label>
-          <input type="text" class="mono" data-bind="gcp.ge_authorization_id" value="${esc(state.gcp.ge_authorization_id)}">
+          <input type="text" class="mono" data-bind="gcp.ge_authorization_id" value="${esc(state.gcp.ge_authorization_id)}" placeholder="sap-enterprise-oauth">
         </div>
         <div class="field">
           <label>Agent Display Name</label>
-          <input type="text" data-bind="gcp.agent_display_name" value="${esc(state.gcp.agent_display_name)}">
+          <input type="text" data-bind="gcp.agent_display_name" value="${esc(state.gcp.agent_display_name)}" placeholder="SAP Enterprise Specialist">
         </div>
       </div>
 
       ${
         opt.usesCloudRun
           ? `<div style="border-top:1px solid var(--md-sys-color-outline-variant);padding-top:14px">
-               <div class="field-hint" style="font-weight:700;margin-bottom:10px">Private Cloud Run BYO-MCP &amp; BigQuery Metering (Options 1 &amp; 2)</div>
+               <div class="field-hint" style="font-weight:700;margin-bottom:10px">Private Cloud Run BYO-MCP &amp; BigQuery Metering</div>
                <div class="grid-3">
                  <div class="field">
                    <label>Cloud Run Service Name</label>
-                   <input type="text" class="mono" data-bind="gcp.cloud_run_service" value="${esc(state.gcp.cloud_run_service)}">
+                   <input type="text" class="mono" data-bind="gcp.cloud_run_service" value="${esc(state.gcp.cloud_run_service)}" placeholder="sap-odata-mcp">
                  </div>
                  ${
                    opt.id === 'nobtp'
                      ? `<div class="field">
                           <label>Direct VPC Network<span class="req-star">*</span></label>
-                          <input type="text" class="mono" data-bind="gcp.vpc_network" value="${esc(state.gcp.vpc_network)}">
+                          <input type="text" class="mono" list="dl-vpcs" data-bind="gcp.vpc_network" value="${esc(state.gcp.vpc_network)}" placeholder="Select or type VPC reaching SAP">
                         </div>
                         <div class="field">
                           <label>VPC Subnet (Optional)</label>
@@ -1005,15 +1238,15 @@ function renderStep4() {
                  }
                  <div class="field">
                    <label>BigQuery Metering Dataset</label>
-                   <input type="text" class="mono" data-bind="metering.bq_dataset" value="${esc(state.metering.bq_dataset)}">
+                   <input type="text" class="mono" data-bind="metering.bq_dataset" value="${esc(state.metering.bq_dataset)}" placeholder="sap_mcp_governance">
                  </div>
                  <div class="field">
                    <label>Cloud Logging Sink Name</label>
-                   <input type="text" class="mono" data-bind="metering.sink_name" value="${esc(state.metering.sink_name)}">
+                   <input type="text" class="mono" data-bind="metering.sink_name" value="${esc(state.metering.sink_name)}" placeholder="sap-byomcp-telemetry-sink">
                  </div>
                  <div class="field">
                    <label>BigQuery Location</label>
-                   <input type="text" class="mono" data-bind="metering.bq_location" value="${esc(state.metering.bq_location)}">
+                   <input type="text" class="mono" data-bind="metering.bq_location" value="${esc(state.metering.bq_location)}" placeholder="US / EU">
                  </div>
                </div>
              </div>`
@@ -1027,15 +1260,15 @@ function renderStep4() {
                <div class="grid-3">
                  <div class="field">
                    <label>GCS Staging Bucket<span class="req-star">*</span></label>
-                   <input type="text" class="mono" data-bind="gcp.staging_bucket" value="${esc(state.gcp.staging_bucket)}">
+                   <input type="text" class="mono" list="dl-buckets" data-bind="gcp.staging_bucket" value="${esc(state.gcp.staging_bucket)}" placeholder="gs://<project>-adk-staging">
                  </div>
                  <div class="field">
                    <label>Agent Engine Service Account<span class="req-star">*</span></label>
-                   <input type="text" class="mono" data-bind="gcp.agent_engine_sa" value="${esc(state.gcp.agent_engine_sa)}">
+                   <input type="text" class="mono" list="dl-service-accounts" data-bind="gcp.agent_engine_sa" value="${esc(state.gcp.agent_engine_sa)}" placeholder="agent-engine-sa@<project>.iam.gserviceaccount.com">
                  </div>
                  <div class="field">
-                   <label>Gemini Model &amp; Endpoint</label>
-                   <input type="text" class="mono" data-bind="gcp.agent_model" value="${esc(state.gcp.agent_model)}">
+                   <label>Gemini Model (Global Endpoint)</label>
+                   <input type="text" class="mono" data-bind="gcp.agent_model" value="${esc(state.gcp.agent_model)}" placeholder="gemini-3-flash-preview">
                  </div>
                </div>
              </div>`
@@ -1059,6 +1292,7 @@ function renderStep5() {
   const agyPrompt = buildAntigravityPrompt(params);
   const opt = getCurrentIntegration();
   const warnings = detectSecurityWarnings(params);
+  const missingLive = detectMissingLiveFields(params);
 
   const tabContent = {
     install_params: JSON.stringify(params, null, 2),
@@ -1066,6 +1300,22 @@ function renderStep5() {
     basis_handoff: handoffMd,
     agy_prompt: agyPrompt
   }[state.activePreviewTab];
+
+  let readinessBanner = '';
+  if (missingLive.length) {
+    readinessBanner = `
+      <div class="info-banner ${params.all_apis_enabled ? 'amber' : 'blue'}">
+        <span class="material-symbols-outlined">${params.all_apis_enabled ? 'warning' : 'science'}</span>
+        <div>
+          <strong>${
+            params.all_apis_enabled
+              ? 'Missing Live Deployment Fields (fill in Step 4 before running deploy_commands.sh):'
+              : 'Offline Dry-Run Ready (fill these in Step 4 once SAP Basis replies before live deploy):'
+          }</strong><br>
+          ${missingLive.map((m) => `• ${esc(m)}`).join('&nbsp;&nbsp;')}
+        </div>
+      </div>`;
+  }
 
   let validationHtml = '';
   if (state.lastRunResult) {
@@ -1108,6 +1358,8 @@ function renderStep5() {
       </div>
     </div>
 
+    ${readinessBanner}
+
     <section class="m3-card">
       <div class="grid-3">
         <div class="choice-card" style="cursor:default">
@@ -1125,7 +1377,7 @@ function renderStep5() {
         <div class="choice-card" style="cursor:default">
           <span class="pill-tag purple" style="width:fit-content">Autonomy &amp; Governance</span>
           <div class="choice-card-title"><code>${esc(params.autonomy.mode)}</code></div>
-          <div class="choice-card-desc">Project: <code>${esc(params.gcp.project_id)}</code> (${esc(params.gcp.region)})</div>
+          <div class="choice-card-desc">Project: <code>${esc(params.gcp.project_id || 'Unset (Dry-Run)')}</code> (${esc(params.gcp.region)})</div>
         </div>
       </div>
 
@@ -1182,6 +1434,117 @@ function renderStep5() {
       <span class="field-hint">Live cloud commands stay inside <code>deploy_commands.sh</code> until you explicitly run them.</span>
     </div>
   `;
+}
+
+function concreteHostnameFromCn(cn) {
+  const val = (cn || '').trim();
+  if (!val) return '';
+  return val.startsWith('*.') ? `s4h.${val.slice(2)}` : val;
+}
+
+async function handleCertFileUpload(file) {
+  if (!file) return;
+  state.certError = '';
+  const content = await file.text();
+  if (/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/.test(content)) {
+    state.certError = 'Private key detected! Export ONLY the SAP public X.509 certificate from /nSTRUST.';
+    render();
+    return;
+  }
+  if (!serverCapabilities.available || serverCapabilities.readonly_hosting) {
+    state.auth.sap_ca_cert_file = file.name;
+    state.certMeta = { path: file.name, cn: '', not_after: 'Validated locally on scaffold' };
+    showToast(`Selected ${file.name} (copy into repo root before running deploy)`);
+    render();
+    return;
+  }
+  try {
+    const resp = await fetch('/api/upload-cert', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ filename: file.name, content })
+    });
+    const data = await resp.json();
+    if (!resp.ok || !data.ok) {
+      state.certError = data.error || `Upload failed (HTTP ${resp.status})`;
+    } else {
+      state.auth.sap_ca_cert_file = data.path;
+      state.auth.use_public_ca = false;
+      state.certMeta = data;
+      const suggestedHost = concreteHostnameFromCn(data.cn);
+      if (suggestedHost && !state.auth.sap_vhost) {
+        state.auth.sap_vhost = suggestedHost;
+      }
+      await refreshWorkspaceCerts();
+      showToast(`Uploaded public cert (${data.cn ? `CN=${data.cn}` : data.name})`);
+    }
+  } catch (err) {
+    state.certError = `Upload error: ${err.message}`;
+  }
+  render();
+}
+
+async function refreshWorkspaceCerts() {
+  if (!serverCapabilities.available || serverCapabilities.readonly_hosting) return;
+  try {
+    const resp = await fetch('/api/workspace-detect');
+    if (resp.ok) {
+      const data = await resp.json();
+      workspaceCerts = data.certs || [];
+      if (!state.auth.sap_ca_cert_file && workspaceCerts.length) {
+        state.auth.sap_ca_cert_file = workspaceCerts[0].path;
+        state.certMeta = workspaceCerts[0];
+        const suggestedHost = concreteHostnameFromCn(workspaceCerts[0].cn);
+        if (suggestedHost && !state.auth.sap_vhost) {
+          state.auth.sap_vhost = suggestedHost;
+        }
+      }
+    }
+  } catch {
+    workspaceCerts = [];
+  }
+}
+
+async function runGcpAutoDiscover() {
+  gcpDiscovery.loading = true;
+  render();
+  try {
+    const q = new URLSearchParams();
+    if (state.gcp.project_id) q.set('project', state.gcp.project_id);
+    if (state.gcp.ge_location) q.set('ge_location', state.gcp.ge_location);
+    const resp = await fetch(`/api/gcp-discover?${q.toString()}`);
+    if (resp.ok) {
+      const data = await resp.json();
+      gcpDiscovery = { ...data, loaded: true, loading: false };
+      if (!state.gcp.project_id && data.project_id) state.gcp.project_id = data.project_id;
+      if (data.region) state.gcp.region = data.region;
+      if (data.authenticated) {
+        if (!state.gcp.vpc_network && data.vpc_networks?.length) {
+          const preferred = data.vpc_networks.find((v) => v !== 'default') || data.vpc_networks[0];
+          state.gcp.vpc_network = preferred;
+        }
+        if (!state.gcp.staging_bucket && data.buckets?.length) {
+          state.gcp.staging_bucket = data.buckets.find((b) => b.includes('staging') || b.includes('adk')) || data.buckets[0];
+        }
+        if (!state.gcp.agent_engine_sa && data.service_accounts?.length) {
+          state.gcp.agent_engine_sa =
+            data.service_accounts.find((s) => s.includes('agent') || s.includes('sap')) || data.service_accounts[0];
+        }
+        if (!state.gcp.gemini_enterprise_engine_id && data.ge_engines?.length) {
+          state.gcp.gemini_enterprise_engine_id = data.ge_engines[0].id;
+        }
+        showToast(`Auto-detected GCP context (${data.project_id})`);
+      } else if (data.token_expired) {
+        showToast('gcloud session expired — run gcloud auth login in terminal');
+      } else {
+        showToast('No active gcloud login found — run gcloud auth login first');
+      }
+    }
+  } catch (err) {
+    gcpDiscovery.loading = false;
+    showToast(`GCP discovery failed: ${err.message}`);
+  }
+  render();
 }
 
 function attachStageEvents() {
@@ -1335,13 +1698,6 @@ function attachStageEvents() {
     state.integrationOption = newOptId;
     const opt = getCurrentIntegration();
     state.frontdoorPattern = opt.defaultPattern;
-    if (newOptId === 'nobtp' && state.auth.oauth_authorize_url.includes('hana.ondemand.com')) {
-      state.auth.oauth_authorize_url = 'https://sap-oauth-edge.customer.example.com/sap/bc/sec/oauth2/authorize';
-      state.auth.oauth_token_url = 'https://sap-oauth-edge.customer.example.com/sap/bc/sec/oauth2/token';
-    } else if (newOptId !== 'nobtp' && state.auth.oauth_authorize_url.includes('/sap/bc/sec/oauth2/')) {
-      state.auth.oauth_authorize_url = 'https://subdomain.authentication.us10.hana.ondemand.com/oauth/authorize';
-      state.auth.oauth_token_url = 'https://subdomain.authentication.us10.hana.ondemand.com/oauth/token';
-    }
     state.lastRunResult = null;
     render();
   }
@@ -1355,20 +1711,95 @@ function attachStageEvents() {
   const selPat = document.getElementById('select-frontdoor-pattern');
   if (selPat) selPat.addEventListener('change', (e) => { state.frontdoorPattern = e.target.value; render(); });
 
-  // Step 4 bindings
+  // Step 4 events: Cert Upload, Dropzone, Pick Chip, Public CA Toggle
+  const chkPublicCa = document.getElementById('chk-use-public-ca');
+  if (chkPublicCa) {
+    chkPublicCa.addEventListener('change', (e) => {
+      state.auth.use_public_ca = e.target.checked;
+      state.certError = '';
+      render();
+    });
+  }
+
+  const certUpload = document.getElementById('cert-upload-input');
+  if (certUpload) {
+    certUpload.addEventListener('change', (e) => handleCertFileUpload(e.target.files?.[0]));
+  }
+
+  const dropzone = document.getElementById('cert-dropzone');
+  if (dropzone) {
+    dropzone.addEventListener('dragover', (e) => {
+      e.preventDefault();
+      dropzone.classList.add('dragover');
+    });
+    dropzone.addEventListener('dragleave', () => dropzone.classList.remove('dragover'));
+    dropzone.addEventListener('drop', (e) => {
+      e.preventDefault();
+      dropzone.classList.remove('dragover');
+      handleCertFileUpload(e.dataTransfer?.files?.[0]);
+    });
+  }
+
+  stage.querySelectorAll('[data-pick-cert]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const picked = workspaceCerts.find((c) => c.path === btn.dataset.pickCert);
+      if (!picked) return;
+      state.auth.use_public_ca = false;
+      state.auth.sap_ca_cert_file = picked.path;
+      state.certMeta = picked;
+      state.certError = '';
+      const suggestedHost = concreteHostnameFromCn(picked.cn);
+      if (suggestedHost) state.auth.sap_vhost = suggestedHost;
+      showToast(`Selected ${picked.path}${suggestedHost ? ` · SAP_VHOST=${suggestedHost}` : ''}`);
+      render();
+    });
+  });
+
+  // Step 4: Quick OAuth URL builders
+  const btnBuildOauth = document.getElementById('btn-build-oauth-urls');
+  if (btnBuildOauth) {
+    btnBuildOauth.addEventListener('click', () => {
+      const rawHost = (document.getElementById('input-oauth-edge-host').value || '').trim().replace(/\/+$/, '');
+      if (!rawHost) return showToast('Enter your browser-reachable OAuth edge host first');
+      state.oauthEdgeQuickHost = rawHost;
+      const clientQ = state.auth.sap_client ? `?sap-client=${encodeURIComponent(state.auth.sap_client)}` : '';
+      state.auth.oauth_authorize_url = `${rawHost}/sap/bc/sec/oauth2/authorize${clientQ}`;
+      state.auth.oauth_token_url = `${rawHost}/sap/bc/sec/oauth2/token${clientQ}`;
+      showToast('Populated SAP SOAUTH2 Authorize & Token URLs');
+      render();
+    });
+  }
+
+  const btnBuildBtp = document.getElementById('btn-build-btp-urls');
+  if (btnBuildBtp) {
+    btnBuildBtp.addEventListener('click', () => {
+      const sub = (document.getElementById('input-btp-subdomain').value || '').trim();
+      const reg = (document.getElementById('input-btp-region').value || 'us10').trim();
+      if (!sub) return showToast('Enter your BTP subaccount subdomain first');
+      state.btpQuickSubdomain = sub;
+      state.btpQuickRegion = reg;
+      state.auth.oauth_authorize_url = `https://${sub}.authentication.${reg}.hana.ondemand.com/oauth/authorize`;
+      state.auth.oauth_token_url = `https://${sub}.authentication.${reg}.hana.ondemand.com/oauth/token`;
+      if (state.integrationOption === 'btp_pp') {
+        state.auth.btp_dest_token_url = `https://${sub}.authentication.${reg}.hana.ondemand.com/oauth/token`;
+        state.auth.btp_dest_api_url = `https://destination-configuration.cfapps.${reg}.hana.ondemand.com`;
+      }
+      showToast(`Populated SAP BTP (${reg}) OAuth URLs`);
+      render();
+    });
+  }
+
+  const btnGcpDiscover = document.getElementById('btn-gcp-autodiscover');
+  if (btnGcpDiscover) {
+    btnGcpDiscover.addEventListener('click', () => runGcpAutoDiscover());
+  }
+
+  // Step 4 field bindings
   stage.querySelectorAll('[data-bind]').forEach((input) => {
     const evt = input.tagName === 'SELECT' ? 'change' : 'input';
     input.addEventListener(evt, (e) => {
       const [section, key] = input.dataset.bind.split('.');
       state[section][key] = e.target.value.trim();
-      if (section === 'gcp' && key === 'project_id' && state.gcp.project_id) {
-        if (state.gcp.staging_bucket.includes('your-customer-gcp-project')) {
-          state.gcp.staging_bucket = `gs://${state.gcp.project_id}-adk-staging`;
-        }
-        if (state.gcp.agent_engine_sa.includes('your-customer-gcp-project')) {
-          state.gcp.agent_engine_sa = `agent-engine-sa@${state.gcp.project_id}.iam.gserviceaccount.com`;
-        }
-      }
       updateTopBarAndRail();
     });
     if (input.tagName !== 'SELECT') {
@@ -1385,13 +1816,14 @@ function attachStageEvents() {
 
   const btnCopyRedirect = document.getElementById('btn-copy-redirect');
   if (btnCopyRedirect) btnCopyRedirect.addEventListener('click', () => copyText(REDIRECT_URI, 'Copied Redirect URI'));
-  const btnCopyGsm = document.getElementById('btn-copy-gsm-cmd');
-  if (btnCopyGsm) {
-    btnCopyGsm.addEventListener('click', () => {
-      const cmd = `printf '%s' '<YOUR_SECRET>' | gcloud secrets create ${state.auth.oauth_client_secret_gsm_name || 'sap-oauth-client-secret'} --data-file=- --project=${state.gcp.project_id || '<PROJECT_ID>'}`;
-      copyText(cmd, 'Copied Secret Manager command');
+
+  stage.querySelectorAll('[data-copy-secret-cmd]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const codeEl = btn.parentElement.querySelector('code');
+      const cmd = codeEl.textContent.replace(/^#\s*[^:]+:\s*/, '');
+      copyText(cmd, 'Copied gcloud secrets create command');
     });
-  }
+  });
 
   // Step 5 events
   stage.querySelectorAll('[data-preview-tab]').forEach((tab) => {
@@ -1505,6 +1937,7 @@ async function bootstrap() {
   } catch {
     serverCapabilities = { available: false, readonly_hosting: true };
   }
+  await refreshWorkspaceCerts();
   render();
 }
 
