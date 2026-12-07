@@ -300,6 +300,53 @@ export const INDUSTRY_USE_CASES = [
     ]
   },
   {
+    id: 'procurement_p2p_sourcing',
+    industry: 'Procurement & Supply Chain (P2P)',
+    name: 'Purchase Requisition, PO & Product Sourcing Specialist',
+    icon: 'shopping_cart_checkout',
+    summary:
+      'Track pending Purchase Requisitions (BANF), inspect open Purchase Orders and delivery schedules, and cross-check Product Master plant lead times and material groups.',
+    ecc_equivalent:
+      'Wrap BAPI_PR_GETDETAIL, BAPI_PO_GETDETAIL1, and BAPI_MATERIAL_GET_ALL via /nSEGW.',
+    customizing_notes: [
+      'Pad numeric PurchaseOrder and PurchaseRequisition IDs to 10 characters (ALPHA) when filtering A_PurchaseOrder or A_PurchaseRequisitionHeader.',
+      'Use $expand=to_PurchaseOrderItem and explicit $select fields to avoid large payload scans on EKPO/EBAN.'
+    ],
+    future_plugins: [
+      'Supplier quotes & ASN PDFs in Google Drive / Gmail',
+      'BigQuery supplier lead-time & tariff risk analytics'
+    ],
+    apis: [
+      {
+        slug: 'purchase_order',
+        service_name: 'API_PURCHASEORDER_PROCESS_SRV',
+        odata_path: '/sap/opu/odata/sap/API_PURCHASEORDER_PROCESS_SRV/',
+        oauth_scope: 'ZAPI_PURCHASEORDER_PROCESS_SRV_0001',
+        pfcg_objects: 'M_BEST_BUK, M_BEST_EKG, M_BEST_EKO',
+        entities: 'A_PurchaseOrder, A_PurchaseOrderItem, A_PurOrdScheduleLine',
+        default_verbs: ['read', 'create', 'update']
+      },
+      {
+        slug: 'purchase_req',
+        service_name: 'API_PURCHASEREQ_PROCESS_SRV',
+        odata_path: '/sap/opu/odata/sap/API_PURCHASEREQ_PROCESS_SRV/',
+        oauth_scope: 'ZAPI_PURCHASEREQ_PROCESS_SRV_0001',
+        pfcg_objects: 'M_BANF_BSA, M_BANF_EKO, M_BANF_WRK',
+        entities: 'A_PurchaseRequisitionHeader, A_PurchaseRequisitionItem',
+        default_verbs: ['read', 'create', 'update']
+      },
+      {
+        slug: 'product',
+        service_name: 'API_PRODUCT_SRV',
+        odata_path: '/sap/opu/odata/sap/API_PRODUCT_SRV/',
+        oauth_scope: 'ZAPI_PRODUCT_SRV_0001',
+        pfcg_objects: 'M_MATE_MAN, M_MATE_WRK',
+        entities: 'A_Product, A_ProductDescription, A_ProductPlant',
+        default_verbs: ['read']
+      }
+    ]
+  },
+  {
     id: 'pharma_batch_quarantine',
     industry: 'Life Sciences, Pharma & Chemicals',
     name: 'GxP Batch Release, Cold-Chain & Shelf-Life Quarantine',
