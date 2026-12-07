@@ -58,6 +58,10 @@ def main() -> None:
 
     first_url = mcp_urls_raw.split(",")[0].split("=", 1)[-1].strip()
     mcp_audience = os.environ.get("SAP_MCP_CLOUD_RUN_AUDIENCE", "")
+    skip_cr_iam = (
+        os.environ.get("SAP_MCP_SKIP_CLOUD_RUN_IAM", "").strip().lower()
+        or ("true" if file_cfg.get("integration_option") == "sap_mcp_btp" else "false")
+    )
     ge_auth_id = os.environ.get("GE_AUTHORIZATION_ID") or file_cfg.get("ge_authorization_id", "sap-enterprise-oauth")
     agent_model = os.environ.get("AGENT_MODEL", "gemini-3-flash-preview")
     agent_model_location = os.environ.get("AGENT_MODEL_LOCATION", "global")
@@ -71,6 +75,7 @@ def main() -> None:
 
     os.environ["SAP_MCP_SERVER_URLS"] = mcp_urls_raw
     os.environ["SAP_MCP_SERVER_URL"] = first_url
+    os.environ["SAP_MCP_SKIP_CLOUD_RUN_IAM"] = skip_cr_iam
     if mcp_audience:
         os.environ["SAP_MCP_CLOUD_RUN_AUDIENCE"] = mcp_audience
     os.environ["GE_AUTHORIZATION_ID"] = ge_auth_id
@@ -97,6 +102,7 @@ def main() -> None:
     runtime_env = {
         "SAP_MCP_SERVER_URLS": mcp_urls_raw,
         "SAP_MCP_SERVER_URL": first_url,
+        "SAP_MCP_SKIP_CLOUD_RUN_IAM": skip_cr_iam,
         "GE_AUTHORIZATION_ID": ge_auth_id,
         "AGENT_MODEL": agent_model,
         "AGENT_MODEL_LOCATION": agent_model_location,

@@ -33,6 +33,7 @@ GE_AUTH_ID = os.environ.get("GE_AUTHORIZATION_ID", "sap-enterprise-oauth")
 DEFAULT_MCP_URL = os.environ.get("SAP_MCP_SERVER_URL", "https://127.0.0.1:8080/mcp/odata")
 RAW_MCP_URLS = os.environ.get("SAP_MCP_SERVER_URLS", DEFAULT_MCP_URL)
 EXPLICIT_AUDIENCE = os.environ.get("SAP_MCP_CLOUD_RUN_AUDIENCE", "").strip()
+SKIP_CLOUD_RUN_IAM = os.environ.get("SAP_MCP_SKIP_CLOUD_RUN_IAM", "false").strip().lower() == "true"
 AGENT_MODEL = os.environ.get("AGENT_MODEL", "gemini-3-flash-preview")
 AGENT_MODEL_LOCATION = os.environ.get("AGENT_MODEL_LOCATION", "global")
 AGENT_NAME = os.environ.get("AGENT_NAME", "sap_enterprise_frontdoor_specialist")
@@ -127,8 +128,9 @@ def _sap_delegated_header_provider(readonly_context: ReadonlyContext) -> dict[st
 class _SapMcpClientFactory:
     """Picklable per-endpoint HTTP client factory for Vertex AI Agent Engine serialization."""
 
-    def __init__(self, audience: str) -> None:
+    def __init__(self, audience: str, skip_cloud_run_iam: bool = False) -> None:
         self._audience = audience
+        self._skip_cloud_run_iam = skip_cloud_run_iam
 
     def __call__(
         self,
@@ -136,7 +138,7 @@ class _SapMcpClientFactory:
         timeout: httpx.Timeout | None = None,
         auth: httpx.Auth | None = None,
     ) -> httpx.AsyncClient:
-        effective_auth = auth or _CloudRunDualTokenAuth(self._audience)
+        effective_auth = auth if self._skip_cloud_run_iam else (auth or _CloudRunDualTokenAuth(self._audience))
         return create_mcp_http_client(headers=headers, timeout=timeout, auth=effective_auth)
 
 
@@ -169,7 +171,7 @@ def _build_sap_toolsets(raw_urls: str) -> list[McpToolset]:
                     url=url,
                     timeout=MCP_TIMEOUT_S,
                     sse_read_timeout=MCP_SSE_READ_TIMEOUT_S,
-                    httpx_client_factory=_SapMcpClientFactory(audience),
+                    httpx_client_factory=_SapMcpClientFactory(audience, skip_cloud_run_iam=SKIP_CLOUD_RUN_IAM),
                 ),
                 tool_name_prefix=f"{slug}_" if multi else None,
                 header_provider=_sap_delegated_header_provider,

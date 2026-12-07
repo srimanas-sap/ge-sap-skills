@@ -20,13 +20,16 @@ Most business stakeholders, Cloud Engineers, and developers start from a **busin
 
 ## Step-by-Step Advisory Workflow
 
-### Step 1: Gather 3 Plain-English Inputs (If Not Already Stated)
-Keep questions brief and jargon-free:
+### Step 1: Gather 3 Plain-English Inputs (Or Launch the GM3 Setup Wizard UI)
+> **Interactive UI Option**: Users who prefer a visual parameter form (checkboxes for SAP API activation, 4-option Integration dropdown, dynamic OAuth/endpoint fields, and 1-click validation) can launch `python3 setup-wizard/server.py --open` and pass the resulting `install_params.json` directly into `python3 setup-wizard/apply_install_params.py --params <path>`.
+
+If working conversationally in chat, keep questions brief and jargon-free:
 1. **Industry & Business Use Case**: What problem should the agent solve? (e.g., *Automotive Vehicle Recall*, *AP/AR Duplicate Invoice & 3-Way Match*, *Unplanned Plant Downtime*, *Order Backorder Triage*).
 2. **SAP Landscape**: Are they running **SAP S/4HANA** (On-Premise / RISE Private Cloud) or **SAP ECC 6.0**?
-3. **Execution Mode & Auth Path**:
-   - **Mode**: **Dry-Run / Architecture Blueprint** (test scaffolding & local validation now before SAP Basis touches SAP) vs. **Live Deployment** (SAP Basis prerequisites already completed)?
-   - **Auth Path** (from [GE_SAP_3_PATH_STEP_BY_STEP_GUIDE.md](../../../docs/GE_SAP_3_PATH_STEP_BY_STEP_GUIDE.md)): **Path 1 (`nobtp` Direct `SOAUTH2`)**, **Path 2 (`btp_pp` SAP BTP + Cloud Connector)**, or **Path 3 (`joule_a2a` SAP Joule)**.
+3. **Execution Mode, Autonomy & Integration Option**:
+   - **API Enablement / Mode**: Are the SAP APIs already enabled (Live Deployment) or pending Basis activation (Offline Dry-Run)?
+   - **Autonomy Mode**: `read_only` (default Day-1 `$0` Digital Access), `hitl_crud` (SoD + HMAC confirm), or `autonomous_crud` (threshold-governed).
+   - **Integration Option** (4 supported paths in [GE_SAP_3_PATH_STEP_BY_STEP_GUIDE.md](../../../docs/GE_SAP_3_PATH_STEP_BY_STEP_GUIDE.md)): **`nobtp`** (OAuth No BTP), **`btp_pp`** (BTP Principal Propagation), **`sap_mcp_btp`** (Managed SAP MCP on BTP), or **`joule_a2a`** (SAP Joule Open A2A).
 
 ---
 

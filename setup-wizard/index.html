@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="description" content="GE ↔ SAP Parameter-Driven Setup Wizard — Google Material 3 guided installer for SAP S/4HANA & ECC OData APIs, Autonomy Governance, OAuth 2.0 (No-BTP, BTP Principal Propagation, Managed SAP MCP on BTP, and SAP Joule A2A), and Google Cloud Gemini Enterprise.">
+  <title>GE ↔ SAP Setup Studio · Parameter-Driven Installer</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="./css/design-system-bindings.css">
+  <link rel="stylesheet" href="./css/wizard.css">
+</head>
+<body>
+  <header class="m3-top-app-bar">
+    <div class="m3-brand">
+      <div class="google-dots" aria-hidden="true">
+        <span class="g-blue"></span>
+        <span class="g-red"></span>
+        <span class="g-yellow"></span>
+        <span class="g-green"></span>
+      </div>
+      <h1 class="brand-title">
+        <span>GE ↔ SAP Setup Studio</span>
+        <span class="brand-subtitle">Parameter-Driven Installer</span>
+      </h1>
+    </div>
+
+    <div class="top-bar-actions">
+      <span id="chip-exec-mode" class="status-chip dryrun">
+        <span class="material-symbols-outlined" style="font-size:15px">science</span>
+        <span id="chip-exec-label">Offline Dry-Run</span>
+      </span>
+      <span id="chip-autonomy" class="status-chip autonomy">
+        <span class="material-symbols-outlined" style="font-size:15px">shield_lock</span>
+        <span id="chip-autonomy-label">read_only</span>
+      </span>
+      <label class="m3-assist-chip" for="import-params-input" title="Load an existing install_params.json">
+        <span class="material-symbols-outlined" style="font-size:16px">upload_file</span>
+        <span>Import JSON</span>
+        <input id="import-params-input" type="file" accept="application/json,.json" hidden>
+      </label>
+      <button type="button" id="btn-reset-wizard" class="m3-assist-chip" title="Reset wizard to defaults">
+        <span class="material-symbols-outlined" style="font-size:16px">restart_alt</span>
+        <span>Reset</span>
+      </button>
+    </div>
+  </header>
+
+  <div class="app-shell">
+    <aside class="stepper-rail" aria-label="Setup Steps">
+      <div>
+        <div class="rail-section-label">5-Step Guided Setup</div>
+        <ul id="step-nav-list" class="step-list"></ul>
+      </div>
+
+      <div class="guardrail-box">
+        <h3>
+          <span class="material-symbols-outlined" style="font-size:16px;color:var(--md-sys-color-primary)">verified_user</span>
+          Enforced Guardrails
+        </h3>
+        <div class="guardrail-item">
+          <span class="material-symbols-outlined">check_circle</span>
+          <span>Zero Plaintext Secrets (GSM Only)</span>
+        </div>
+        <div class="guardrail-item">
+          <span class="material-symbols-outlined">check_circle</span>
+          <span>Private Cloud Run (0% allUsers)</span>
+        </div>
+        <div class="guardrail-item">
+          <span class="material-symbols-outlined">check_circle</span>
+          <span>Zero-JWT-Leak &amp; Strict TLS</span>
+        </div>
+        <div class="guardrail-item">
+          <span class="material-symbols-outlined">check_circle</span>
+          <span>Per-User SAP PFCG (sy-uname)</span>
+        </div>
+      </div>
+    </aside>
+
+    <main id="wizard-stage" class="wizard-stage" tabindex="-1"></main>
+  </div>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  <script type="module" src="./js/wizard.js"></script>
+</body>
+</html>

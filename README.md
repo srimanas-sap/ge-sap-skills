@@ -8,12 +8,16 @@ Customer-owned **Antigravity Skills** and step-by-step OAuth 2.0 configuration g
 
 ```text
 .
-├── GEMINI.md                                 # Always-on onboarding router (routes newcomers & new use cases to Step 0)
+├── GEMINI.md                                 # Always-on onboarding router (routes newcomers & install_params.json)
+├── setup-wizard/                             # GM3 Parameter-Driven Setup Studio UI (python3 setup-wizard/server.py)
+│   ├── index.html & css/ & js/               # 5-Step Material 3 UI (Use Case -> API Gate -> 4 Integration Options -> Params -> Validate)
+│   ├── server.py                             # Zero-dependency local & Cloud Run HTTP server
+│   └── apply_install_params.py               # Deterministic CLI scaffolder & local validator reading install_params.json
 ├── .agents/skills/
 │   ├── sap-usecase-api-advisor/              # Skill 0: Maps industry use cases -> SAP OData APIs + generates SAP_BASIS_HANDOFF.md
 │   ├── sap-odata-mcp-go/                     # Skill 1: Scaffolds MIT oisee/odata_mcp_go on private Cloud Run (1..N SAP APIs)
-│   ├── sap-byomcp-metering-governance/       # Skill 2: Zero-JWT-Leak reverse proxy, No-BTP & BTP auth bridge, BigQuery Digital Access metering
-│   └── sap-gemini-enterprise-frontdoor/      # Skill 3: Preflight, Secret-Manager-backed OAuth registrar, multi-API ADK & Joule A2A connector
+│   ├── sap-byomcp-metering-governance/       # Skill 2: Zero-JWT-Leak reverse proxy, 3 Autonomy Modes, No-BTP & BTP auth, BigQuery metering
+│   └── sap-gemini-enterprise-frontdoor/      # Skill 3: Preflight, Secret-Manager-backed OAuth registrar, multi-API ADK, BTP MCP & Joule A2A
 └── docs/
     └── GE_SAP_3_PATH_STEP_BY_STEP_GUIDE.md   # Complete Basis, BTP, OAuth 2.0 & Gemini Enterprise setup guide
 ```
@@ -29,7 +33,22 @@ Customer-owned **Antigravity Skills** and step-by-step OAuth 2.0 configuration g
 
 ---
 
-## Quickstart in Google Antigravity (4 Simple Steps)
+## Quickstart: Visual Setup Studio UI *or* Antigravity Chat
+
+### Option A — Parameter-Driven Setup Wizard UI *(Recommended, Zero Dependencies)*
+Launch the Google Material 3 (`GM3`) guided installer directly from the cloned repo:
+```bash
+git clone https://github.com/srimanas-sap/ge-sap-skills.git
+cd ge-sap-skills
+python3 setup-wizard/server.py --open   # Opens http://127.0.0.1:8765
+```
+1. **Pick Industry & Use Case** $\rightarrow$ review recommended SAP OData APIs (or add custom `Z*` APIs) and download `SAP_BASIS_HANDOFF.md`.
+2. **Confirm API Enablement & Autonomy Mode** $\rightarrow$ check off activated SAP APIs (or leave unchecked for Offline Dry-Run) and choose `read_only`, `hitl_crud`, or `autonomous_crud`.
+3. **Select Integration Option** $\rightarrow$ `OAuth No BTP`, `BTP Principal Propagation`, `SAP MCP on BTP`, or `SAP Joule A2A`.
+4. **Fill Dynamic Endpoints & Secret Manager Names** $\rightarrow$ zero plaintext passwords; only fields required for your option appear.
+5. **Click "Scaffold & Validate Locally"** $\rightarrow$ generates `<usecase>-sandbox/` (`install_params.json`, `frontdoor_config.json`, `deploy_commands.sh`, `VALIDATION_REPORT.md`) and verifies all security/autonomy checks before running any billable cloud command.
+
+### Option B — Conversational Quickstart in Google Antigravity
 
 1. **Clone & Open in Google Antigravity** *(no install required — Antigravity loads `.agents/skills/` and `GEMINI.md` automatically)*:
    ```bash

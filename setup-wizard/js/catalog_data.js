@@ -1,0 +1,485 @@
+/**
+ * Industry-Indexed SAP Use-Case -> OData API Catalog & 4 Integration Options
+ * Synchronized with .agents/skills/sap-usecase-api-advisor/references/sap_usecase_api_catalog.md
+ */
+
+export const INTEGRATION_OPTIONS = [
+  {
+    id: 'nobtp',
+    label: 'OAuth 2.0 Direct (No SAP BTP)',
+    shortLabel: 'OAuth No BTP',
+    badge: 'Cloud Run BYO-MCP · Native ABAP SOAUTH2 · $0 BTP',
+    icon: 'bolt',
+    defaultPattern: 'adk_agent_engine',
+    supportsDirectMcp: true,
+    usesCloudRun: true,
+    usesAdk: true,
+    flow: [
+      'Gemini Enterprise',
+      'ADK Agent Engine (Dual Header)',
+      'Private Cloud Run (odata_mcp_go + Proxy)',
+      'Private VPC / Interconnect',
+      'SAP NetWeaver SOAUTH2 + PFCG'
+    ],
+    summary:
+      'Best when SAP S/4HANA or ECC is reachable via Cloud Interconnect, HA VPN, or RISE/GCP VPC and you want $0 SAP BTP middleware cost with full named-user PFCG principal propagation.'
+  },
+  {
+    id: 'btp_pp',
+    label: 'SAP BTP Principal Propagation (XSUAA + Destination + Cloud Connector)',
+    shortLabel: 'BTP Principal Propagation',
+    badge: 'Cloud Run BYO-MCP · AUTH_MODE=btp_pp · SCC CERTRULE',
+    icon: 'verified_user',
+    defaultPattern: 'adk_agent_engine',
+    supportsDirectMcp: true,
+    usesCloudRun: true,
+    usesAdk: true,
+    flow: [
+      'Gemini Enterprise (XSUAA OAuth)',
+      'ADK Agent Engine',
+      'Cloud Run Metering Proxy (OAuth2SAMLBearerAssertion)',
+      'SAP BTP Destination + Cloud Connector',
+      'SAP CERTRULE + PFCG'
+    ],
+    summary:
+      'Best when corporate security permits only outbound SAP Cloud Connector tunnels and standardizes on SAP BTP XSUAA + Destination Service for short-lived certificate principal propagation.'
+  },
+  {
+    id: 'sap_mcp_btp',
+    label: 'Managed SAP MCP Gateway on SAP BTP',
+    shortLabel: 'SAP MCP on BTP',
+    badge: 'BTP-Hosted MCP · Skips Cloud Run · ADK or Direct Connector',
+    icon: 'hub',
+    defaultPattern: 'adk_agent_engine',
+    supportsDirectMcp: true,
+    usesCloudRun: false,
+    usesAdk: true,
+    flow: [
+      'Gemini Enterprise (XSUAA / IAS OAuth)',
+      'ADK Agent Engine (Delegated Bearer)',
+      'Managed SAP MCP Gateway on BTP',
+      'SAP Cloud Connector',
+      'SAP S/4HANA / ECC PFCG'
+    ],
+    summary:
+      'Best when your central SAP BTP CoE already hosts and governs a managed MCP Gateway on BTP. Skips Cloud Run BYO-MCP deployment completely and connects Gemini Enterprise directly to BTP MCP endpoints.'
+  },
+  {
+    id: 'joule_a2a',
+    label: 'Open Agent2Agent (A2A) Federation with SAP Joule',
+    shortLabel: 'SAP Joule A2A',
+    badge: 'Open A2A (/.well-known/agent.json) · Skips Cloud Run & ADK',
+    icon: 'swap_horiz',
+    defaultPattern: 'joule_a2a',
+    supportsDirectMcp: false,
+    usesCloudRun: false,
+    usesAdk: false,
+    flow: [
+      'Gemini Enterprise Front Door',
+      'Federated IAS / XSUAA OAuth',
+      'Open A2A Protocol (/.well-known/agent.json)',
+      'SAP Joule (BTP AI Core)',
+      'SAP S/4HANA'
+    ],
+    summary:
+      'Best when SAP Joule is already licensed and deployed. Registers SAP Joule directly as a federated A2A specialist in Gemini Enterprise alongside Google Workspace, GCS, and BigQuery.'
+  }
+];
+
+export const AUTONOMY_MODES = [
+  {
+    id: 'read_only',
+    title: 'Read-Only Pilot (Recommended Day 1)',
+    pill: '$0 Digital Access · ACTVT=03',
+    pillClass: 'green',
+    desc: 'Runs all odata-mcp workers with --read-only and blocks every mutating verb with HTTP 403. Zero ERP write risk for CISO sign-off.'
+  },
+  {
+    id: 'hitl_crud',
+    title: 'Governed CRUD (Mandatory HITL)',
+    pill: 'SoD Matrix · HTTP 409 HMAC Confirm',
+    pillClass: 'blue',
+    desc: 'Allows writes only on selected services (DELETE off by default), screens for prompt injection, and enforces stateless HMAC confirmation before committing.'
+  },
+  {
+    id: 'autonomous_crud',
+    title: 'Threshold-Governed Autonomous CRUD',
+    pill: 'Auto <= Threshold · Escalate Above',
+    pillClass: 'purple',
+    desc: 'Auto-commits verified low-risk creates/updates under AUTONOMOUS_MAX_AMOUNT while escalating high-value writes and DELETE to HITL approval.'
+  }
+];
+
+export const INDUSTRY_USE_CASES = [
+  {
+    id: 'automotive_vehicle_recall',
+    industry: 'Automotive & Manufacturing',
+    name: 'Vehicle / Product Recall & Warranty Traceability',
+    icon: 'directions_car',
+    summary:
+      'Trace defective component batches to affected serialized vehicles/VINs (EQUNR), inspect field defects and RMA lots, and stage recall service orders.',
+    ecc_equivalent:
+      'Wrap BAPI_EQUI_GETDETAIL, BAPI_BATCH_GET_DETAIL, BAPI_QUALNOT_GETDETAIL, and BAPI_ALM_ORDER_GET_DETAIL via /nSEGW.',
+    customizing_notes: [
+      'Pad Equipment (EQUNR) to 18 chars (ALPHA) and InspectionLot / MaintenanceOrder to 12 chars.',
+      'If using SAP Automotive LO-WTY (WTYRCL) or IS-A-VMS (VELO), add a thin read-only CDS view (@OData.publish: true) over PNWTYH / VLCVEHICLE.'
+    ],
+    future_plugins: [
+      'NHTSA public recall/complaint BigQuery dataset',
+      'Supplier 8D quality bulletins in Google Drive / GCS',
+      'Connected-vehicle telematics database via MCP Toolbox'
+    ],
+    apis: [
+      {
+        slug: 'equipment',
+        service_name: 'API_EQUIPMENT',
+        odata_path: '/sap/opu/odata/sap/API_EQUIPMENT/',
+        oauth_scope: 'ZAPI_EQUIPMENT_0001',
+        pfcg_objects: 'I_BEGRP, I_SWERK, I_INGRP',
+        entities: 'Equipment (VIN, SerialNumber, Customer, Warranty)',
+        default_verbs: ['read']
+      },
+      {
+        slug: 'batch',
+        service_name: 'API_BATCH_SRV',
+        odata_path: '/sap/opu/odata/sap/API_BATCH_SRV/',
+        oauth_scope: 'ZAPI_BATCH_SRV_0001',
+        pfcg_objects: 'M_MATE_CHG, M_MATE_WRK',
+        entities: 'Batch, BatchPlant, BatchCharcValue',
+        default_verbs: ['read']
+      },
+      {
+        slug: 'defect',
+        service_name: 'API_DEFECT_SRV',
+        odata_path: '/sap/opu/odata/sap/API_DEFECT_SRV/',
+        oauth_scope: 'ZAPI_DEFECT_SRV_0001',
+        pfcg_objects: 'Q_QMEL, Q_MATERIAL',
+        entities: 'A_Defect (DefectInternalID, DefectCode)',
+        default_verbs: ['read', 'create']
+      },
+      {
+        slug: 'inspection',
+        service_name: 'API_INSPECTIONLOT_SRV',
+        odata_path: '/sap/opu/odata/sap/API_INSPECTIONLOT_SRV/',
+        oauth_scope: 'ZAPI_INSPECTIONLOT_SRV_0001',
+        pfcg_objects: 'Q_INSPLOT, Q_UD_CODE',
+        entities: 'A_InspectionLot, A_InspLotUsageDecision',
+        default_verbs: ['read']
+      },
+      {
+        slug: 'service_order',
+        service_name: 'API_MAINTENANCEORDER',
+        odata_path: '/sap/opu/odata/sap/API_MAINTENANCEORDER/',
+        oauth_scope: 'ZAPI_MAINTENANCEORDER_0001',
+        pfcg_objects: 'I_AUART, I_IWERK',
+        entities: 'MaintenanceOrder (Recall Repair Orders)',
+        default_verbs: ['read', 'create', 'update']
+      }
+    ]
+  },
+  {
+    id: 'finance_duplicate_invoice',
+    industry: 'Finance & Procurement (AP / AR)',
+    name: 'Duplicate Invoice Detection & 3-Way Match Audit',
+    icon: 'receipt_long',
+    summary:
+      'Detect potential duplicate supplier invoices across MM (MIRO) and FI (FB60), verify 3-way PO/GR match, and check supplier Double-Invoice flags before F110 payment runs.',
+    ecc_equivalent:
+      'Wrap BAPI_INCOMINGINVOICE_GETLIST, BAPI_AP_ACC_GETOPENITEMS, and BAPI_PO_GETDETAIL1 via /nSEGW.',
+    customizing_notes: [
+      'Always filter A_OperationalAcctgDocItemCube by CompanyCode + FiscalYear + Supplier/DocumentReferenceID (never full-scan ACDOCA).',
+      'Verify Supplier Master BP role FLVN00 has Check Double Invoice (LFB1-REPRF) enabled and Message Area M8 (108, 462, 804, 805) set to Error (E).'
+    ],
+    future_plugins: [
+      'Vendor invoice PDFs in Gmail / GCS / Document AI',
+      'Coupa / Concur external spend MCP server',
+      'Sanctions & vendor bank verification API'
+    ],
+    apis: [
+      {
+        slug: 'supplier_invoice',
+        service_name: 'API_SUPPLIERINVOICE_PROCESS_SRV',
+        odata_path: '/sap/opu/odata/sap/API_SUPPLIERINVOICE_PROCESS_SRV/',
+        oauth_scope: 'ZAPI_SUPPLIERINVOICE_PROCESS_0001',
+        pfcg_objects: 'M_RECH_BUK, M_RECH_WRK',
+        entities: 'A_SupplierInvoice, A_SuplrInvcItemPurOrdRef',
+        default_verbs: ['read', 'create', 'update']
+      },
+      {
+        slug: 'fi_items',
+        service_name: 'API_OPLACCTGDOCITEMCUBE_SRV',
+        odata_path: '/sap/opu/odata/sap/API_OPLACCTGDOCITEMCUBE_SRV/',
+        oauth_scope: 'ZAPI_OPLACCTGDOCITEMCUBE_SRV_0001',
+        pfcg_objects: 'F_BKPF_BUK, F_LFA1_BUK, F_KNA1_BUK',
+        entities: 'A_OperationalAcctgDocItemCube (ACDOCA/BSEG)',
+        default_verbs: ['read']
+      },
+      {
+        slug: 'purchase_order',
+        service_name: 'API_PURCHASEORDER_PROCESS_SRV',
+        odata_path: '/sap/opu/odata/sap/API_PURCHASEORDER_PROCESS_SRV/',
+        oauth_scope: 'ZAPI_PURCHASEORDER_PROCESS_0001',
+        pfcg_objects: 'M_BEST_BUK, M_BEST_EKG, M_BEST_EKO',
+        entities: 'A_PurchaseOrder, A_PurchaseOrderItem',
+        default_verbs: ['read']
+      },
+      {
+        slug: 'goods_receipt',
+        service_name: 'API_MATERIAL_DOCUMENT_SRV',
+        odata_path: '/sap/opu/odata/sap/API_MATERIAL_DOCUMENT_SRV/',
+        oauth_scope: 'ZAPI_MATERIAL_DOCUMENT_SRV_0001',
+        pfcg_objects: 'M_MSEG_BWA, M_MSEG_WWA',
+        entities: 'A_MaterialDocumentHeader, A_MaterialDocumentItem',
+        default_verbs: ['read']
+      },
+      {
+        slug: 'business_partner',
+        service_name: 'API_BUSINESS_PARTNER',
+        odata_path: '/sap/opu/odata/sap/API_BUSINESS_PARTNER/',
+        oauth_scope: 'ZAPI_BUSINESS_PARTNER_0001',
+        pfcg_objects: 'F_LFA1_BUK, B_BUPA_RLT',
+        entities: 'A_Supplier, A_SupplierCompany (LFB1-REPRF)',
+        default_verbs: ['read']
+      }
+    ]
+  },
+  {
+    id: 'retail_otif_backorder',
+    industry: 'Retail & Consumer Goods (CPG)',
+    name: 'OTIF Backorder, ATP & Sales Allocation Triage',
+    icon: 'inventory_2',
+    summary:
+      'Identify at-risk sales orders, check real-time plant unrestricted stock, run $0 Digital Access ATP/pricing simulations, and inspect outbound deliveries.',
+    ecc_equivalent:
+      'Wrap BAPI_SALESORDER_GETLIST, BAPI_SALESORDER_SIMULATE, and BAPI_MATERIAL_AVAILABILITY via /nSEGW.',
+    customizing_notes: [
+      'Use $expand=to_Item,to_ScheduleLine to prevent N+1 calls on A_SalesOrder.',
+      'Prefer API_SALES_ORDER_SIMULATION_SRV for zero-commit ATP and pricing checks ($0 SAP Digital Access).'
+    ],
+    future_plugins: [
+      'Customer PO dispute emails in Gmail & contracts in Drive',
+      'BigQuery Cortex OTIF & carrier delay analytics'
+    ],
+    apis: [
+      {
+        slug: 'sales_order',
+        service_name: 'API_SALES_ORDER_SRV',
+        odata_path: '/sap/opu/odata/sap/API_SALES_ORDER_SRV/',
+        oauth_scope: 'ZAPI_SALES_ORDER_SRV_0001',
+        pfcg_objects: 'V_VBAK_VKO, V_VBAK_AAT',
+        entities: 'A_SalesOrder, A_SalesOrderItem, A_SalesOrderScheduleLine',
+        default_verbs: ['read', 'create', 'update']
+      },
+      {
+        slug: 'order_sim',
+        service_name: 'API_SALES_ORDER_SIMULATION_SRV',
+        odata_path: '/sap/opu/odata/sap/API_SALES_ORDER_SIMULATION_SRV/',
+        oauth_scope: 'ZAPI_SALES_ORDER_SIMULATION_0001',
+        pfcg_objects: 'V_VBAK_VKO',
+        entities: 'A_SalesOrderSimulation ($0 ATP Check)',
+        default_verbs: ['read', 'create']
+      },
+      {
+        slug: 'stock',
+        service_name: 'API_MATERIAL_STOCK_SRV',
+        odata_path: '/sap/opu/odata/sap/API_MATERIAL_STOCK_SRV/',
+        oauth_scope: 'ZAPI_MATERIAL_STOCK_SRV_0001',
+        pfcg_objects: 'M_MATE_WRK',
+        entities: 'A_MatlStkInAcctMod',
+        default_verbs: ['read']
+      },
+      {
+        slug: 'delivery',
+        service_name: 'API_OUTBOUND_DELIVERY_SRV;v=0002',
+        odata_path: '/sap/opu/odata/sap/API_OUTBOUND_DELIVERY_SRV;v=0002/',
+        oauth_scope: 'ZAPI_OUTBOUND_DELIVERY_SRV_0002',
+        pfcg_objects: 'V_LIKP_VST',
+        entities: 'A_OutbDeliveryHeader, A_OutbDeliveryItem',
+        default_verbs: ['read']
+      }
+    ]
+  },
+  {
+    id: 'pharma_batch_quarantine',
+    industry: 'Life Sciences, Pharma & Chemicals',
+    name: 'GxP Batch Release, Cold-Chain & Shelf-Life Quarantine',
+    icon: 'biotech',
+    summary:
+      'Monitor approaching Shelf-Life Expiration Dates (SLED), audit QM inspection usage decisions, and trace batch genealogy across plant stock statuses.',
+    ecc_equivalent:
+      'Wrap BAPI_BATCH_GET_DETAIL, BAPI_INSPLOT_GETDETAIL, and BAPI_GOODSMVT_GETITEMS via /nSEGW.',
+    customizing_notes: [
+      'Filter A_MatlStkInAcctMod by InventoryStockType (01 Unrestricted, 02 Quality Inspection, 07 Blocked).'
+    ],
+    future_plugins: [
+      'IoT cold-chain excursion logs in BigQuery',
+      'FDA / EMA GxP SOP documents in GCS'
+    ],
+    apis: [
+      {
+        slug: 'batch',
+        service_name: 'API_BATCH_SRV',
+        odata_path: '/sap/opu/odata/sap/API_BATCH_SRV/',
+        oauth_scope: 'ZAPI_BATCH_SRV_0001',
+        pfcg_objects: 'M_MATE_CHG',
+        entities: 'Batch (ShelfLifeExpirationDate, BatchRestrictedUseStatus)',
+        default_verbs: ['read', 'update']
+      },
+      {
+        slug: 'inspection',
+        service_name: 'API_INSPECTIONLOT_SRV',
+        odata_path: '/sap/opu/odata/sap/API_INSPECTIONLOT_SRV/',
+        oauth_scope: 'ZAPI_INSPECTIONLOT_SRV_0001',
+        pfcg_objects: 'Q_INSPLOT',
+        entities: 'A_InspectionLot, A_InspLotUsageDecision',
+        default_verbs: ['read']
+      },
+      {
+        slug: 'stock',
+        service_name: 'API_MATERIAL_STOCK_SRV',
+        odata_path: '/sap/opu/odata/sap/API_MATERIAL_STOCK_SRV/',
+        oauth_scope: 'ZAPI_MATERIAL_STOCK_SRV_0001',
+        pfcg_objects: 'M_MATE_WRK',
+        entities: 'A_MatlStkInAcctMod',
+        default_verbs: ['read']
+      },
+      {
+        slug: 'mat_doc',
+        service_name: 'API_MATERIAL_DOCUMENT_SRV',
+        odata_path: '/sap/opu/odata/sap/API_MATERIAL_DOCUMENT_SRV/',
+        oauth_scope: 'ZAPI_MATERIAL_DOCUMENT_SRV_0001',
+        pfcg_objects: 'M_MSEG_WWA',
+        entities: 'A_MaterialDocumentItem (Batch Genealogy)',
+        default_verbs: ['read']
+      }
+    ]
+  },
+  {
+    id: 'utilities_plant_maintenance',
+    industry: 'Energy, Utilities & Heavy Assets (EAM)',
+    name: 'Unplanned Asset Downtime & MRO Spare-Parts Triage',
+    icon: 'precision_manufacturing',
+    summary:
+      'Correlate breakdown maintenance notifications, open work orders, functional locations, and MRO spare-part stock availability.',
+    ecc_equivalent:
+      'Wrap BAPI_ALM_NOTIF_GET_DETAIL and BAPI_ALM_ORDER_GET_DETAIL via /nSEGW.',
+    customizing_notes: [
+      'Filter MaintenanceOrder by MaintenancePlanningPlant (I_IWERK) and OrderType (I_AUART).'
+    ],
+    future_plugins: [
+      'SCADA / IoT sensor telemetry in BigQuery',
+      'OEM repair manuals & safety lock-out PDFs in GCS'
+    ],
+    apis: [
+      {
+        slug: 'maint_notif',
+        service_name: 'API_MAINTNOTIFICATION',
+        odata_path: '/sap/opu/odata/sap/API_MAINTNOTIFICATION/',
+        oauth_scope: 'ZAPI_MAINTNOTIFICATION_0001',
+        pfcg_objects: 'I_QMEL',
+        entities: 'MaintenanceNotification, MaintenanceNotificationItem',
+        default_verbs: ['read', 'create']
+      },
+      {
+        slug: 'maint_order',
+        service_name: 'API_MAINTENANCEORDER',
+        odata_path: '/sap/opu/odata/sap/API_MAINTENANCEORDER/',
+        oauth_scope: 'ZAPI_MAINTENANCEORDER_0001',
+        pfcg_objects: 'I_AUART, I_IWERK',
+        entities: 'MaintenanceOrder, MaintenanceOrderComponent',
+        default_verbs: ['read', 'create', 'update']
+      },
+      {
+        slug: 'equipment',
+        service_name: 'API_EQUIPMENT',
+        odata_path: '/sap/opu/odata/sap/API_EQUIPMENT/',
+        oauth_scope: 'ZAPI_EQUIPMENT_0001',
+        pfcg_objects: 'I_SWERK',
+        entities: 'Equipment',
+        default_verbs: ['read']
+      },
+      {
+        slug: 'stock',
+        service_name: 'API_MATERIAL_STOCK_SRV',
+        odata_path: '/sap/opu/odata/sap/API_MATERIAL_STOCK_SRV/',
+        oauth_scope: 'ZAPI_MATERIAL_STOCK_SRV_0001',
+        pfcg_objects: 'M_MATE_WRK',
+        entities: 'A_MatlStkInAcctMod (MRO Spare Parts)',
+        default_verbs: ['read']
+      }
+    ]
+  },
+  {
+    id: 'hightech_subcontracting',
+    industry: 'High Tech, Electronics & Aerospace',
+    name: 'Contract Mfg Subcontracting & Component Shortage',
+    icon: 'memory',
+    summary:
+      'Track open subcontracting purchase orders, bill-of-material component demand, and subcontractor special stock (InventorySpecialStockType = O).',
+    ecc_equivalent:
+      'Wrap BAPI_PO_GETITEMS, CSAP_MAT_BOM_READ, and BAPI_MATERIAL_AVAILABILITY via /nSEGW.',
+    customizing_notes: [
+      'Filter A_MatlStkInAcctMod with InventorySpecialStockType eq \'O\' for subcontractor-provided stock.'
+    ],
+    future_plugins: [
+      'Supplier EDI/ASN portal MCP',
+      'Lead-time & tariff risk datasets in BigQuery'
+    ],
+    apis: [
+      {
+        slug: 'purchase_order',
+        service_name: 'API_PURCHASEORDER_PROCESS_SRV',
+        odata_path: '/sap/opu/odata/sap/API_PURCHASEORDER_PROCESS_SRV/',
+        oauth_scope: 'ZAPI_PURCHASEORDER_PROCESS_0001',
+        pfcg_objects: 'M_BEST_EKO',
+        entities: 'A_PurchaseOrderItem, A_PurchaseOrderScheduleLine',
+        default_verbs: ['read', 'update']
+      },
+      {
+        slug: 'stock',
+        service_name: 'API_MATERIAL_STOCK_SRV',
+        odata_path: '/sap/opu/odata/sap/API_MATERIAL_STOCK_SRV/',
+        oauth_scope: 'ZAPI_MATERIAL_STOCK_SRV_0001',
+        pfcg_objects: 'M_MATE_WRK',
+        entities: 'A_MatlStkInAcctMod (Special Stock O)',
+        default_verbs: ['read']
+      },
+      {
+        slug: 'bom',
+        service_name: 'API_BILL_OF_MATERIAL_SRV;v=0002',
+        odata_path: '/sap/opu/odata/sap/API_BILL_OF_MATERIAL_SRV;v=0002/',
+        oauth_scope: 'ZAPI_BILL_OF_MATERIAL_SRV_0002',
+        pfcg_objects: 'C_STUE_BER',
+        entities: 'MaterialBOM, MaterialBOMItem',
+        default_verbs: ['read']
+      }
+    ]
+  },
+  {
+    id: 'custom_sap_usecase',
+    industry: 'Custom SAP / Z* / ECC Use Case',
+    name: 'Custom SAP OData v2 / v4 or Z* Service Blueprint',
+    icon: 'tune',
+    summary:
+      'Define your own business scenario and add any standard SAP S/4HANA API_* or custom ABAP Z* / Y* OData v2/v4 services.',
+    ecc_equivalent:
+      'Expose custom ABAP CDS views (@OData.publish: true) or SEGW RFC/BAPI wrappers as Z* OData services.',
+    customizing_notes: [
+      'Ensure each custom Z* service has Enable OAuth for Service checked in /n/IWFND/MAINT_SERVICE.'
+    ],
+    future_plugins: [
+      'Attach additional non-SAP MCPs, legacy DBs, or GCS Data Stores in Release 2+'
+    ],
+    apis: [
+      {
+        slug: 'custom_odata',
+        service_name: 'Z_CUSTOM_BUSINESS_SRV',
+        odata_path: '/sap/opu/odata/sap/Z_CUSTOM_BUSINESS_SRV/',
+        oauth_scope: 'ZZ_CUSTOM_BUSINESS_SRV_0001',
+        pfcg_objects: 'S_SERVICE, S_SCOPE',
+        entities: 'Custom Z* Entity Sets',
+        default_verbs: ['read']
+      }
+    ]
+  }
+];
