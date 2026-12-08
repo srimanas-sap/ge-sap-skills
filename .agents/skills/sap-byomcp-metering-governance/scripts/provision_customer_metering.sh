@@ -18,7 +18,7 @@ DASHBOARD_DISPLAY_NAME="${DASHBOARD_DISPLAY_NAME:-SAP BYO-MCP Governance, Latenc
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 LOG_FILTER="resource.type=\"cloud_run_revision\" AND jsonPayload.event_type=\"${TELEMETRY_EVENT_TYPE}\""
-if [[ -n "${CLOUD_RUN_SERVICE}" ]]; then
+if [[ "${FILTER_SINGLE_SERVICE:-false}" == "true" && -n "${CLOUD_RUN_SERVICE}" ]]; then
   LOG_FILTER="${LOG_FILTER} AND resource.labels.service_name=\"${CLOUD_RUN_SERVICE}\""
 fi
 
@@ -89,7 +89,10 @@ render_views_sql() {
 
 if bq --project_id="${PROJECT_ID}" show "${PROJECT_ID}:${DATASET}.${SINK_TABLE}" >/dev/null 2>&1; then
   echo "5️⃣ Sink table ${PROJECT_ID}:${DATASET}.${SINK_TABLE} detected — applying BigQuery views..."
-  render_views_sql | bq --project_id="${PROJECT_ID}" query --use_legacy_sql=false
+  if ! render_views_sql | bq --project_id="${PROJECT_ID}" query --use_legacy_sql=false; then
+    echo "   ⚠️  Skipped BigQuery view refresh for now (existing sink table schema is awaiting its first new telemetry event to auto-evolve)." >&2
+    echo "   ℹ️  Re-run provision_customer_metering.sh after your first live MCP call to apply the latest executive views." >&2
+  fi
 else
   echo "ℹ️  Sink table ${PROJECT_ID}:${DATASET}.${SINK_TABLE} will be auto-created on first MCP call."
   echo "   Re-run this script afterward to create the BigQuery executive views automatically."

@@ -7,7 +7,7 @@ CREATE OR REPLACE VIEW `${PROJECT_ID}.${DATASET}.v_monthly_sap_digital_access_au
 SELECT
   FORMAT_TIMESTAMP('%Y-%m', timestamp) AS billing_month,
   jsonPayload.service_slug AS sap_service,
-  jsonPayload.autonomy_mode AS autonomy_mode,
+  COALESCE(JSON_VALUE(TO_JSON(jsonPayload), '$.autonomy_mode'), 'unspecified') AS autonomy_mode,
   jsonPayload.crud_verb AS crud_verb,
   jsonPayload.digital_access_category AS digital_access_category,
   COUNT(*) AS total_mcp_invocations,
@@ -24,7 +24,7 @@ SELECT
   timestamp,
   jsonPayload.caller_hash AS principal_hash,
   jsonPayload.service_slug AS sap_service,
-  jsonPayload.autonomy_mode AS autonomy_mode,
+  COALESCE(JSON_VALUE(TO_JSON(jsonPayload), '$.autonomy_mode'), 'unspecified') AS autonomy_mode,
   jsonPayload.crud_verb AS crud_verb,
   jsonPayload.tool_name AS mcp_tool,
   CAST(jsonPayload.status_code AS INT64) AS http_status,
