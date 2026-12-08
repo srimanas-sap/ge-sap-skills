@@ -1403,13 +1403,13 @@ function renderStep4() {
     card4A = `
       <section class="m3-card">
         <div class="m3-card-header">
-          <div class="m3-card-title"><span class="step-sub-badge">4A</span>SAP Cloud Connector &amp; BTP Destination Service</div>
-          <span class="pill-tag blue">OAuth2SAMLBearerAssertion</span>
+          <div class="m3-card-title"><span class="step-sub-badge">4A</span>SAP BTP Destination Service &amp; SAP API Endpoint</div>
+          <span class="pill-tag blue">OAuth2UserTokenExchange / SAMLBearer</span>
         </div>
         <div class="grid-3">
           <div class="field">
-            <label>SAP Virtual Host URL (SCC)<span class="req-star">*</span></label>
-            <input type="url" class="mono" data-bind="auth.sap_base_url" value="${esc(state.auth.sap_base_url)}" placeholder="https://s4hana.virtual:44300">
+            <label>SAP API Base URL (API Mgmt / SCC)<span class="req-star">*</span></label>
+            <input type="url" class="mono" data-bind="auth.sap_base_url" value="${esc(state.auth.sap_base_url)}" placeholder="https://<tenant>.apimanagement.us30.hana.ondemand.com">
           </div>
           <div class="field">
             <label>SAP Client<span class="req-star">*</span></label>
@@ -1421,15 +1421,15 @@ function renderStep4() {
           </div>
           <div class="field">
             <label>BTP Destination API URL<span class="req-star">*</span></label>
-            <input type="url" class="mono" data-bind="auth.btp_dest_api_url" value="${esc(state.auth.btp_dest_api_url)}" placeholder="https://destination-configuration.cfapps.us10.hana.ondemand.com">
+            <input type="url" class="mono" data-bind="auth.btp_dest_api_url" value="${esc(state.auth.btp_dest_api_url)}" placeholder="https://destination-configuration.cfapps.us30.hana.ondemand.com">
           </div>
           <div class="field">
             <label>BTP Destination Token URL<span class="req-star">*</span></label>
-            <input type="url" class="mono" data-bind="auth.btp_dest_token_url" value="${esc(state.auth.btp_dest_token_url)}" placeholder="https://<subdomain>.authentication.us10.hana.ondemand.com/oauth/token">
+            <input type="url" class="mono" data-bind="auth.btp_dest_token_url" value="${esc(state.auth.btp_dest_token_url)}" placeholder="https://<subdomain>.authentication.us30.hana.ondemand.com/oauth/token">
           </div>
           <div class="field">
             <label>BTP Destination Client ID<span class="req-star">*</span></label>
-            <input type="text" class="mono" data-bind="auth.btp_dest_client_id" value="${esc(state.auth.btp_dest_client_id)}" placeholder="sb-destination-...">
+            <input type="text" class="mono" data-bind="auth.btp_dest_client_id" value="${esc(state.auth.btp_dest_client_id)}" placeholder="sb-clone...destination-xsappname...">
           </div>
           <div class="field">
             <label>BTP Destination Secret (GSM Name)<span class="req-star">*</span> ${gsmStatusBadge(state.auth.btp_dest_client_secret_gsm_name)}</label>
@@ -1444,6 +1444,13 @@ function renderStep4() {
             <input type="text" class="mono" list="dl-gsm-secrets" data-bind="auth.sap_metadata_password_gsm_secret" value="${esc(state.auth.sap_metadata_password_gsm_secret)}" placeholder="sap-metadata-password">
           </div>
         </div>
+        <label class="checkbox-banner ${state.auth.use_public_ca ? 'checked' : ''}" style="padding:10px 14px">
+          <input type="checkbox" id="chk-use-public-ca" ${state.auth.use_public_ca ? 'checked' : ''}>
+          <div style="font-size:12.5px">
+            <strong>Public Trusted CA (Recommended for <code>*.hana.ondemand.com</code> / SAP API Management)</strong>
+            <div class="field-hint">Uses the container's standard DigiCert/OS CA trust store — no custom <code>/nSTRUST</code> certificate upload required.</div>
+          </div>
+        </label>
       </section>`;
   } else if (opt.id === 'sap_mcp_btp') {
     card4A = `
@@ -1490,7 +1497,7 @@ function renderStep4() {
            </div>
            <div class="field" style="max-width:160px">
              <label>BTP Region</label>
-             <input type="text" id="input-btp-region" class="mono" value="${esc(state.btpQuickRegion)}" placeholder="us10 / eu10">
+             <input type="text" id="input-btp-region" class="mono" value="${esc(state.btpQuickRegion)}" placeholder="us30 / us10 / eu10">
            </div>
            <button type="button" id="btn-build-btp-urls" class="btn btn-tonal btn-sm">Build XSUAA URLs</button>
          </div>`;
@@ -2644,6 +2651,9 @@ function attachStageEvents() {
     state.integrationOption = newOptId;
     const opt = getCurrentIntegration();
     state.frontdoorPattern = opt.defaultPattern;
+    if (newOptId === 'btp_pp' && !state.auth.sap_ca_cert_file && !state.uploadedCertPem) {
+      state.auth.use_public_ca = true;
+    }
     state.lastRunResult = null;
     render();
   }

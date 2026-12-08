@@ -93,6 +93,7 @@ MAX_CONCURRENT = min(50, max(1, int(os.environ.get("MAX_CONCURRENT_SAP_CALLS", "
 ICM_SEMAPHORE = asyncio.Semaphore(MAX_CONCURRENT)
 
 SAP_BASE_URL = os.environ.get("SAP_BASE_URL", "").strip().rstrip("/")
+SAP_METADATA_BASE_URL = (os.environ.get("SAP_METADATA_BASE_URL", "").strip().rstrip("/") or SAP_BASE_URL)
 SAP_VHOST = os.environ.get("SAP_VHOST", "").strip()
 SAP_CLIENT = os.environ.get("SAP_CLIENT", "").strip()
 SAP_CA_CERT_PATH = os.environ.get("SAP_CA_CERT_PATH", "/app/certs/sap_icm_cert.crt").strip()
@@ -234,15 +235,31 @@ async def _resolve_sap_auth_header(incoming_auth_hdr: str) -> tuple[str, dict[st
         dest_payload = dest_resp.json()
 
     auth_tokens = dest_payload.get("authTokens") or []
-    if not auth_tokens or not auth_tokens[0].get("http_header"):
-        raise RuntimeError("BTP Destination Service returned no authTokens http_header.")
+    if not auth_tokens:
+        raise RuntimeError("BTP Destination Service returned no authTokens.")
+    tok0 = auth_tokens[0]
+    if tok0.get("error"):
+        raise RuntimeError(f"BTP Destination token exchange error: {redact(tok0.get('error'))}")
+    hdr_obj = tok0.get("http_header") or {}
+    if not hdr_obj.get("value"):
+        tok_type = str(tok0.get("type") or "Bearer").strip()
+        tok_val = str(tok0.get("value") or "").strip()
+        if not tok_val:
+            raise RuntimeError("BTP Destination Service returned empty authTokens value.")
+        resolved_auth = f"{tok_type} {tok_val}"
+    else:
+        resolved_auth = str(hdr_obj["value"])
 
-    hdr_obj = auth_tokens[0]["http_header"]
     extra: dict[str, str] = {}
     dest_cfg = dest_payload.get("destinationConfiguration") or {}
     if dest_cfg.get("CloudConnectorLocationId"):
         extra["SAP-Connectivity-SCC-Location_ID"] = str(dest_cfg["CloudConnectorLocationId"])
-    return str(hdr_obj["value"]), extra
+    for prop_k, prop_v in dest_cfg.items():
+        if isinstance(prop_k, str) and prop_k.startswith("URL.headers.") and prop_v is not None:
+            hdr_name = prop_k[len("URL.headers."):].strip()
+            if hdr_name and hdr_name.lower() != "authorization":
+                extra[hdr_name] = str(prop_v)
+    return resolved_auth, extra
 
 
 def _hash_caller(auth_hdr: str) -> str:
@@ -480,8 +497,7 @@ async def proxy_mcp(request: Request) -> Response:
         auto_eligible = (
             AUTONOMY_MODE == "autonomous_crud"
             and crud_verb != "delete"
-            and amount is not None
-            and amount <= AUTONOMOUS_MAX_AMOUNT
+            and (amount is None or amount <= AUTONOMOUS_MAX_AMOUNT)
         )
 
         if auto_eligible:
@@ -613,15 +629,16 @@ async def _fetch_sap_upstream(
     read_timeout_s: float = SAP_READ_TIMEOUT_S,
     body_bytes: bytes | None = None,
     extra_headers: dict[str, str] | None = None,
-) -> tuple[int, bytes, dict[str, str]]:
-    if not SAP_BASE_URL:
-        return 503, b'{"error":"SAP_BASE_URL environment variable is not configured."}', {"content-type": "application/json"}
+) -> tuple[int, bytes, dict[str, str], list[str]]:
+    effective_base = (SAP_METADATA_BASE_URL if (is_schema_introspection and not caller_auth) else SAP_BASE_URL)
+    if not effective_base:
+        return 503, b'{"error":"SAP_BASE_URL environment variable is not configured."}', {"content-type": "application/json"}, []
     if SAP_CLIENT and not any(k.lower() == "sap-client" for k, _ in query_items):
         query_items = [*query_items, ("sap-client", SAP_CLIENT)]
     query_str = urlencode(query_items)
-    target_url = f"{SAP_BASE_URL}/{sap_path.lstrip('/')}" + (f"?{query_str}" if query_str else "")
+    target_url = f"{effective_base}/{sap_path.lstrip('/')}" + (f"?{query_str}" if query_str else "")
 
-    parsed_base = urlparse(SAP_BASE_URL)
+    parsed_base = urlparse(effective_base)
     headers: dict[str, str] = {
         "Accept": accept_hdr,
         "User-Agent": user_agent,
@@ -640,12 +657,13 @@ async def _fetch_sap_upstream(
     elif is_schema_introspection:
         req_auth = _load_startup_metadata_auth()
         if req_auth is None:
-            return 503, b'{"error":"Startup $metadata credentials not configured."}', {"content-type": "application/json"}
+            return 503, b'{"error":"Startup $metadata credentials not configured."}', {"content-type": "application/json"}, []
     else:
         return (
             401,
             b'{"error":"Caller OAuth Authorization header required for runtime OData entity queries."}',
             {"content-type": "application/json"},
+            [],
         )
 
     ssl_ctx = _build_pinned_sap_ssl_context()
@@ -661,15 +679,18 @@ async def _fetch_sap_upstream(
         )
 
     # Strip Set-Cookie in read_only mode so SAP_SESSIONID/MYSAPSSO2 are never cached across stateless MCP requests;
-    # forward x-csrf-token only when CRUD writes are explicitly enabled (still scrubbed from all logs by ZeroLeakFilter).
+    # forward x-csrf-token AND Set-Cookie ONLY when CRUD writes are explicitly enabled so SAP Gateway CSRF
+    # validation succeeds on POST/PATCH/PUT (still scrubbed from all logs by ZeroLeakFilter).
     safe_headers: dict[str, str] = {}
     allowed_resp_hdrs = ["content-type", "dataserviceversion", "odata-version", "etag", "sap-metadata-last-modified"]
+    set_cookies: list[str] = []
     if not READ_ONLY_MODE:
         allowed_resp_hdrs.append("x-csrf-token")
+        set_cookies = resp.headers.get_list("set-cookie")
     for hdr in allowed_resp_hdrs:
         if resp.headers.get(hdr):
             safe_headers[hdr] = resp.headers[hdr]
-    return resp.status_code, resp.content, safe_headers
+    return resp.status_code, resp.content, safe_headers, set_cookies
 
 
 async def _internal_ready(_req: Request) -> JSONResponse:
@@ -690,7 +711,7 @@ async def _internal_warmup(request: Request) -> JSONResponse:
     sys.stdout.write(f"[egress] Pre-warming SAP schema /{sap_path}...\n")
     sys.stdout.flush()
     try:
-        status, body, hdrs = await _fetch_sap_upstream(
+        status, body, hdrs, _ = await _fetch_sap_upstream(
             method="GET",
             sap_path=sap_path,
             query_items=[],
@@ -743,12 +764,12 @@ async def _loopback_sap_egress(request: Request) -> Response:
     req_body = await request.body() if request.method.upper() not in ("GET", "HEAD") else None
     extra_req_hdrs: dict[str, str] = {}
     if not READ_ONLY_MODE:
-        for hdr in ("content-type", "if-match", "x-csrf-token", "x-requested-with"):
+        for hdr in ("content-type", "if-match", "x-csrf-token", "x-requested-with", "cookie"):
             if request.headers.get(hdr):
                 extra_req_hdrs[hdr] = request.headers[hdr]
 
     try:
-        status, body, safe_headers = await _fetch_sap_upstream(
+        status, body, safe_headers, set_cookies = await _fetch_sap_upstream(
             method=request.method,
             sap_path=sap_path,
             query_items=q_items,
@@ -768,7 +789,10 @@ async def _loopback_sap_egress(request: Request) -> Response:
 
     if status == 200 and is_schema_introspection and clean_path.endswith("/$metadata") and body:
         _METADATA_CACHE[clean_path] = (body, safe_headers)
-    return Response(content=body, status_code=status, headers=safe_headers)
+    out_resp = Response(content=body, status_code=status, headers=safe_headers)
+    for cookie_hdr in set_cookies:
+        out_resp.headers.append("set-cookie", cookie_hdr)
+    return out_resp
 
 
 app = Starlette(
