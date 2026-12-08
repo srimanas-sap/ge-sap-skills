@@ -55,8 +55,10 @@ from apply_install_params import (
     scaffold_from_params,
     validate_scaffold,
 )
+from auth_gate import AuthGate, OAUTH_STATE_COOKIE_NAME, SESSION_COOKIE_NAME
 
 WIZARD_DIR = pathlib.Path(__file__).resolve().parent
+AUTH_GATE = AuthGate()
 HOSTED_STATELESS = (
     os.environ.get("WIZARD_HOSTED_STATELESS", "false").strip().lower() == "true"
     or os.environ.get("WIZARD_READONLY_HOSTING", "false").strip().lower() == "true"
@@ -384,13 +386,60 @@ class WizardRequestHandler(http.server.SimpleHTTPRequestHandler):
             return xff.split(",")[0].strip()
         return self.client_address[0] if self.client_address else "unknown"
 
-    def _send_json(self, payload: dict[str, Any], status: int = 200) -> None:
+    def _send_json(
+        self,
+        payload: dict[str, Any],
+        status: int = 200,
+        extra_headers: list[tuple[str, str]] | None = None,
+    ) -> None:
         raw = json.dumps(payload, indent=2).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(raw)))
+        for k, v in (extra_headers or []):
+            self.send_header(k, v)
         self.end_headers()
         self.wfile.write(raw)
+
+    def _send_html(
+        self,
+        raw: bytes,
+        status: int = 200,
+        extra_headers: list[tuple[str, str]] | None = None,
+    ) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        for k, v in (extra_headers or []):
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _send_redirect(
+        self,
+        location: str,
+        status: int = 302,
+        extra_headers: list[tuple[str, str]] | None = None,
+    ) -> None:
+        self.send_response(status)
+        self.send_header("Location", location)
+        self.send_header("Content-Length", "0")
+        for k, v in (extra_headers or []):
+            self.send_header(k, v)
+        self.end_headers()
+
+    def _require_auth(self, *, is_api: bool = False) -> dict[str, Any] | None:
+        identity = AUTH_GATE.authenticate_request(self.headers)
+        if identity is not None:
+            return identity
+        if is_api:
+            self._send_json(
+                {"ok": False, "error": "Authentication required.", "login_url": "/login"},
+                status=401,
+            )
+        else:
+            self._send_redirect("/login")
+        return None
 
     def _read_json_body(self) -> dict[str, Any]:
         length = int(self.headers.get("Content-Length", "0"))
@@ -414,14 +463,98 @@ class WizardRequestHandler(http.server.SimpleHTTPRequestHandler):
         qs = urllib.parse.parse_qs(parsed.query)
 
         if clean_path in ("/api/health", "/health"):
-            self._send_json({
+            payload: dict[str, Any] = {
                 "status": "healthy",
                 "hosted_stateless": HOSTED_STATELESS,
                 "readonly_hosting": HOSTED_STATELESS,
-                "registry_mode": _registry_mode(),
-                "api_discovery": "skill0_zero_iam",
+                "auth_required": AUTH_GATE.enabled,
+                "auth_mode": AUTH_GATE.mode,
                 "service": "ge-sap-setup-wizard",
-            })
+            }
+            if not AUTH_GATE.enabled or AUTH_GATE.authenticate_request(self.headers) is not None:
+                payload["registry_mode"] = _registry_mode()
+                payload["api_discovery"] = "skill0_zero_iam"
+            self._send_json(payload)
+            return
+
+        # ── Controlled Access Auth Routes (Publicly reachable when auth gate is enabled) ──
+        if clean_path == "/login":
+            if not AUTH_GATE.enabled or AUTH_GATE.authenticate_request(self.headers) is not None:
+                self._send_redirect("/")
+                return
+            self._send_html(AUTH_GATE.render_login_html())
+            return
+
+        if clean_path == "/auth/login":
+            if AUTH_GATE.mode != "google_oidc":
+                self._send_redirect("/login")
+                return
+            try:
+                auth_url, state_cookie = AUTH_GATE.build_google_login_redirect(self.headers)
+                self._send_redirect(auth_url, extra_headers=[("Set-Cookie", state_cookie)])
+            except ValueError as exc:
+                self._send_html(AUTH_GATE.render_login_html(error_msg=str(exc)), status=500)
+            return
+
+        if clean_path == "/auth/callback":
+            if AUTH_GATE.mode != "google_oidc":
+                self._send_redirect("/login")
+                return
+            secure = AUTH_GATE.is_https_request(self.headers)
+            clear_oauth = AUTH_GATE.clear_cookie(OAUTH_STATE_COOKIE_NAME, secure=secure)
+            try:
+                identity, clear_oauth = AUTH_GATE.exchange_google_code(self.headers, qs)
+            except ValueError as exc:
+                self._send_html(
+                    AUTH_GATE.render_login_html(error_msg=str(exc)),
+                    status=400,
+                    extra_headers=[("Set-Cookie", clear_oauth)],
+                )
+                return
+            if not AUTH_GATE.is_email_allowed(identity["email"]):
+                self._send_html(
+                    AUTH_GATE.render_login_html(denied_email=identity["email"], status_code=403),
+                    status=403,
+                    extra_headers=[
+                        ("Set-Cookie", clear_oauth),
+                        ("Set-Cookie", AUTH_GATE.clear_cookie(SESSION_COOKIE_NAME, secure=secure)),
+                    ],
+                )
+                return
+            session_cookie = AUTH_GATE.create_session_cookie(
+                email=identity["email"],
+                name=identity["name"],
+                mode="google_oidc",
+                secure=secure,
+            )
+            self._send_redirect(
+                "/",
+                extra_headers=[
+                    ("Set-Cookie", clear_oauth),
+                    ("Set-Cookie", session_cookie),
+                ],
+            )
+            return
+
+        if clean_path == "/auth/logout":
+            secure = AUTH_GATE.is_https_request(self.headers)
+            self._send_redirect(
+                "/login" if AUTH_GATE.enabled else "/",
+                extra_headers=[
+                    ("Set-Cookie", AUTH_GATE.clear_cookie(SESSION_COOKIE_NAME, secure=secure)),
+                    ("Set-Cookie", AUTH_GATE.clear_cookie(OAUTH_STATE_COOKIE_NAME, secure=secure)),
+                ],
+            )
+            return
+
+        # ── Enforce Authentication on ALL App Pages, Assets & APIs ──
+        is_api_or_asset = clean_path.startswith(("/api/", "/js/", "/css/"))
+        identity = self._require_auth(is_api=is_api_or_asset)
+        if identity is None:
+            return
+
+        if clean_path == "/api/me":
+            self._send_json({"ok": True, **identity})
             return
 
         if clean_path == "/api/workspace-detect":
@@ -475,6 +608,57 @@ class WizardRequestHandler(http.server.SimpleHTTPRequestHandler):
 
     def do_POST(self) -> None:
         clean_path = self.path.split("?")[0]
+
+        # ── Pre-auth Passcode Verification & Logout Endpoints ──
+        if clean_path == "/auth/logout":
+            secure = AUTH_GATE.is_https_request(self.headers)
+            self._send_json(
+                {"ok": True},
+                extra_headers=[("Set-Cookie", AUTH_GATE.clear_cookie(SESSION_COOKIE_NAME, secure=secure))],
+            )
+            return
+
+        if clean_path == "/auth/passcode":
+            if AUTH_GATE.mode != "passcode":
+                self._send_json({"ok": False, "error": "Passcode mode is not enabled."}, status=400)
+                return
+            length = int(self.headers.get("Content-Length", "0"))
+            if length <= 0 or length > 8192:
+                self._send_html(AUTH_GATE.render_login_html(error_msg="Invalid access code submission."), status=400)
+                return
+            raw_body = self.rfile.read(length).decode("utf-8", errors="ignore")
+            ctype = (self.headers.get("Content-Type") or "").lower()
+            submitted = ""
+            if "application/json" in ctype:
+                try:
+                    submitted = str(json.loads(raw_body).get("passcode") or "")
+                except Exception:
+                    submitted = ""
+            else:
+                parsed_form = urllib.parse.parse_qs(raw_body)
+                submitted = (parsed_form.get("passcode") or [""])[0]
+            ok, err_msg = AUTH_GATE.verify_passcode(self._client_ip(), submitted)
+            if not ok:
+                if "application/json" in ctype:
+                    self._send_json({"ok": False, "error": err_msg}, status=403)
+                else:
+                    self._send_html(AUTH_GATE.render_login_html(error_msg=err_msg), status=403)
+                return
+            session_cookie = AUTH_GATE.create_session_cookie(
+                email="pilot-teammate",
+                name="Pilot Teammate",
+                mode="passcode",
+                secure=AUTH_GATE.is_https_request(self.headers),
+            )
+            if "application/json" in ctype:
+                self._send_json({"ok": True}, extra_headers=[("Set-Cookie", session_cookie)])
+            else:
+                self._send_redirect("/", extra_headers=[("Set-Cookie", session_cookie)])
+            return
+
+        if self._require_auth(is_api=True) is None:
+            return
+
         allowed_post = {
             "/api/discover-apis",
             "/api/inspect-cert",
@@ -651,7 +835,10 @@ def main() -> None:
 
     handler_cls = functools.partial(WizardRequestHandler, directory=str(WIZARD_DIR))
     url = f"http://{args.host}:{args.port}"
-    print(f"🚀 GE <-> SAP Setup Studio running at {url} (hosted_stateless={HOSTED_STATELESS}, registry={_registry_mode()})")
+    print(
+        f"🚀 GE <-> SAP Setup Studio running at {url} "
+        f"(hosted_stateless={HOSTED_STATELESS}, auth_mode={AUTH_GATE.mode}, registry={_registry_mode()})"
+    )
     if args.open:
         webbrowser.open(url)
     with ReusableThreadingTCPServer((args.host, args.port), handler_cls) as httpd:

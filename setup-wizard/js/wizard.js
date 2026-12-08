@@ -3230,6 +3230,28 @@ async function bootstrap() {
         readonly_hosting: Boolean(info.readonly_hosting),
         registry_mode: info.registry_mode || 'browser_local'
       };
+      try {
+        const meResp = await fetch('/api/me');
+        if (meResp.status === 401) {
+          window.location.href = '/login';
+          return;
+        }
+        if (meResp.ok) {
+          const me = await meResp.json();
+          const chipUser = document.getElementById('chip-user-auth');
+          const emailSpan = document.getElementById('chip-user-email');
+          const signOutBtn = document.getElementById('btn-sign-out');
+          if (me.email && chipUser && emailSpan) {
+            emailSpan.textContent = me.email;
+            chipUser.style.display = 'inline-flex';
+          }
+          if (me.can_logout && signOutBtn) {
+            signOutBtn.style.display = 'inline-flex';
+          }
+        }
+      } catch {
+        // ignore
+      }
       if (serverCapabilities.registry_mode !== 'browser_local') {
         const regResp = await fetch('/api/registry');
         if (regResp.ok) {

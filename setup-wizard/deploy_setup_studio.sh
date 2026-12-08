@@ -4,37 +4,105 @@ set -euo pipefail
 # ==============================================================================
 # setup-wizard/deploy_setup_studio.sh
 # Deploys the GM3 GE <-> SAP Setup Studio to Google Cloud Run in 100% Stateless
-# Hosted Mode (zero customer parameters or certificates ever written to disk).
+# Hosted Mode on a dedicated Zero-Privilege Service Account (0 project IAM roles).
 #
-# Usage:
-#   bash setup-wizard/deploy_setup_studio.sh --project <PROJECT_ID> [--region us-central1] [--service ge-sap-setup-studio] [--public | --private] [--registry-bucket gs://bucket]
+# Access Modes:
+#   1. --iap          (Recommended on @google.com-org GCP projects; 0% public exposure)
+#                     Combine with --iap-members "user:a@google.com,group:team@google.com"
+#   2. --google-oidc  (Controlled teammate pilot on isolated orgs like sandbox projects)
+#                     App-level Google OAuth 2.0 + PKCE + fail-closed email/domain allowlist
+#                     Requires: --google-client-id <ID> --allowed-emails "a@...,b@..."
+#                               (and Secret Manager secret setup-studio-google-oauth-secret)
+#   3. --passcode-gsm <SECRET_NAME>
+#                     Fast Secret-Manager-backed pilot passcode gate (5-attempt lockout)
+#   4. --private      Strictly private (--invoker-iam-check --no-iap; gcloud proxy only)
+#   5. --public       Public stateless launch (0-role SA, max-instances=3, $0 offline discovery)
 # ==============================================================================
 
 PROJECT_ID="${PROJECT_ID:-}"
 REGION="${REGION:-us-central1}"
 SERVICE_NAME="${SERVICE_NAME:-ge-sap-setup-studio}"
-ACCESS_MODE="public"
+ACCESS_MODE="private"
 REGISTRY_BUCKET=""
+
+# Native IAP options
+IAP_MEMBERS=""
+
+# App-level Google OIDC allowlist options
+GOOGLE_CLIENT_ID=""
+GOOGLE_CLIENT_SECRET_GSM="setup-studio-google-oauth-secret"
+SESSION_SECRET_GSM="setup-studio-session-secret"
+ALLOWED_EMAILS=""
+ALLOWED_DOMAINS=""
+ACCESS_CONTACT=""
+
+# Optional Passcode pilot mode
+PASSCODE_GSM=""
+
+usage() {
+  cat <<'EOF'
+Usage:
+  bash setup-wizard/deploy_setup_studio.sh --project <PROJECT_ID> [options]
+
+Core Options:
+  --project <ID>                  Target GCP Project ID (required)
+  --region <REGION>               Cloud Run region (default: us-central1)
+  --service <NAME>                Cloud Run service name (default: ge-sap-setup-studio)
+  --registry-bucket <gs://...>    Optional GCS bucket for shared Agent Registry (private/IAP)
+
+Access Modes (choose one; default: --private):
+  --iap                           Lock down with native Cloud Run IAP (0% public)
+    --iap-members <CSV>           Comma-separated IAP members (e.g. "user:a@co.com,group:g@co.com")
+  --google-oidc                   App-level Google Sign-In (OAuth 2.0 + PKCE) + Email Allowlist
+    --google-client-id <ID>       Google OAuth 2.0 Web Client ID
+    --google-client-secret-gsm <N> Secret Manager name for Client Secret (default: setup-studio-google-oauth-secret)
+    --session-secret-gsm <N>      Secret Manager name for cookie HMAC key (auto-created if missing)
+    --allowed-emails <CSV>        Strict comma-separated teammate emails
+    --allowed-domains <CSV>       Optional comma-separated verified Google domains
+    --access-contact <TEXT>       Contact shown on Access Denied page
+  --passcode-gsm <SECRET_NAME>    App-level pilot passcode stored in Secret Manager
+  --private                       Strictly private (--invoker-iam-check --no-iap)
+  --public                        Public stateless launch (0-role SA, max-instances=3)
+EOF
+}
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --project) PROJECT_ID="$2"; shift 2 ;;
     --region) REGION="$2"; shift 2 ;;
     --service) SERVICE_NAME="$2"; shift 2 ;;
-    --public) ACCESS_MODE="public"; shift ;;
-    --private|--iap) ACCESS_MODE="private"; shift ;;
     --registry-bucket) REGISTRY_BUCKET="$2"; shift 2 ;;
-    -h|--help)
-      echo "Usage: bash setup-wizard/deploy_setup_studio.sh --project <PROJECT_ID> [--region us-central1] [--service ge-sap-setup-studio] [--public | --private] [--registry-bucket gs://<bucket>]"
-      exit 0
-      ;;
-    *) echo "Unknown argument: $1" >&2; exit 1 ;;
+    --iap) ACCESS_MODE="iap"; shift ;;
+    --iap-members) IAP_MEMBERS="$2"; shift 2 ;;
+    --google-oidc) ACCESS_MODE="google_oidc"; shift ;;
+    --google-client-id) GOOGLE_CLIENT_ID="$2"; shift 2 ;;
+    --google-client-secret-gsm) GOOGLE_CLIENT_SECRET_GSM="$2"; shift 2 ;;
+    --session-secret-gsm) SESSION_SECRET_GSM="$2"; shift 2 ;;
+    --allowed-emails) ALLOWED_EMAILS="$2"; shift 2 ;;
+    --allowed-domains) ALLOWED_DOMAINS="$2"; shift 2 ;;
+    --access-contact) ACCESS_CONTACT="$2"; shift 2 ;;
+    --passcode-gsm) ACCESS_MODE="passcode"; PASSCODE_GSM="$2"; shift 2 ;;
+    --private) ACCESS_MODE="private"; shift ;;
+    --public) ACCESS_MODE="public"; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "Unknown argument: $1" >&2; usage >&2; exit 1 ;;
   esac
 done
 
 if [[ -z "${PROJECT_ID}" ]]; then
   echo "❌ --project <PROJECT_ID> is required (zero hardcoded project IDs)." >&2
   exit 1
+fi
+
+if [[ "${ACCESS_MODE}" == "google_oidc" ]]; then
+  if [[ -z "${GOOGLE_CLIENT_ID}" ]]; then
+    echo "❌ --google-oidc requires --google-client-id <OAUTH_WEB_CLIENT_ID>." >&2
+    exit 1
+  fi
+  if [[ -z "${ALLOWED_EMAILS}" && -z "${ALLOWED_DOMAINS}" ]]; then
+    echo "❌ --google-oidc is fail-closed: provide --allowed-emails and/or --allowed-domains." >&2
+    exit 1
+  fi
 fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -45,12 +113,20 @@ if ! gcloud auth print-access-token >/dev/null 2>&1; then
   exit 1
 fi
 
-echo "🔧 [1/5] Enabling Cloud Run, Cloud Build & IAM APIs on ${PROJECT_ID}..."
-gcloud services enable run.googleapis.com cloudbuild.googleapis.com artifactregistry.googleapis.com iam.googleapis.com \
-  --project="${PROJECT_ID}"
+APIS="run.googleapis.com cloudbuild.googleapis.com artifactregistry.googleapis.com iam.googleapis.com"
+if [[ "${ACCESS_MODE}" == "iap" ]]; then
+  APIS="${APIS} iap.googleapis.com"
+fi
+if [[ "${ACCESS_MODE}" == "google_oidc" || "${ACCESS_MODE}" == "passcode" ]]; then
+  APIS="${APIS} secretmanager.googleapis.com"
+fi
+
+echo "🔧 [1/5] Enabling required APIs on ${PROJECT_ID}..."
+# shellcheck disable=SC2086
+gcloud services enable ${APIS} --project="${PROJECT_ID}"
 
 # Create a dedicated ZERO-PRIVILEGE runtime Service Account (0 project IAM roles) so the
-# public stateless UI has zero blast radius against Vertex AI, BigQuery, Secret Manager, or SAP.
+# hosted UI has zero blast radius against Vertex AI, BigQuery, or SAP backends.
 SA_ID="ge-sap-studio-zero-sa"
 ZERO_SA_EMAIL="${SA_ID}@${PROJECT_ID}.iam.gserviceaccount.com"
 echo "🛡️  [2/5] Ensuring zero-privilege runtime Service Account (${ZERO_SA_EMAIL})..."
@@ -61,8 +137,82 @@ if ! gcloud iam service-accounts describe "${ZERO_SA_EMAIL}" --project="${PROJEC
   sleep 4
 fi
 
-# Stage ONLY .agents/skills/ and setup-wizard/ into a clean temp build context so zero local
-# customer certs, sandboxes, or .git metadata can ever enter the public container image.
+ensure_session_secret() {
+  if ! gcloud secrets describe "${SESSION_SECRET_GSM}" --project="${PROJECT_ID}" >/dev/null 2>&1; then
+    echo "   Creating random 32-byte HMAC session signing secret '${SESSION_SECRET_GSM}' in Secret Manager..."
+    python3 -c "import secrets; print(secrets.token_hex(32), end='')" | \
+      gcloud secrets create "${SESSION_SECRET_GSM}" \
+        --project="${PROJECT_ID}" \
+        --replication-policy="automatic" \
+        --data-file=- >/dev/null
+  fi
+  gcloud secrets add-iam-policy-binding "${SESSION_SECRET_GSM}" \
+    --project="${PROJECT_ID}" \
+    --member="serviceAccount:${ZERO_SA_EMAIL}" \
+    --role="roles/secretmanager.secretAccessor" >/dev/null
+}
+
+# Build env vars using '^|^' delimiter so comma-separated allowlists never split
+ENV_LIST=("WIZARD_HOSTED_STATELESS=true")
+SECRET_MOUNTS=()
+
+if [[ -n "${REGISTRY_BUCKET}" ]]; then
+  ENV_LIST+=("WIZARD_REGISTRY_GCS_BUCKET=${REGISTRY_BUCKET}")
+  BUCKET_NAME="${REGISTRY_BUCKET#gs://}"
+  BUCKET_NAME="${BUCKET_NAME%%/*}"
+  echo "   Granting bucket-only roles/storage.objectUser on gs://${BUCKET_NAME} to ${ZERO_SA_EMAIL}..."
+  gcloud storage buckets add-iam-policy-binding "gs://${BUCKET_NAME}" \
+    --member="serviceAccount:${ZERO_SA_EMAIL}" \
+    --role="roles/storage.objectUser" >/dev/null
+fi
+
+if [[ "${ACCESS_MODE}" == "iap" ]]; then
+  ENV_LIST+=("WIZARD_AUTH_MODE=none" "WIZARD_TRUST_IAP_HEADER=true")
+elif [[ "${ACCESS_MODE}" == "google_oidc" ]]; then
+  if ! gcloud secrets describe "${GOOGLE_CLIENT_SECRET_GSM}" --project="${PROJECT_ID}" >/dev/null 2>&1; then
+    echo "❌ Secret Manager secret '${GOOGLE_CLIENT_SECRET_GSM}' not found in ${PROJECT_ID}." >&2
+    echo "   Create it first with:" >&2
+    echo "   printf '%s' '<YOUR_GOOGLE_OAUTH_CLIENT_SECRET>' | gcloud secrets create ${GOOGLE_CLIENT_SECRET_GSM} --project=${PROJECT_ID} --replication-policy=automatic --data-file=-" >&2
+    exit 1
+  fi
+  gcloud secrets add-iam-policy-binding "${GOOGLE_CLIENT_SECRET_GSM}" \
+    --project="${PROJECT_ID}" \
+    --member="serviceAccount:${ZERO_SA_EMAIL}" \
+    --role="roles/secretmanager.secretAccessor" >/dev/null
+  ensure_session_secret
+  ENV_LIST+=(
+    "WIZARD_AUTH_MODE=google_oidc"
+    "WIZARD_GOOGLE_CLIENT_ID=${GOOGLE_CLIENT_ID}"
+    "WIZARD_ALLOWED_EMAILS=${ALLOWED_EMAILS}"
+    "WIZARD_ALLOWED_DOMAINS=${ALLOWED_DOMAINS}"
+  )
+  if [[ -n "${ACCESS_CONTACT}" ]]; then
+    ENV_LIST+=("WIZARD_ACCESS_CONTACT=${ACCESS_CONTACT}")
+  fi
+  SECRET_MOUNTS+=(
+    "WIZARD_GOOGLE_CLIENT_SECRET=${GOOGLE_CLIENT_SECRET_GSM}:latest"
+    "WIZARD_SESSION_SECRET=${SESSION_SECRET_GSM}:latest"
+  )
+elif [[ "${ACCESS_MODE}" == "passcode" ]]; then
+  if ! gcloud secrets describe "${PASSCODE_GSM}" --project="${PROJECT_ID}" >/dev/null 2>&1; then
+    echo "❌ Secret Manager secret '${PASSCODE_GSM}' not found in ${PROJECT_ID}." >&2
+    exit 1
+  fi
+  gcloud secrets add-iam-policy-binding "${PASSCODE_GSM}" \
+    --project="${PROJECT_ID}" \
+    --member="serviceAccount:${ZERO_SA_EMAIL}" \
+    --role="roles/secretmanager.secretAccessor" >/dev/null
+  ensure_session_secret
+  ENV_LIST+=("WIZARD_AUTH_MODE=passcode")
+  SECRET_MOUNTS+=(
+    "WIZARD_ACCESS_CODE=${PASSCODE_GSM}:latest"
+    "WIZARD_SESSION_SECRET=${SESSION_SECRET_GSM}:latest"
+  )
+else
+  ENV_LIST+=("WIZARD_AUTH_MODE=none")
+fi
+
+# Stage ONLY .agents/skills/ and setup-wizard/ into a clean temp build context
 STAGE_DIR="$(mktemp -d /tmp/ge-sap-studio-build-XXXXXX)"
 trap 'rm -rf "${STAGE_DIR}"' EXIT
 
@@ -73,34 +223,74 @@ cp -R "${REPO_ROOT}/setup-wizard/." "${STAGE_DIR}/setup-wizard/"
 cp "${REPO_ROOT}/setup-wizard/Dockerfile" "${STAGE_DIR}/Dockerfile"
 find "${STAGE_DIR}" \( -name "__pycache__" -o -name "*.pyc" -o -name ".DS_Store" -o -name "*.pem" -o -name "*.crt" -o -name "*.tar.gz" \) -exec rm -rf {} +
 
-ENV_VARS="WIZARD_HOSTED_STATELESS=true"
-if [[ -n "${REGISTRY_BUCKET}" ]]; then
-  ENV_VARS="${ENV_VARS},WIZARD_REGISTRY_GCS_BUCKET=${REGISTRY_BUCKET}"
-  BUCKET_NAME="${REGISTRY_BUCKET#gs://}"
-  BUCKET_NAME="${BUCKET_NAME%%/*}"
-  echo "   Granting bucket-only roles/storage.objectUser on gs://${BUCKET_NAME} to ${ZERO_SA_EMAIL}..."
-  gcloud storage buckets add-iam-policy-binding "gs://${BUCKET_NAME}" \
-    --member="serviceAccount:${ZERO_SA_EMAIL}" \
-    --role="roles/storage.objectUser" >/dev/null
+IFS='|'
+ENV_VARS_ARG="^|^${ENV_LIST[*]}"
+unset IFS
+
+DEPLOY_ARGS=(
+  gcloud run deploy "${SERVICE_NAME}"
+  --source "${STAGE_DIR}"
+  --project="${PROJECT_ID}"
+  --region="${REGION}"
+  --service-account="${ZERO_SA_EMAIL}"
+  --no-allow-unauthenticated
+  --cpu=1
+  --memory=512Mi
+  --concurrency=40
+  --min-instances=0
+  --max-instances=3
+  --set-env-vars="${ENV_VARS_ARG}"
+)
+if [[ ${#SECRET_MOUNTS[@]} -gt 0 ]]; then
+  IFS=','
+  DEPLOY_ARGS+=(--set-secrets="${SECRET_MOUNTS[*]}")
+  unset IFS
+else
+  DEPLOY_ARGS+=(--clear-secrets)
 fi
 
-AUTH_FLAG="--no-allow-unauthenticated"
 echo "☁️  [4/5] Building & deploying '${SERVICE_NAME}' to Cloud Run (${REGION}, access=${ACCESS_MODE}, SA=${ZERO_SA_EMAIL})..."
-gcloud run deploy "${SERVICE_NAME}" \
-  --source "${STAGE_DIR}" \
-  --project="${PROJECT_ID}" \
-  --region="${REGION}" \
-  --service-account="${ZERO_SA_EMAIL}" \
-  "${AUTH_FLAG}" \
-  --cpu=1 \
-  --memory=512Mi \
-  --concurrency=40 \
-  --min-instances=0 \
-  --max-instances=3 \
-  --set-env-vars="${ENV_VARS}"
+"${DEPLOY_ARGS[@]}"
 
-if [[ "${ACCESS_MODE}" == "public" ]]; then
-  echo "🌐 Configuring public browser access (trying allUsers IAM, falling back to --no-invoker-iam-check if org policy restricts allUsers)..."
+if [[ "${ACCESS_MODE}" == "iap" ]]; then
+  echo "🔒 Configuring native Cloud Run IAP (0% public access)..."
+  gcloud beta run services update "${SERVICE_NAME}" \
+    --project="${PROJECT_ID}" \
+    --region="${REGION}" \
+    --invoker-iam-check \
+    --iap
+  PROJECT_NUM="$(gcloud projects describe "${PROJECT_ID}" --format="value(projectNumber)")"
+  gcloud beta services identity create --service=iap.googleapis.com --project="${PROJECT_ID}" >/dev/null 2>&1 || true
+  gcloud run services add-iam-policy-binding "${SERVICE_NAME}" \
+    --project="${PROJECT_ID}" \
+    --region="${REGION}" \
+    --member="serviceAccount:service-${PROJECT_NUM}@gcp-sa-iap.iam.gserviceaccount.com" \
+    --role="roles/run.invoker" >/dev/null
+  if [[ -n "${IAP_MEMBERS}" ]]; then
+    IFS=',' read -ra MEMBERS_ARR <<< "${IAP_MEMBERS}"
+    for m in "${MEMBERS_ARR[@]}"; do
+      m_clean="$(echo "${m}" | xargs)"
+      [[ -z "${m_clean}" ]] && continue
+      echo "   Granting IAP access to ${m_clean}..."
+      gcloud beta iap web add-iam-policy-binding \
+        --project="${PROJECT_ID}" \
+        --region="${REGION}" \
+        --resource-type=cloud-run \
+        --service="${SERVICE_NAME}" \
+        --member="${m_clean}" \
+        --role="roles/iap.httpsResourceAccessor" >/dev/null
+    done
+  fi
+elif [[ "${ACCESS_MODE}" == "private" ]]; then
+  echo "🔒 Enforcing strictly private Cloud Run (--invoker-iam-check --no-iap)..."
+  gcloud beta run services update "${SERVICE_NAME}" \
+    --project="${PROJECT_ID}" \
+    --region="${REGION}" \
+    --invoker-iam-check \
+    --no-iap
+else
+  # google_oidc, passcode, or public: allow HTTPS browser reachability to /login (app enforces auth)
+  echo "🌐 Configuring HTTPS ingress (app auth_mode=${ACCESS_MODE})..."
   if ! gcloud run services add-iam-policy-binding "${SERVICE_NAME}" \
       --project="${PROJECT_ID}" \
       --region="${REGION}" \
@@ -116,10 +306,17 @@ fi
 
 SERVICE_URL="$(gcloud run services describe "${SERVICE_NAME}" --project="${PROJECT_ID}" --region="${REGION}" --format="value(status.url)")"
 echo ""
-echo "🎉 [5/5] GE <-> SAP Setup Studio is LIVE (Zero-Privilege Hardened)!"
+echo "🎉 [5/5] GE <-> SAP Setup Studio is LIVE!"
 echo "   • URL        : ${SERVICE_URL}"
-echo "   • Runtime SA : ${ZERO_SA_EMAIL} (0 project IAM roles — zero GCP blast radius)"
+echo "   • Runtime SA : ${ZERO_SA_EMAIL} (0 project IAM roles — resource-only secret/bucket access if configured)"
 echo "   • Mode       : Stateless (0% customer data/certs stored on server; max-instances=3)"
 echo "   • Access     : ${ACCESS_MODE}"
 echo "   • Discovery  : Skill 0 Offline Catalog Matcher (\$0 / 0 IAM) + optional customer-credentialed Cloud Shell / BYOK"
+if [[ "${ACCESS_MODE}" == "google_oidc" ]]; then
+  echo "   • Google OAuth Authorized Redirect URI (add BOTH canonical & project-number URLs if used):"
+  echo "       ${SERVICE_URL}/auth/callback"
+  echo "   • Allowlist  : emails='${ALLOWED_EMAILS}' domains='${ALLOWED_DOMAINS}'"
+elif [[ "${ACCESS_MODE}" == "iap" ]]; then
+  echo "   • IAP Policy : 0% public internet access; only granted IAP members can sign in."
+fi
 echo "   • Reminder   : Customer SAP BYO-MCP backends generated by this Studio ALWAYS deploy strictly private (--no-allow-unauthenticated, 0% allUsers)."
