@@ -466,7 +466,7 @@ def render_deploy_commands(params: dict[str, Any], target_dir_name: str) -> str:
             '    --project="${PROJECT_ID}"',
             '  sleep 5',
             'fi',
-            'for role in roles/aiplatform.user roles/logging.logWriter roles/monitoring.metricWriter; do',
+            'for role in roles/aiplatform.user roles/aiplatform.sessionUser roles/aiplatform.memoryUser roles/logging.logWriter roles/monitoring.metricWriter; do',
             '  gcloud projects add-iam-policy-binding "${PROJECT_ID}" \\',
             '    --member="serviceAccount:${AGENT_ENGINE_SA}" \\',
             '    --role="${role}" --condition=None --quiet >/dev/null',
