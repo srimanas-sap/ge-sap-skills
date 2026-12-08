@@ -44,8 +44,21 @@ MCP_SSE_READ_TIMEOUT_S = float(os.environ.get("SAP_MCP_SSE_READ_TIMEOUT_S", "120
 ID_TOKEN_TTL_S = float(os.environ.get("SAP_ID_TOKEN_TTL_S", "3000.0"))
 
 
-class _CloudRunDualTokenAuth(httpx.Auth):
-    """Attaches X-Serverless-Authorization for private Cloud Run IAM while preserving SAP Authorization."""
+try:
+    from mcp.shared import _httpx_utils as _mcp_httpx_utils
+    _MCP_HTTPX = getattr(_mcp_httpx_utils, "httpx2", None) or getattr(_mcp_httpx_utils, "httpx", httpx)
+except Exception:
+    _MCP_HTTPX = httpx
+
+_MCP_AUTH_BASE = getattr(_MCP_HTTPX, "Auth", httpx.Auth)
+
+
+class _CloudRunDualTokenAuth(_MCP_AUTH_BASE):
+    """Attaches X-Serverless-Authorization for private Cloud Run IAM while preserving SAP Authorization.
+
+    Inherits from the MCP SDK's active httpx/httpx2 Auth class and implements __call__ for full
+    compatibility across both httpx and httpx2 transports.
+    """
 
     def __init__(self, audience: str) -> None:
         self._audience = audience
@@ -69,12 +82,18 @@ class _CloudRunDualTokenAuth(httpx.Auth):
         self._expires_at = now + ID_TOKEN_TTL_S
         return tok
 
-    def auth_flow(self, request: httpx.Request) -> Generator[httpx.Request, httpx.Response, None]:
+    def _inject_headers(self, request: Any) -> Any:
         id_tok = self._get_id_token()
         request.headers["X-Serverless-Authorization"] = f"Bearer {id_tok}"
         if not request.headers.get("Authorization"):
             request.headers["Authorization"] = f"Bearer {id_tok}"
-        yield request
+        return request
+
+    def auth_flow(self, request: Any) -> Generator[Any, Any, None]:
+        yield self._inject_headers(request)
+
+    def __call__(self, request: Any) -> Any:
+        return self._inject_headers(request)
 
 
 def _extract_delegated_sap_token(readonly_context: ReadonlyContext) -> str | None:
