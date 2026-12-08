@@ -107,7 +107,9 @@ function createInitialState() {
       dashboard_display_name: 'SAP BYO-MCP Governance, Latency & Digital Access Cockpit'
     },
     lastRunResult: null,
-    isRunningAction: false
+    isRunningAction: false,
+    launchMode: 'full',
+    checklist: {}
   };
 }
 
@@ -329,12 +331,124 @@ ${notes}
 `;
 }
 
+function buildCloudPlatformHandoffPreview(params) {
+  const opt = params.integration_option;
+  const gcp = params.gcp;
+  const auth = params.auth;
+  const fdPattern = opt === 'joule_a2a' ? 'joule_a2a' : gcp.frontdoor_pattern;
+  const proj = gcp.project_id || '<PROJECT_ID>';
+  const region = gcp.region || 'us-central1';
+  const geLoc = gcp.ge_location || 'global';
+  const engineId = gcp.gemini_enterprise_engine_id || '<GE_ENGINE_ID>';
+  const vpc = gcp.vpc_network || '<VPC_NETWORK>';
+  const bucket = gcp.staging_bucket || `gs://${proj}-adk-staging`;
+  const agentSa = gcp.agent_engine_sa || `agent-engine-sa@${proj}.iam.gserviceaccount.com`;
+
+  const secrets = [
+    ['OAuth 2.0 Client Secret', auth.oauth_client_secret_gsm_name || 'sap-oauth-client-secret']
+  ];
+  if (opt === 'nobtp' || opt === 'btp_pp') {
+    secrets.push(['SAP $metadata User Password', auth.sap_metadata_password_gsm_secret || 'sap-metadata-password']);
+  }
+  if (opt === 'btp_pp') {
+    secrets.push(['BTP Destination Client Secret', auth.btp_dest_client_secret_gsm_name || 'sap-btp-dest-secret']);
+  }
+  const secretRows = secrets
+    .map(
+      ([label, name]) =>
+        `| \`${name}\` | ${label} | \`printf '%s' '<SECRET_VALUE>' \\| gcloud secrets create ${name} --data-file=- --project=${proj}\` |`
+    )
+    .join('\n');
+
+  return `# Google Cloud Platform, Network & IAM Handoff Checklist
+
+**Business Use Case**: ${params.use_case.name}
+**Integration Option**: \`${opt}\` | **Front Door**: \`${fdPattern}\` | **Autonomy Mode**: \`${params.autonomy.mode}\`
+**Target GCP Project**: \`${proj}\` | **Region**: \`${region}\` | **GE Location**: \`${geLoc}\`
+
+> **Modular Separation of Duties**: Your Cloud Platform / IAM team can run \`bash deploy_commands.sh --stage bootstrap --skip-secret-check\` on a blank Day-0 GCP project *in parallel* while SAP Basis completes \`SAP_BASIS_HANDOFF.md\`.
+
+## 1. One-Time Manual GCP Prerequisites
+1. Confirm GCP Project \`${proj}\` exists with active billing.
+2. Create Gemini Enterprise App \`${engineId}\` once in **Cloud Console → AI Applications → Apps** (location \`${geLoc}\`).
+3. Create required Secret Manager entries (never paste passwords in code/Git):
+
+| Secret Name | Purpose | One-Time CLI Command |
+| :--- | :--- | :--- |
+${secretRows}
+
+## 2. Network & IAM Summary
+- **Connectivity**: ${
+    opt === 'nobtp'
+      ? `Cloud Run Direct VPC Egress on VPC \`${vpc}\` reaching \`${auth.sap_base_url || '<SAP_BASE_URL>'}\` (no public SAP OData exposure).`
+      : opt === 'btp_pp'
+      ? 'Cloud Run -> SAP BTP Destination Service -> SAP Cloud Connector (no direct VPC peering to SAP required).'
+      : 'Managed SAP BTP / Joule HTTPS endpoint (no Cloud Run BYO-MCP deployment required).'
+  }
+- **Auto-Provisioned Day-0 Resources (\`--stage bootstrap\`)**: Enables required APIs, creates dedicated least-privilege Cloud Run Runtime SA + \`${agentSa}\` (\`aiplatform.user\`, \`aiplatform.sessionUser\`, \`aiplatform.memoryUser\`, \`logging.logWriter\`, \`monitoring.metricWriter\`, \`cloudtrace.agent\`), and creates GCS staging bucket \`${bucket}\`.
+
+## 3. Modular Team-by-Team Execution Commands
+\`\`\`bash
+# Team A (Cloud Platform / IAM — Day-0 pre-provisioning even before SAP Basis finishes):
+bash deploy_commands.sh --stage bootstrap --skip-secret-check
+
+# Once Secret Manager entries exist:
+bash deploy_commands.sh --stage bootstrap
+
+# Team B (Cloud / SAP Integration — Private Cloud Run BYO-MCP + BigQuery Metering):
+bash deploy_commands.sh --stage mcp
+
+# Team C (AI Engineering — ADK Specialist + Vertex AI Memory Bank):
+bash deploy_commands.sh --stage agent
+
+# Team D (Gemini Enterprise Admin — OAuth Authorization + Front-Door Agent Registration):
+bash deploy_commands.sh --stage frontdoor
+
+# Or single-team end-to-end deploy in Google Cloud Shell:
+bash deploy_commands.sh
+\`\`\`
+`;
+}
+
+function buildCloudShellCommands(params, targetDirRel, mode) {
+  const proj = params.gcp.project_id || '<PROJECT_ID>';
+  const dir = targetDirRel || `${params.use_case.id.replace(/[^a-zA-Z0-9_-]/g, '-')}-sandbox`;
+  const bundle = `${dir}-cloudshell-bundle.tar.gz`;
+  const opt = params.integration_option;
+  const baseSetup = [
+    `mkdir -p ~/ge-sap-deploy && tar -xzf ~/${bundle} -C ~/ge-sap-deploy`,
+    `cd ~/ge-sap-deploy/${dir}`,
+    `gcloud config set project ${proj}`
+  ];
+
+  if (mode === 'modular') {
+    const stages = [
+      '',
+      '# Stage 1 — Cloud Platform / IAM Team (add --skip-secret-check if running before SAP Basis hands over passwords):',
+      'bash deploy_commands.sh --stage bootstrap'
+    ];
+    if (opt === 'nobtp' || opt === 'btp_pp') {
+      stages.push('', '# Stage 2 — Integration Team (Private Cloud Run BYO-MCP + BigQuery Metering & Monitoring):');
+      stages.push('bash deploy_commands.sh --stage mcp');
+    }
+    if (opt !== 'joule_a2a') {
+      stages.push('', '# Stage 3 — AI Team (Preflight + Vertex AI Agent Engine ADK Specialist + Memory Bank):');
+      stages.push('bash deploy_commands.sh --stage agent');
+    }
+    stages.push('', '# Stage 4 — Gemini Enterprise Admin (OAuth 2.0 Authorization + Front-Door Agent Registration):');
+    stages.push('bash deploy_commands.sh --stage frontdoor');
+    return [...baseSetup, ...stages].join('\n');
+  }
+
+  return [...baseSetup, 'bash deploy_commands.sh'].join('\n');
+}
+
 function buildAntigravityPrompt(params) {
   const slug = params.use_case.id.replace(/[^a-zA-Z0-9_-]/g, '-');
   const folder = `${slug}-sandbox`;
   const modeLine = params.all_apis_enabled
-    ? 'All SAP OData APIs are confirmed enabled in SAP. Run local verification and guide me through executing deploy_commands.sh for live Cloud Run / Gemini Enterprise deployment.'
-    : 'SAP Basis activation is still pending. Run this in Offline Dry-Run mode (scaffold, verify_odata_mcp_local.sh, and register_ge_frontdoor.py --dry-run only — do not run billable live gcloud deploys yet).';
+    ? 'All SAP OData APIs are confirmed enabled in SAP. Run local verification and guide me through executing deploy_commands.sh (or modular --stage bootstrap/mcp/agent/frontdoor) in Google Cloud Shell.'
+    : 'SAP Basis activation is still pending. Run this in Offline Dry-Run mode (scaffold, verify_odata_mcp_local.sh, and register_ge_frontdoor.py --dry-run only — or Cloud Platform pre-provisioning via --stage bootstrap --skip-secret-check).';
 
   return `Read ${folder}/install_params.json generated by the GE <-> SAP Setup Studio and execute a parameter-driven installation using setup-wizard/apply_install_params.py and the workspace skills (integration_option="${params.integration_option}", autonomy_mode="${params.autonomy.mode}", project_id="${params.gcp.project_id || '<YOUR_GCP_PROJECT>'}"). ${modeLine}`;
 }
@@ -1305,10 +1419,178 @@ function renderStep4() {
   `;
 }
 
+function renderTeamChecklist(params) {
+  const opt = params.integration_option;
+  const scaffoldPassed = Boolean(state.lastRunResult && !state.lastRunResult.error && state.lastRunResult.validation?.overall_pass);
+  const certReady = Boolean(params.auth.use_public_ca || state.certMeta || params.auth.sap_ca_cert_file);
+
+  const lanes = [
+    {
+      badgeClass: 'blue',
+      badge: 'Team 1',
+      icon: 'dns',
+      title: 'SAP Basis & Security',
+      items: [
+        {
+          id: 'sap_apis',
+          title: `OData service(s) activated & S_SCOPE / PFCG assigned (${params.apis.length} APIs)`,
+          meta: 'Share SAP_BASIS_HANDOFF.md if pending',
+          autoChecked: Boolean(params.all_apis_enabled)
+        },
+        {
+          id: 'sap_oauth',
+          title: opt === 'nobtp' ? 'SOAUTH2 Client created + GE Redirect URI allowlisted' : 'BTP XSUAA / IAS Client created + Redirect URI allowlisted',
+          meta: 'https://vertexaisearch.cloud.google.com/oauth-redirect',
+          autoChecked: Boolean(params.auth.oauth_client_id && params.auth.oauth_authorize_url)
+        },
+        ...(opt === 'nobtp'
+          ? [
+              {
+                id: 'sap_cert',
+                title: params.auth.use_public_ca ? 'Public Trusted CA verified on SAP ICM' : 'SAP ICM public cert exported from /nSTRUST',
+                meta: params.auth.use_public_ca ? 'System CA trust store' : (params.auth.sap_ca_cert_file || 'Public .pem/.crt only'),
+                autoChecked: certReady
+              }
+            ]
+          : []),
+        ...(opt === 'nobtp' || opt === 'btp_pp'
+          ? [
+              {
+                id: 'sap_meta_user',
+                title: 'Read-only $metadata user (/nSU01) password handed to Cloud Security',
+                meta: `Secret target: ${params.auth.sap_metadata_password_gsm_secret || 'sap-metadata-password'}`,
+                autoChecked: false
+              }
+            ]
+          : [])
+      ]
+    },
+    {
+      badgeClass: 'purple',
+      badge: 'Team 2',
+      icon: 'cloud_circle',
+      title: 'Cloud Platform, Network & IAM',
+      items: [
+        {
+          id: 'gcp_project',
+          title: `GCP Project (${params.gcp.project_id || 'TBD'}) & Billing active`,
+          meta: 'Day-0 bootstrap auto-enables APIs, SAs & GCS bucket',
+          autoChecked: Boolean(params.gcp.project_id)
+        },
+        {
+          id: 'gcp_network',
+          title:
+            opt === 'nobtp'
+              ? `Private VPC (${params.gcp.vpc_network || 'TBD'}) routes to SAP ICM`
+              : opt === 'btp_pp'
+              ? 'SAP Cloud Connector tunnel active to BTP Destination'
+              : 'HTTPS reachability to SAP BTP MCP / Joule confirmed',
+          meta: 'Zero public SAP OData exposure required',
+          autoChecked: false
+        },
+        {
+          id: 'gcp_ge_app',
+          title: `Gemini Enterprise App (${params.gcp.gemini_enterprise_engine_id || 'TBD'}) created`,
+          meta: 'One-time setup: Cloud Console → AI Applications → Apps',
+          autoChecked: Boolean(gcpDiscovery.loaded && gcpDiscovery.ge_engines?.some((e) => e.id === params.gcp.gemini_enterprise_engine_id))
+        },
+        {
+          id: 'gcp_secrets',
+          title: 'Secret Manager secrets stored via CLI (zero plaintext)',
+          meta: `OAuth: ${params.auth.oauth_client_secret_gsm_name || 'sap-oauth-client-secret'}`,
+          autoChecked: Boolean(gcpDiscovery.loaded && gcpDiscovery.secrets?.includes(params.auth.oauth_client_secret_gsm_name))
+        }
+      ]
+    },
+    {
+      badgeClass: 'green',
+      badge: 'Team 3',
+      icon: 'rocket_launch',
+      title: 'AI / Integration Engineer',
+      items: [
+        {
+          id: 'eng_validate',
+          title: 'Local Scaffold & Zero-JWT-Leak Validation passed',
+          meta: 'Click "Scaffold & Validate Locally" below',
+          autoChecked: scaffoldPassed
+        },
+        {
+          id: 'eng_bundle',
+          title: 'Cloud Shell Bundle (.tar.gz) downloaded & uploaded',
+          meta: 'Zero local gcloud/Python setup required',
+          autoChecked: false
+        },
+        {
+          id: 'eng_deploy',
+          title: 'Executed deploy_commands.sh (all-at-once or --stage)',
+          meta: 'Supports --stage bootstrap | mcp | agent | frontdoor',
+          autoChecked: false
+        },
+        {
+          id: 'eng_verify',
+          title: `Verified live SAP OAuth sign-in & ${params.autonomy.mode} guardrail`,
+          meta: 'Tested in Gemini Enterprise Preview',
+          autoChecked: false
+        }
+      ]
+    }
+  ];
+
+  let doneCount = 0;
+  let totalCount = 0;
+
+  const lanesHtml = lanes
+    .map((lane) => {
+      const itemsHtml = lane.items
+        .map((item) => {
+          totalCount += 1;
+          const isChecked = state.checklist[item.id] !== undefined ? Boolean(state.checklist[item.id]) : Boolean(item.autoChecked);
+          if (isChecked) doneCount += 1;
+          return `
+            <label class="checklist-item ${isChecked ? 'done' : ''}">
+              <input type="checkbox" data-toggle-checklist="${esc(item.id)}" ${isChecked ? 'checked' : ''}>
+              <span>
+                <span class="chk-title">${esc(item.title)}</span>
+                <span class="chk-meta">${esc(item.meta)}</span>
+              </span>
+            </label>`;
+        })
+        .join('');
+      return `
+        <div class="team-lane">
+          <div class="team-lane-head">
+            <div class="team-lane-title">
+              <span class="material-symbols-outlined" style="font-size:17px;color:var(--md-sys-color-primary)">${lane.icon}</span>
+              <span>${esc(lane.title)}</span>
+            </div>
+            <span class="pill-tag ${lane.badgeClass}">${esc(lane.badge)}</span>
+          </div>
+          ${itemsHtml}
+        </div>`;
+    })
+    .join('');
+
+  return `
+    <section class="m3-card">
+      <div class="m3-card-header">
+        <div class="m3-card-title">
+          <span class="material-symbols-outlined">checklist</span>
+          <span>Cross-Team Enterprise Readiness Checklist (Blank Day-0 Safe)</span>
+        </div>
+        <span class="pill-tag ${doneCount === totalCount ? 'green' : 'blue'}">${doneCount} / ${totalCount} Checked</span>
+      </div>
+      <div class="field-hint">
+        Organizations often split SAP Basis, Cloud Platform/IAM, and AI Engineering across separate teams. Download each team's handoff document below and track sign-off independently — Cloud Platform can even run <code>--stage bootstrap --skip-secret-check</code> before SAP Basis finishes!
+      </div>
+      <div class="team-checklist-grid">${lanesHtml}</div>
+    </section>`;
+}
+
 function renderStep5() {
   const params = buildInstallParams();
   const fdCfg = buildFrontdoorPreview(params);
   const handoffMd = buildBasisHandoffPreview(params);
+  const cloudHandoffMd = buildCloudPlatformHandoffPreview(params);
   const agyPrompt = buildAntigravityPrompt(params);
   const opt = getCurrentIntegration();
   const warnings = detectSecurityWarnings(params);
@@ -1318,8 +1600,9 @@ function renderStep5() {
     install_params: JSON.stringify(params, null, 2),
     frontdoor_config: JSON.stringify(fdCfg, null, 2),
     basis_handoff: handoffMd,
+    cloud_handoff: cloudHandoffMd,
     agy_prompt: agyPrompt
-  }[state.activePreviewTab];
+  }[state.activePreviewTab] || JSON.stringify(params, null, 2);
 
   let readinessBanner = '';
   if (missingLive.length) {
@@ -1330,20 +1613,29 @@ function renderStep5() {
           <strong>${
             params.all_apis_enabled
               ? 'Missing Live Deployment Fields (fill in Step 4 before running deploy_commands.sh):'
-              : 'Offline Dry-Run Ready (fill these in Step 4 once SAP Basis replies before live deploy):'
+              : 'Offline Dry-Run Ready (fill these in Step 4 once SAP Basis replies — or hand CLOUD_PLATFORM_HANDOFF.md to your Cloud team now):'
           }</strong><br>
           ${missingLive.map((m) => `• ${esc(m)}`).join('&nbsp;&nbsp;')}
         </div>
       </div>`;
   }
 
+  const sc = state.lastRunResult && !state.lastRunResult.error ? state.lastRunResult.scaffold : null;
+  const val = state.lastRunResult && !state.lastRunResult.error ? state.lastRunResult.validation : null;
+  const scaffoldPassed = Boolean(sc && val?.overall_pass);
+  const targetDirRel = sc?.target_dir_rel || `${params.use_case.id.replace(/[^a-zA-Z0-9_-]/g, '-')}-sandbox`;
+  const bundleName = `${targetDirRel}-cloudshell-bundle.tar.gz`;
+  const projId = params.gcp.project_id || '';
+  const cloudShellUrl = projId
+    ? `https://shell.cloud.google.com/?project=${encodeURIComponent(projId)}`
+    : 'https://shell.cloud.google.com/';
+  const cloudShellCmds = buildCloudShellCommands(params, targetDirRel, state.launchMode);
+
   let validationHtml = '';
   if (state.lastRunResult) {
     if (state.lastRunResult.error) {
       validationHtml = `<div class="info-banner error"><span class="material-symbols-outlined">error</span><div>${esc(state.lastRunResult.error)}</div></div>`;
     } else {
-      const sc = state.lastRunResult.scaffold;
-      const val = state.lastRunResult.validation;
       const cards = (val?.checks || [])
         .map(
           (c) => `
@@ -1362,7 +1654,7 @@ function renderStep5() {
           <span class="material-symbols-outlined">${val?.overall_pass ? 'verified' : 'warning'}</span>
           <div>
             <strong>${val?.overall_pass ? 'Scaffold & Local Validation Passed!' : 'Validation Detected Issues'}</strong><br>
-            Generated <code>${esc(sc?.target_dir_rel || '')}/</code> (${(sc?.generated_files || []).length} files including <code>deploy_commands.sh</code>, <code>frontdoor_config.json</code>, and <code>VALIDATION_REPORT.md</code>).
+            Generated <code>${esc(sc?.target_dir_rel || '')}/</code> (${(sc?.generated_files || []).length} files including <code>deploy_commands.sh</code>, <code>CLOUD_PLATFORM_HANDOFF.md</code>, <code>SAP_BASIS_HANDOFF.md</code>, and <code>VALIDATION_REPORT.md</code>).
           </div>
         </div>
         <div class="val-list">${cards}</div>`;
@@ -1372,9 +1664,9 @@ function renderStep5() {
   return `
     <div class="hero-header">
       <div>
-        <div class="hero-kicker">Step 5 of 5 · Parameter-Driven Package &amp; Local Validation</div>
-        <h2 class="hero-title">Review Configuration, Scaffold Sandbox &amp; Launch</h2>
-        <p class="hero-desc">Everything below is generated purely from your parameters with zero hardcoded values. Click <strong>Scaffold &amp; Validate Locally</strong> to write the sandbox folder and verify all guardrails before running any billable cloud command.</p>
+        <div class="hero-kicker">Step 5 of 5 · Parameter-Driven Package, Cross-Team Checklist &amp; Launch</div>
+        <h2 class="hero-title">Review Configuration, Scaffold Sandbox &amp; Launch in Cloud Shell</h2>
+        <p class="hero-desc">Everything below is generated purely from your parameters with zero hardcoded values. Click <strong>Scaffold &amp; Validate Locally</strong> to verify all guardrails, then launch via <strong>Google Cloud Shell</strong> (all-at-once or stage-by-stage across SAP, Cloud Platform &amp; AI teams).</p>
       </div>
     </div>
 
@@ -1416,6 +1708,9 @@ function renderStep5() {
         <button type="button" id="btn-dl-handoff" class="btn btn-outlined">
           <span class="material-symbols-outlined">description</span>SAP_BASIS_HANDOFF.md
         </button>
+        <button type="button" id="btn-dl-cloud-handoff" class="btn btn-outlined">
+          <span class="material-symbols-outlined">cloud_done</span>CLOUD_PLATFORM_HANDOFF.md
+        </button>
         <button type="button" id="btn-copy-agy-prompt" class="btn btn-outlined">
           <span class="material-symbols-outlined">content_copy</span>Copy Antigravity Prompt
         </button>
@@ -1425,13 +1720,81 @@ function renderStep5() {
         !serverCapabilities.available || serverCapabilities.readonly_hosting
           ? `<div class="info-banner blue">
                <span class="material-symbols-outlined">info</span>
-               <div>Running in hosted/static download mode. Download <code>install_params.json</code> into your cloned <code>ge-sap-skills</code> repo and run <code>python3 setup-wizard/apply_install_params.py --params install_params.json</code> or paste the Antigravity prompt!</div>
+               <div>Running in hosted/static download mode. Download <code>install_params.json</code> + both team handoff checklists into your cloned <code>ge-sap-skills</code> repo (or Google Cloud Shell) and run <code>python3 setup-wizard/apply_install_params.py --params install_params.json</code>!</div>
              </div>`
           : ''
       }
 
       ${validationHtml}
     </section>
+
+    <section class="m3-card launch-panel">
+      <div class="m3-card-header">
+        <div class="m3-card-title">
+          <span class="material-symbols-outlined">terminal</span>
+          <span>Launch in Google Cloud Shell (Recommended — Zero Local gcloud Required)</span>
+        </div>
+        <div class="segmented-group">
+          <button type="button" class="segmented-btn ${state.launchMode === 'full' ? 'active' : ''}" data-launch-mode="full">Single-Team Full Deploy</button>
+          <button type="button" class="segmented-btn ${state.launchMode === 'modular' ? 'active' : ''}" data-launch-mode="modular">Multi-Team Modular Stages</button>
+        </div>
+      </div>
+
+      <div class="launch-steps">
+        <div class="launch-step-box">
+          <div><span class="launch-step-num">1</span><strong>Download Bundle</strong></div>
+          <div class="field-hint" style="margin-top:4px">
+            Packages <code>.agents/skills/</code> + <code>${esc(targetDirRel)}/</code> into a clean POSIX <code>.tar.gz</code> (zero plaintext secrets).
+          </div>
+        </div>
+        <div class="launch-step-box">
+          <div><span class="launch-step-num">2</span><strong>Upload to Cloud Shell</strong></div>
+          <div class="field-hint" style="margin-top:4px">
+            Open Cloud Shell (pre-authenticated — no <code>gcloud auth login</code>), click <strong>⋮ → Upload</strong>, and select <code>${esc(bundleName)}</code>.
+          </div>
+        </div>
+        <div class="launch-step-box">
+          <div><span class="launch-step-num">3</span><strong>Run &amp; Test Live</strong></div>
+          <div class="field-hint" style="margin-top:4px">
+            Paste the commands below. Auto-bootstraps APIs, IAM (including Agent Engine Sessions/Memory/Trace), GCS, Cloud Run, ADK &amp; Gemini Enterprise!
+          </div>
+        </div>
+      </div>
+
+      <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">
+        <button type="button" id="btn-dl-cloudshell-bundle" class="btn btn-primary" ${
+          !scaffoldPassed || !serverCapabilities.available || serverCapabilities.readonly_hosting ? 'disabled' : ''
+        } title="${scaffoldPassed ? 'Download ready-to-upload Cloud Shell archive' : 'Click Scaffold & Validate Locally first to generate the bundle'}">
+          <span class="material-symbols-outlined">archive</span>
+          <span>Download Cloud Shell Bundle (.tar.gz)</span>
+        </button>
+        <a href="${esc(cloudShellUrl)}" target="_blank" rel="noopener noreferrer" class="btn btn-tonal" style="text-decoration:none">
+          <span class="material-symbols-outlined">open_in_new</span>
+          <span>Open Google Cloud Shell${projId ? ` (${esc(projId)})` : ''}</span>
+        </a>
+        <button type="button" id="btn-copy-cloudshell-cmds" class="btn btn-outlined">
+          <span class="material-symbols-outlined">content_copy</span>Copy Cloud Shell Commands
+        </button>
+      </div>
+
+      ${
+        !scaffoldPassed && serverCapabilities.available && !serverCapabilities.readonly_hosting
+          ? `<div class="field-hint">Click <strong>Scaffold &amp; Validate Locally</strong> above to unlock the 1-click <code>.tar.gz</code> bundle download.</div>`
+          : ''
+      }
+
+      <pre class="code-preview" id="cloudshell-cmds-box" style="max-height:240px">${esc(cloudShellCmds)}</pre>
+
+      <div class="info-banner green" style="padding:10px 14px">
+        <span class="material-symbols-outlined" style="font-size:18px">tips_and_updates</span>
+        <div>
+          <strong>Cloud Shell Safe Defaults Baked In:</strong> ADK virtualenv builds in <code>/tmp/ge-sap-venv-adk</code> with <code>--no-cache-dir</code> (0 MB on Cloud Shell's 5 GB <code>$HOME</code>),
+          BigQuery views use schema-evolution-safe <code>TO_JSON()</code>, and Agent Engine SA gets <code>sessionUser</code>, <code>memoryUser</code> &amp; <code>cloudtrace.agent</code> automatically.
+        </div>
+      </div>
+    </section>
+
+    ${renderTeamChecklist(params)}
 
     <section class="m3-card">
       <div class="m3-card-header">
@@ -1444,6 +1807,7 @@ function renderStep5() {
         <button type="button" class="preview-tab ${state.activePreviewTab === 'install_params' ? 'active' : ''}" data-preview-tab="install_params">install_params.json</button>
         <button type="button" class="preview-tab ${state.activePreviewTab === 'frontdoor_config' ? 'active' : ''}" data-preview-tab="frontdoor_config">frontdoor_config.json</button>
         <button type="button" class="preview-tab ${state.activePreviewTab === 'basis_handoff' ? 'active' : ''}" data-preview-tab="basis_handoff">SAP_BASIS_HANDOFF.md</button>
+        <button type="button" class="preview-tab ${state.activePreviewTab === 'cloud_handoff' ? 'active' : ''}" data-preview-tab="cloud_handoff">CLOUD_PLATFORM_HANDOFF.md</button>
         <button type="button" class="preview-tab ${state.activePreviewTab === 'agy_prompt' ? 'active' : ''}" data-preview-tab="agy_prompt">Antigravity Prompt</button>
       </div>
       <pre class="code-preview" id="code-preview-box">${esc(tabContent)}</pre>
@@ -1451,7 +1815,7 @@ function renderStep5() {
 
     <div class="stage-footer">
       <button type="button" class="btn btn-outlined" data-prev-step="4"><span class="material-symbols-outlined">arrow_back</span>Back to Parameters</button>
-      <span class="field-hint">Live cloud commands stay inside <code>deploy_commands.sh</code> until you explicitly run them.</span>
+      <span class="field-hint">Live cloud commands stay inside <code>deploy_commands.sh</code> until you explicitly run them (in Cloud Shell or locally).</span>
     </div>
   `;
 }
@@ -1871,6 +2235,20 @@ function attachStageEvents() {
     });
   });
 
+  stage.querySelectorAll('[data-launch-mode]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.launchMode = btn.dataset.launchMode;
+      render();
+    });
+  });
+
+  stage.querySelectorAll('[data-toggle-checklist]').forEach((chk) => {
+    chk.addEventListener('change', (e) => {
+      state.checklist[chk.dataset.toggleChecklist] = e.target.checked;
+      render();
+    });
+  });
+
   const btnCopyTab = document.getElementById('btn-copy-active-tab');
   if (btnCopyTab) {
     btnCopyTab.addEventListener('click', () => {
@@ -1878,10 +2256,36 @@ function attachStageEvents() {
     });
   }
 
+  const btnCopyCloudShell = document.getElementById('btn-copy-cloudshell-cmds');
+  if (btnCopyCloudShell) {
+    btnCopyCloudShell.addEventListener('click', () => {
+      copyText(document.getElementById('cloudshell-cmds-box').textContent, 'Copied Cloud Shell launch commands');
+    });
+  }
+
+  const btnDlBundle = document.getElementById('btn-dl-cloudshell-bundle');
+  if (btnDlBundle) {
+    btnDlBundle.addEventListener('click', () => {
+      const targetRel = state.lastRunResult?.scaffold?.target_dir_rel;
+      if (!targetRel) return showToast('Run Scaffold & Validate Locally first');
+      state.checklist.eng_bundle = true;
+      window.location.href = `/api/download-bundle?dir=${encodeURIComponent(targetRel)}`;
+      showToast(`Downloading ${targetRel}-cloudshell-bundle.tar.gz`);
+      render();
+    });
+  }
+
   const btnDlParams = document.getElementById('btn-dl-params');
   if (btnDlParams) {
     btnDlParams.addEventListener('click', () => {
       downloadFile('install_params.json', JSON.stringify(buildInstallParams(), null, 2) + '\n', 'application/json');
+    });
+  }
+
+  const btnDlCloudHandoff = document.getElementById('btn-dl-cloud-handoff');
+  if (btnDlCloudHandoff) {
+    btnDlCloudHandoff.addEventListener('click', () => {
+      downloadFile('CLOUD_PLATFORM_HANDOFF.md', buildCloudPlatformHandoffPreview(buildInstallParams()), 'text/markdown;charset=utf-8');
     });
   }
 

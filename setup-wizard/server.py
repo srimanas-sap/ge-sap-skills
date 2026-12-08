@@ -16,12 +16,14 @@ import argparse
 import concurrent.futures
 import functools
 import http.server
+import io
 import json
 import os
 import pathlib
 import re
 import socketserver
 import subprocess
+import tarfile
 import urllib.parse
 import urllib.request
 import webbrowser
@@ -45,6 +47,51 @@ def _run_cmd(args: list[str], timeout: float = 10.0) -> str:
         return proc.stdout.strip() if proc.returncode == 0 else ""
     except Exception:
         return ""
+
+
+_BUNDLE_SKIP_NAMES = {"__pycache__", ".DS_Store", ".venv", ".venv-adk"}
+
+
+def build_cloudshell_bundle_bytes(dir_rel: str) -> tuple[str, bytes]:
+    """Package .agents/skills/ + a validated scaffold folder into an in-memory POSIX .tar.gz for Cloud Shell."""
+    clean_rel = dir_rel.strip().strip("/")
+    if not clean_rel or "/" in clean_rel or "\\" in clean_rel or clean_rel.startswith("."):
+        raise ValueError("Invalid scaffold directory name.")
+    target_dir = (REPO_ROOT / clean_rel).resolve()
+    try:
+        target_dir.relative_to(REPO_ROOT)
+    except ValueError as exc:
+        raise ValueError("Bundle path must remain inside workspace root.") from exc
+    if not target_dir.is_dir() or not (target_dir / "install_params.json").is_file():
+        raise FileNotFoundError(f"Scaffold directory '{clean_rel}' not found. Run 'Scaffold & Validate Locally' first.")
+
+    skills_dir = (REPO_ROOT / ".agents" / "skills").resolve()
+    if not skills_dir.is_dir():
+        raise FileNotFoundError("Repository .agents/skills/ directory not found.")
+
+    def _should_skip(path: pathlib.Path) -> bool:
+        for part in path.parts:
+            if part in _BUNDLE_SKIP_NAMES or part.startswith(".venv"):
+                return True
+        return path.suffix in (".pyc", ".pyo") or path.name.endswith(".tar.gz")
+
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz", format=tarfile.PAX_FORMAT) as tf:
+        for root_dir in (skills_dir, target_dir):
+            for item in sorted(root_dir.rglob("*")):
+                rel_item = item.relative_to(REPO_ROOT)
+                if _should_skip(rel_item) or not item.is_file():
+                    continue
+                ti = tf.gettarinfo(str(item), arcname=rel_item.as_posix())
+                ti.uid = 0
+                ti.gid = 0
+                ti.uname = ""
+                ti.gname = ""
+                with item.open("rb") as fh:
+                    tf.addfile(ti, fh)
+
+    bundle_name = f"{clean_rel}-cloudshell-bundle.tar.gz"
+    return bundle_name, buf.getvalue()
 
 
 def discover_workspace_certs() -> list[dict[str, str]]:
@@ -207,6 +254,25 @@ class WizardRequestHandler(http.server.SimpleHTTPRequestHandler):
             proj = (qs.get("project") or [""])[0]
             ge_loc = (qs.get("ge_location") or ["global"])[0]
             self._send_json(discover_gcp_context(project_override=proj, ge_location=ge_loc))
+            return
+
+        if clean_path == "/api/download-bundle":
+            if READONLY_HOSTING:
+                self._send_json({"error": "Bundle download is available in local/Cloud Shell Setup Studio mode."}, status=403)
+                return
+            dir_rel = (qs.get("dir") or [""])[0]
+            try:
+                bundle_name, raw_bytes = build_cloudshell_bundle_bytes(dir_rel)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/gzip")
+                self.send_header("Content-Disposition", f'attachment; filename="{bundle_name}"')
+                self.send_header("Content-Length", str(len(raw_bytes)))
+                self.end_headers()
+                self.wfile.write(raw_bytes)
+            except FileNotFoundError as exc:
+                self._send_json({"error": str(exc)}, status=404)
+            except Exception as exc:
+                self._send_json({"error": str(exc)}, status=400)
             return
 
         super().do_GET()

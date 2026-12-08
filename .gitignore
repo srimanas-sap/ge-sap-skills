@@ -6,14 +6,17 @@
 frontdoor_config.json
 install_params.json
 SAP_BASIS_HANDOFF.md
+CLOUD_PLATFORM_HANDOFF.md
 !.agents/skills/**
 .env
 .env.*
 .wizard_certs/
 *-sandbox/
 *-dryrun/
+*-cloudshell-bundle.tar.gz
 deployments/
 __pycache__/
 *.pyc
 .venv/
+.venv-adk/
 .DS_Store

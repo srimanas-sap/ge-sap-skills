@@ -917,6 +917,99 @@ input.input-error {
   font-weight: 700;
 }
 
+/* ── Step 5: Cross-Team Checklist & Cloud Shell Launch Panel ────────────── */
+.team-checklist-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px;
+}
+.team-lane {
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: var(--radius-md);
+  background: var(--md-sys-color-surface-container-low);
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.team-lane-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--md-sys-color-outline-variant);
+}
+.team-lane-title {
+  font-family: var(--font-display);
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--md-sys-color-on-surface);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.checklist-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--md-sys-color-on-surface);
+  cursor: pointer;
+}
+.checklist-item input[type="checkbox"] {
+  margin-top: 2px;
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+  accent-color: var(--md-sys-color-primary);
+}
+.checklist-item.done {
+  color: var(--md-sys-color-on-surface-variant);
+}
+.checklist-item.done .chk-title {
+  text-decoration: line-through;
+}
+.chk-meta {
+  display: block;
+  font-size: 11px;
+  color: var(--md-sys-color-on-surface-variant);
+  margin-top: 2px;
+}
+
+.launch-panel {
+  border: 1.5px solid var(--md-ref-palette-blue70, #76acff);
+  background: linear-gradient(180deg, var(--md-ref-palette-blue98) 0%, var(--md-sys-color-surface) 100%);
+}
+.launch-steps {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+.launch-step-box {
+  background: var(--md-sys-color-surface);
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: var(--radius-sm);
+  padding: 11px 12px;
+  font-size: 12px;
+  line-height: 1.45;
+}
+.launch-step-num {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: var(--md-sys-color-primary);
+  color: var(--md-sys-color-on-primary);
+  font-family: var(--font-display);
+  font-size: 11px;
+  font-weight: 700;
+  margin-right: 6px;
+}
+
 @media (max-width: 960px) {
   .app-shell { grid-template-columns: 1fr; }
   .stepper-rail {
@@ -925,6 +1018,6 @@ input.input-error {
     border-right: none;
     border-bottom: 1px solid var(--md-sys-color-outline-variant);
   }
-  .grid-2, .grid-3 { grid-template-columns: 1fr; }
+  .grid-2, .grid-3, .team-checklist-grid, .launch-steps { grid-template-columns: 1fr; }
   .wizard-stage { padding: 20px 16px 40px; }
 }
