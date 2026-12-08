@@ -226,7 +226,12 @@ def run_registration(cfg: Dict[str, Any], dry_run: bool = False) -> None:
 
     elif pattern == "adk_agent_engine":
         region = cfg.get("region", "us-central1")
-        re_id = cfg["reasoning_engine_id"]
+        re_id = str(cfg.get("reasoning_engine_id") or "").strip()
+        if not dry_run and not re_id:
+            raise RuntimeError(
+                "Missing 'reasoning_engine_id' in frontdoor_config.json. "
+                "Ensure Step 4 (deploy_to_agent_engine.py) succeeded before registering the Gemini Enterprise agent."
+            )
         display_name = cfg.get("agent_display_name", "SAP Enterprise Specialist")
         description = cfg.get(
             "agent_description",
