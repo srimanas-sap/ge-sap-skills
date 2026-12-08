@@ -209,17 +209,31 @@ def run_registration(cfg: Dict[str, Any], dry_run: bool = False) -> None:
     project_id = cfg["project_id"]
     engine_id = cfg["gemini_enterprise_engine_id"]
     pattern = cfg.get("frontdoor_pattern", "direct_custom_mcp")
+    integration_opt = str(cfg.get("integration_option") or "").strip().lower()
+    is_basic_sbx = integration_opt == "basic_sbx"
     proj_num = "000000000000" if dry_run else _project_number(project_id)
 
-    log.info("🚀 Wiring SAP into Gemini Enterprise Front Door (engine='%s', pattern='%s')", engine_id, pattern)
-    auth_resource = ensure_ge_oauth_authorization(cfg, proj_num, dry_run=dry_run)
+    log.info(
+        "🚀 Wiring SAP into Gemini Enterprise Front Door (engine='%s', pattern='%s', integration='%s')",
+        engine_id,
+        pattern,
+        integration_opt or "standard",
+    )
+    auth_resource = ""
+    if is_basic_sbx:
+        log.info("🧪 SBX/PoC Basic Auth mode: skipping Discovery Engine OAuth 2.0 Authorization (non-production PoC only; use OAuth for Production PFCG per-user enforcement).")
+    else:
+        auth_resource = ensure_ge_oauth_authorization(cfg, proj_num, dry_run=dry_run)
 
     if pattern == "direct_custom_mcp":
         mcp_base = cfg["mcp_cloud_run_url"].rstrip("/")
         endpoints = cfg.get("mcp_paths", ["/mcp/odata"])
         log.info("📌 Pattern A — Direct Custom MCP Connector Ready:")
         log.info("   • Discovery Engine Service Agent (must hold roles/run.invoker): service-%s@gcp-sa-discoveryengine.iam.gserviceaccount.com", proj_num)
-        log.info("   • Bound OAuth 2.0 Authorization Resource: %s", auth_resource)
+        if auth_resource:
+            log.info("   • Bound OAuth 2.0 Authorization Resource: %s", auth_resource)
+        else:
+            log.info("   • Auth Mode: SBX Basic Auth (handled inside private Cloud Run proxy via Secret Manager)")
         for ep in endpoints:
             log.info("   • StreamableHTTP MCP Server URL: %s%s", mcp_base, ep)
         log.info("   • Next Step in Cloud Console: Gemini Enterprise -> App '%s' -> Connected Data Stores -> New Data Store -> Custom MCP Server (toggle 'Route egress through Agent Gateway' if private VPC).", engine_id)
@@ -237,7 +251,7 @@ def run_registration(cfg: Dict[str, Any], dry_run: bool = False) -> None:
             "agent_description",
             "Delegated-OAuth SAP specialist agent powered by Google ADK McpToolset and odata_mcp_go.",
         )
-        payload = {
+        payload: Dict[str, Any] = {
             "displayName": display_name,
             "description": description,
             "adkAgentDefinition": {
@@ -248,9 +262,10 @@ def run_registration(cfg: Dict[str, Any], dry_run: bool = False) -> None:
                     "reasoningEngine": f"projects/{proj_num}/locations/{region}/reasoningEngines/{re_id}"
                 },
             },
-            "authorizationConfig": {"toolAuthorizations": [auth_resource]},
             "sharingConfig": {"scope": cfg.get("sharing_scope", "ALL_USERS")},
         }
+        if auth_resource:
+            payload["authorizationConfig"] = {"toolAuthorizations": [auth_resource]}
         upsert_ge_assistant_agent(cfg, proj_num, display_name, payload, dry_run=dry_run)
 
     elif pattern == "joule_a2a":

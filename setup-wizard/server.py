@@ -1,18 +1,27 @@
 #!/usr/bin/env python3
 """
 setup-wizard/server.py
-Zero-dependency local (& Cloud Run compatible) HTTP server for the
-Google Material 3 (GM3) GE <-> SAP Parameter-Driven Setup Wizard.
+Zero-dependency local & Public Cloud Run (Stateless) HTTP server for the
+Google Material 3 (GM3) GE <-> SAP Parameter-Driven Setup Studio.
 
-Usage:
-  python3 setup-wizard/server.py                # Serves on http://127.0.0.1:8765
-  python3 setup-wizard/server.py --open         # Opens browser automatically
-  PORT=8080 HOST=0.0.0.0 WIZARD_READONLY_HOSTING=true python3 setup-wizard/server.py
+Modes:
+  1. Local / Cloud Shell Mode (default):
+     - Supports workspace cert discovery, optional gcloud auto-fill, local folder scaffolding,
+       and 1-click Cloud Shell .tar.gz bundle download.
+  2. Public Hosted Stateless Mode (WIZARD_HOSTED_STATELESS=true):
+     - Zero customer data, params, or certificates are ever persisted to server disk.
+     - Full interactive functionality via ephemeral TemporaryDirectory endpoints:
+       * POST /api/inspect-cert        (stateless OpenSSL public cert validation)
+       * POST /api/validate-ephemeral  (ephemeral scaffold + ASGI Zero-JWT-Leak validation)
+       * POST /api/build-bundle        (ephemeral scaffold + in-memory POSIX .tar.gz download)
+     - Optional team-wide Agent Deployment Registry via WIZARD_REGISTRY_GCS_BUCKET (for private/IAP
+       org deployments); public multi-tenant instances default to browser-local + JSON export/import.
 """
 
 from __future__ import annotations
 
 import argparse
+import collections
 import concurrent.futures
 import functools
 import http.server
@@ -24,6 +33,10 @@ import re
 import socketserver
 import subprocess
 import tarfile
+import tempfile
+import threading
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import webbrowser
@@ -33,12 +46,57 @@ from apply_install_params import (
     REPO_ROOT,
     WIZARD_CERTS_DIR,
     inspect_public_cert_pem,
+    sanitize_slug,
     scaffold_from_params,
     validate_scaffold,
 )
 
 WIZARD_DIR = pathlib.Path(__file__).resolve().parent
-READONLY_HOSTING = os.environ.get("WIZARD_READONLY_HOSTING", "false").strip().lower() == "true"
+HOSTED_STATELESS = (
+    os.environ.get("WIZARD_HOSTED_STATELESS", "false").strip().lower() == "true"
+    or os.environ.get("WIZARD_READONLY_HOSTING", "false").strip().lower() == "true"
+)
+REGISTRY_GCS_BUCKET = os.environ.get("WIZARD_REGISTRY_GCS_BUCKET", "").strip().removeprefix("gs://").strip("/")
+REGISTRY_GCS_OBJECT = os.environ.get("WIZARD_REGISTRY_GCS_OBJECT", "agent_registry.json").strip().lstrip("/")
+REGISTRY_LOCAL_FILE = os.environ.get("WIZARD_REGISTRY_FILE", "").strip()
+
+RATE_LIMIT_MAX_POSTS = int(os.environ.get("WIZARD_RATE_LIMIT_PER_MIN", "30"))
+_RATE_LOCK = threading.Lock()
+_RATE_BUCKETS: dict[str, collections.deque[float]] = collections.defaultdict(collections.deque)
+_REGISTRY_LOCK = threading.Lock()
+
+_BUNDLE_SKIP_NAMES = {"__pycache__", ".DS_Store", ".venv", ".venv-adk"}
+
+_CSP_HEADER = (
+    "default-src 'self'; "
+    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+    "font-src 'self' https://fonts.gstatic.com; "
+    "img-src 'self' data:; "
+    "script-src 'self'; "
+    "connect-src 'self'; "
+    "frame-ancestors 'none'; "
+    "base-uri 'self'"
+)
+
+
+def _registry_mode() -> str:
+    if REGISTRY_GCS_BUCKET:
+        return "gcs"
+    if REGISTRY_LOCAL_FILE and not HOSTED_STATELESS:
+        return "server_file"
+    return "browser_local"
+
+
+def _check_rate_limit(client_ip: str) -> bool:
+    now = time.monotonic()
+    with _RATE_LOCK:
+        dq = _RATE_BUCKETS[client_ip]
+        while dq and now - dq[0] > 60.0:
+            dq.popleft()
+        if len(dq) >= RATE_LIMIT_MAX_POSTS:
+            return False
+        dq.append(now)
+        return True
 
 
 def _run_cmd(args: list[str], timeout: float = 10.0) -> str:
@@ -49,11 +107,41 @@ def _run_cmd(args: list[str], timeout: float = 10.0) -> str:
         return ""
 
 
-_BUNDLE_SKIP_NAMES = {"__pycache__", ".DS_Store", ".venv", ".venv-adk"}
+def _should_skip_bundle_item(path: pathlib.Path) -> bool:
+    for part in path.parts:
+        if part in _BUNDLE_SKIP_NAMES or part.startswith(".venv"):
+            return True
+    return path.suffix in (".pyc", ".pyo") or path.name.endswith(".tar.gz")
+
+
+def _pack_tar_gz(skills_dir: pathlib.Path, sandbox_dir: pathlib.Path, sandbox_arc_name: str) -> bytes:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz", format=tarfile.PAX_FORMAT) as tf:
+        for item in sorted(skills_dir.rglob("*")):
+            rel_item = item.relative_to(skills_dir.parent.parent)
+            if _should_skip_bundle_item(rel_item) or not item.is_file():
+                continue
+            ti = tf.gettarinfo(str(item), arcname=rel_item.as_posix())
+            ti.uid = ti.gid = 0
+            ti.uname = ti.gname = ""
+            with item.open("rb") as fh:
+                tf.addfile(ti, fh)
+
+        for item in sorted(sandbox_dir.rglob("*")):
+            rel_sub = item.relative_to(sandbox_dir)
+            if _should_skip_bundle_item(rel_sub) or not item.is_file():
+                continue
+            arcname = f"{sandbox_arc_name}/{rel_sub.as_posix()}"
+            ti = tf.gettarinfo(str(item), arcname=arcname)
+            ti.uid = ti.gid = 0
+            ti.uname = ti.gname = ""
+            with item.open("rb") as fh:
+                tf.addfile(ti, fh)
+    return buf.getvalue()
 
 
 def build_cloudshell_bundle_bytes(dir_rel: str) -> tuple[str, bytes]:
-    """Package .agents/skills/ + a validated scaffold folder into an in-memory POSIX .tar.gz for Cloud Shell."""
+    """Package .agents/skills/ + an existing local scaffold folder into a POSIX .tar.gz."""
     clean_rel = dir_rel.strip().strip("/")
     if not clean_rel or "/" in clean_rel or "\\" in clean_rel or clean_rel.startswith("."):
         raise ValueError("Invalid scaffold directory name.")
@@ -69,37 +157,106 @@ def build_cloudshell_bundle_bytes(dir_rel: str) -> tuple[str, bytes]:
     if not skills_dir.is_dir():
         raise FileNotFoundError("Repository .agents/skills/ directory not found.")
 
-    def _should_skip(path: pathlib.Path) -> bool:
-        for part in path.parts:
-            if part in _BUNDLE_SKIP_NAMES or part.startswith(".venv"):
-                return True
-        return path.suffix in (".pyc", ".pyo") or path.name.endswith(".tar.gz")
+    return f"{clean_rel}-cloudshell-bundle.tar.gz", _pack_tar_gz(skills_dir, target_dir, clean_rel)
 
-    buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w:gz", format=tarfile.PAX_FORMAT) as tf:
-        for root_dir in (skills_dir, target_dir):
-            for item in sorted(root_dir.rglob("*")):
-                rel_item = item.relative_to(REPO_ROOT)
-                if _should_skip(rel_item) or not item.is_file():
-                    continue
-                ti = tf.gettarinfo(str(item), arcname=rel_item.as_posix())
-                ti.uid = 0
-                ti.gid = 0
-                ti.uname = ""
-                ti.gname = ""
-                with item.open("rb") as fh:
-                    tf.addfile(ti, fh)
 
-    bundle_name = f"{clean_rel}-cloudshell-bundle.tar.gz"
-    return bundle_name, buf.getvalue()
+def build_ephemeral_bundle_bytes(params: dict[str, Any], cert_pem: str | None = None) -> tuple[str, bytes]:
+    """Statelessly scaffold in an ephemeral temp dir, pack POSIX .tar.gz in memory, and wipe disk immediately."""
+    skills_dir = (REPO_ROOT / ".agents" / "skills").resolve()
+    if not skills_dir.is_dir():
+        raise FileNotFoundError("Container .agents/skills/ directory not found.")
+
+    uc_slug = sanitize_slug(
+        (params.get("use_case") or {}).get("id") or (params.get("use_case") or {}).get("name") or "sap-usecase"
+    )
+    env_tag = sanitize_slug((params.get("gcp") or {}).get("environment") or "", "")
+    dir_name = f"{uc_slug}-{env_tag}-sandbox" if env_tag and env_tag not in uc_slug else f"{uc_slug}-sandbox"
+
+    with tempfile.TemporaryDirectory(prefix="ge-sap-bundle-") as tmp_root:
+        target_dir = pathlib.Path(tmp_root) / dir_name
+        scaffold_from_params(params, target_dir=target_dir, allow_outside_repo=True, cert_pem_override=cert_pem)
+        raw_bytes = _pack_tar_gz(skills_dir, target_dir, dir_name)
+    return f"{dir_name}-cloudshell-bundle.tar.gz", raw_bytes
+
+
+def validate_ephemeral_params(params: dict[str, Any], cert_pem: str | None = None) -> dict[str, Any]:
+    """Statelessly scaffold & run full local validation in an ephemeral temp dir (zero server disk retention)."""
+    uc_slug = sanitize_slug(
+        (params.get("use_case") or {}).get("id") or (params.get("use_case") or {}).get("name") or "sap-usecase"
+    )
+    env_tag = sanitize_slug((params.get("gcp") or {}).get("environment") or "", "")
+    dir_name = f"{uc_slug}-{env_tag}-sandbox" if env_tag and env_tag not in uc_slug else f"{uc_slug}-sandbox"
+
+    with tempfile.TemporaryDirectory(prefix="ge-sap-val-") as tmp_root:
+        target_dir = pathlib.Path(tmp_root) / dir_name
+        sc = scaffold_from_params(params, target_dir=target_dir, allow_outside_repo=True, cert_pem_override=cert_pem)
+        val = validate_scaffold(target_dir, params)
+    # Strip host temp path from API response
+    sc_clean = {k: v for k, v in sc.items() if k != "target_dir"}
+    sc_clean["ephemeral"] = True
+    return {"ok": val["overall_pass"], "scaffold": sc_clean, "validation": val}
+
+
+def _metadata_access_token() -> str:
+    req = urllib.request.Request(
+        "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token",
+        headers={"Metadata-Flavor": "Google"},
+    )
+    with urllib.request.urlopen(req, timeout=3) as resp:
+        return str(json.loads(resp.read().decode("utf-8"))["access_token"])
+
+
+def _read_server_registry() -> list[dict[str, Any]]:
+    mode = _registry_mode()
+    if mode == "server_file":
+        p = pathlib.Path(REGISTRY_LOCAL_FILE)
+        if not p.is_file():
+            return []
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return data if isinstance(data, list) else data.get("entries", [])
+    if mode == "gcs":
+        tok = _metadata_access_token()
+        url = f"https://storage.googleapis.com/storage/v1/b/{urllib.parse.quote(REGISTRY_GCS_BUCKET)}/o/{urllib.parse.quote(REGISTRY_GCS_OBJECT, safe='')}?alt=media"
+        req = urllib.request.Request(url, headers={"Authorization": f"Bearer {tok}"})
+        try:
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                return data if isinstance(data, list) else data.get("entries", [])
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                return []
+            raise
+    return []
+
+
+def _write_server_registry(entries: list[dict[str, Any]]) -> None:
+    mode = _registry_mode()
+    payload = json.dumps({"schema_version": "1.0", "entries": entries}, indent=2).encode("utf-8")
+    if mode == "server_file":
+        p = pathlib.Path(REGISTRY_LOCAL_FILE)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(payload)
+    elif mode == "gcs":
+        tok = _metadata_access_token()
+        url = (
+            f"https://storage.googleapis.com/upload/storage/v1/b/{urllib.parse.quote(REGISTRY_GCS_BUCKET)}/o"
+            f"?uploadType=media&name={urllib.parse.quote(REGISTRY_GCS_OBJECT, safe='')}"
+        )
+        req = urllib.request.Request(
+            url,
+            data=payload,
+            headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=10):
+            pass
 
 
 def discover_workspace_certs() -> list[dict[str, str]]:
     """Find valid public X.509 certificates (.pem/.crt) in the repo root and .wizard_certs/."""
     found: list[dict[str, str]] = []
     seen: set[str] = set()
-    search_dirs = [WIZARD_CERTS_DIR, REPO_ROOT]
-    for base in search_dirs:
+    for base in (WIZARD_CERTS_DIR, REPO_ROOT):
         if not base.is_dir():
             continue
         for pat in ("*.pem", "*.crt"):
@@ -135,7 +292,7 @@ def discover_gcp_context(project_override: str = "", ge_location: str = "global"
         "authenticated": bool(account and active_project and access_tok),
         "token_expired": bool(account and not access_tok),
         "auth_error": (
-            f"gcloud session for '{account}' needs reauthentication. Run 'gcloud auth login' in your terminal, then click Auto-Detect again."
+            f"gcloud session for '{account}' needs reauthentication. Run 'gcloud auth login' in your terminal, then click Auto-Fill again."
             if (account and not access_tok)
             else ""
         ),
@@ -207,7 +364,18 @@ def discover_gcp_context(project_override: str = "", ge_location: str = "global"
 class WizardRequestHandler(http.server.SimpleHTTPRequestHandler):
     def end_headers(self) -> None:
         self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+        self.send_header("Content-Security-Policy", _CSP_HEADER)
         super().end_headers()
+
+    def _client_ip(self) -> str:
+        xff = self.headers.get("X-Forwarded-For", "").strip()
+        if xff:
+            return xff.split(",")[0].strip()
+        return self.client_address[0] if self.client_address else "unknown"
 
     def _send_json(self, payload: dict[str, Any], status: int = 200) -> None:
         raw = json.dumps(payload, indent=2).encode("utf-8")
@@ -227,6 +395,12 @@ class WizardRequestHandler(http.server.SimpleHTTPRequestHandler):
             raise ValueError("JSON body must be an object.")
         return data
 
+    def _extract_params_and_cert(self, body: dict[str, Any]) -> tuple[dict[str, Any], str | None]:
+        if isinstance(body.get("params"), dict):
+            cert_raw = body.get("cert_pem")
+            return body["params"], (str(cert_raw).strip() if cert_raw else None)
+        return body, None
+
     def do_GET(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
         clean_path = parsed.path
@@ -235,30 +409,44 @@ class WizardRequestHandler(http.server.SimpleHTTPRequestHandler):
         if clean_path in ("/api/health", "/health"):
             self._send_json({
                 "status": "healthy",
-                "readonly_hosting": READONLY_HOSTING,
+                "hosted_stateless": HOSTED_STATELESS,
+                "readonly_hosting": HOSTED_STATELESS,
+                "registry_mode": _registry_mode(),
                 "service": "ge-sap-setup-wizard",
             })
             return
 
         if clean_path == "/api/workspace-detect":
-            if READONLY_HOSTING:
-                self._send_json({"certs": [], "readonly_hosting": True})
+            if HOSTED_STATELESS:
+                self._send_json({"certs": [], "hosted_stateless": True})
                 return
-            self._send_json({"certs": discover_workspace_certs(), "readonly_hosting": False})
+            self._send_json({"certs": discover_workspace_certs(), "hosted_stateless": False})
             return
 
         if clean_path == "/api/gcp-discover":
-            if READONLY_HOSTING:
-                self._send_json({"authenticated": False, "readonly_hosting": True})
+            if HOSTED_STATELESS:
+                self._send_json({"authenticated": False, "hosted_stateless": True})
                 return
             proj = (qs.get("project") or [""])[0]
             ge_loc = (qs.get("ge_location") or ["global"])[0]
             self._send_json(discover_gcp_context(project_override=proj, ge_location=ge_loc))
             return
 
+        if clean_path == "/api/registry":
+            mode = _registry_mode()
+            if mode == "browser_local":
+                self._send_json({"mode": "browser_local", "entries": []})
+                return
+            try:
+                with _REGISTRY_LOCK:
+                    self._send_json({"mode": mode, "entries": _read_server_registry()})
+            except Exception as exc:
+                self._send_json({"error": f"Registry read error: {exc}"}, status=500)
+            return
+
         if clean_path == "/api/download-bundle":
-            if READONLY_HOSTING:
-                self._send_json({"error": "Bundle download is available in local/Cloud Shell Setup Studio mode."}, status=403)
+            if HOSTED_STATELESS:
+                self._send_json({"error": "Use POST /api/build-bundle in stateless hosted mode."}, status=400)
                 return
             dir_rel = (qs.get("dir") or [""])[0]
             try:
@@ -279,24 +467,78 @@ class WizardRequestHandler(http.server.SimpleHTTPRequestHandler):
 
     def do_POST(self) -> None:
         clean_path = self.path.split("?")[0]
-        if clean_path not in ("/api/scaffold", "/api/validate", "/api/scaffold-and-validate", "/api/upload-cert"):
+        allowed_post = {
+            "/api/inspect-cert",
+            "/api/validate-ephemeral",
+            "/api/build-bundle",
+            "/api/registry",
+            "/api/scaffold",
+            "/api/validate",
+            "/api/scaffold-and-validate",
+            "/api/upload-cert",
+        }
+        if clean_path not in allowed_post:
             self._send_json({"error": f"Unknown API endpoint: {clean_path}"}, status=404)
             return
 
-        if READONLY_HOSTING:
-            self._send_json(
-                {
-                    "error": (
-                        "Wizard is running in read-only hosted mode. "
-                        "Use the Download buttons to save install_params.json and SAP_BASIS_HANDOFF.md locally."
-                    )
-                },
-                status=403,
-            )
+        if not _check_rate_limit(self._client_ip()):
+            self._send_json({"ok": False, "error": "Rate limit exceeded. Please wait a moment and retry."}, status=429)
             return
 
         try:
             body = self._read_json_body()
+
+            # ── Stateless Endpoints (work identically on Public Cloud Run & Localhost) ──
+            if clean_path == "/api/inspect-cert":
+                raw_name = str(body.get("filename") or "sap_icm_cert.pem")
+                pem_content = str(body.get("content") or "")
+                meta = inspect_public_cert_pem(pem_content)
+                safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", pathlib.Path(raw_name).name)
+                self._send_json({"ok": True, "name": safe_name, "path": safe_name, "ephemeral": True, **meta})
+                return
+
+            if clean_path == "/api/validate-ephemeral":
+                params, cert_pem = self._extract_params_and_cert(body)
+                self._send_json(validate_ephemeral_params(params, cert_pem=cert_pem))
+                return
+
+            if clean_path == "/api/build-bundle":
+                params, cert_pem = self._extract_params_and_cert(body)
+                bundle_name, raw_bytes = build_ephemeral_bundle_bytes(params, cert_pem=cert_pem)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/gzip")
+                self.send_header("Content-Disposition", f'attachment; filename="{bundle_name}"')
+                self.send_header("Content-Length", str(len(raw_bytes)))
+                self.end_headers()
+                self.wfile.write(raw_bytes)
+                return
+
+            if clean_path == "/api/registry":
+                mode = _registry_mode()
+                if mode == "browser_local":
+                    self._send_json({"ok": True, "mode": "browser_local", "saved": False})
+                    return
+                entries = body.get("entries")
+                if not isinstance(entries, list):
+                    raise ValueError("Expected 'entries' array.")
+                with _REGISTRY_LOCK:
+                    _write_server_registry(entries)
+                self._send_json({"ok": True, "mode": mode, "count": len(entries)})
+                return
+
+            # ── Local Workspace Disk-Writing Endpoints (blocked in Hosted Stateless mode) ──
+            if HOSTED_STATELESS:
+                self._send_json(
+                    {
+                        "error": (
+                            "Server is running in stateless public Cloud Run mode (zero disk persistence). "
+                            "Use /api/inspect-cert, /api/validate-ephemeral, or /api/build-bundle."
+                        )
+                    },
+                    status=403,
+                )
+                return
+
             if clean_path == "/api/upload-cert":
                 raw_name = str(body.get("filename") or "sap_icm_cert.pem")
                 pem_content = str(body.get("content") or "")
@@ -316,17 +558,20 @@ class WizardRequestHandler(http.server.SimpleHTTPRequestHandler):
                 return
 
             if clean_path == "/api/scaffold":
-                res = scaffold_from_params(body)
+                params, cert_pem = self._extract_params_and_cert(body)
+                res = scaffold_from_params(params, cert_pem_override=cert_pem)
                 self._send_json({"ok": True, "scaffold": res})
                 return
             if clean_path == "/api/scaffold-and-validate":
-                res = scaffold_from_params(body)
-                val = validate_scaffold(pathlib.Path(res["target_dir"]), body)
+                params, cert_pem = self._extract_params_and_cert(body)
+                res = scaffold_from_params(params, cert_pem_override=cert_pem)
+                val = validate_scaffold(pathlib.Path(res["target_dir"]), params)
                 self._send_json({"ok": val["overall_pass"], "scaffold": res, "validation": val})
                 return
             if clean_path == "/api/validate":
-                res = scaffold_from_params(body)
-                val = validate_scaffold(pathlib.Path(res["target_dir"]), body)
+                params, cert_pem = self._extract_params_and_cert(body)
+                res = scaffold_from_params(params, cert_pem_override=cert_pem)
+                val = validate_scaffold(pathlib.Path(res["target_dir"]), params)
                 self._send_json({"ok": val["overall_pass"], "validation": val})
                 return
         except ValueError as exc:
@@ -335,12 +580,13 @@ class WizardRequestHandler(http.server.SimpleHTTPRequestHandler):
             self._send_json({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, status=500)
 
 
-class ReusableTCPServer(socketserver.TCPServer):
+class ReusableThreadingTCPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
     allow_reuse_address = True
+    daemon_threads = True
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="GM3 GE <-> SAP Parameter-Driven Setup Wizard Server")
+    parser = argparse.ArgumentParser(description="GM3 GE <-> SAP Parameter-Driven Setup Studio Server")
     parser.add_argument("--host", default=os.environ.get("HOST", "127.0.0.1"))
     parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", "8765")))
     parser.add_argument("--open", action="store_true", help="Open wizard in default browser")
@@ -348,14 +594,14 @@ def main() -> None:
 
     handler_cls = functools.partial(WizardRequestHandler, directory=str(WIZARD_DIR))
     url = f"http://{args.host}:{args.port}"
-    print(f"🚀 GE <-> SAP Setup Wizard running at {url} (readonly_hosting={READONLY_HOSTING})")
+    print(f"🚀 GE <-> SAP Setup Studio running at {url} (hosted_stateless={HOSTED_STATELESS}, registry={_registry_mode()})")
     if args.open:
         webbrowser.open(url)
-    with ReusableTCPServer((args.host, args.port), handler_cls) as httpd:
+    with ReusableThreadingTCPServer((args.host, args.port), handler_cls) as httpd:
         try:
             httpd.serve_forever()
         except KeyboardInterrupt:
-            print("\nShutting down Setup Wizard server.")
+            print("\nShutting down Setup Studio server.")
 
 
 if __name__ == "__main__":

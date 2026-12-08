@@ -16,6 +16,7 @@ Fronts local 127.0.0.1:3001..300N MCP workers (e.g., oisee/odata_mcp_go) on Clou
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import hmac
 import json
@@ -190,9 +191,19 @@ async def _resolve_sap_auth_header(incoming_auth_hdr: str) -> tuple[str, dict[st
     """
     Resolve outbound SAP Authorization header:
     - AUTH_MODE=nobtp: Pass incoming SAP SOAUTH2 Bearer header directly.
+    - AUTH_MODE=basic_sbx (SBX/PoC only): Attach Secret-Manager-backed SAP Basic Auth strictly
+      in ephemeral memory (zero disk/log storage; still enforces Cloud Run IAM + autonomy gates).
     - AUTH_MODE=btp_pp: Exchange incoming user XSUAA Bearer JWT against SAP BTP Destination
       Service (OAuth2SAMLBearerAssertion) strictly in ephemeral memory (zero disk/log storage).
     """
+    if AUTH_MODE == "basic_sbx":
+        sbx_user = (os.environ.get("SAP_BASIC_USER") or os.environ.get("SAP_METADATA_USER") or "").strip()
+        sbx_pass = (os.environ.get("SAP_BASIC_PASSWORD") or os.environ.get("SAP_METADATA_PASSWORD") or "").strip()
+        if not sbx_user or not sbx_pass:
+            raise RuntimeError("AUTH_MODE=basic_sbx requires SAP_BASIC_USER and SAP_BASIC_PASSWORD (via Secret Manager).")
+        b64 = base64.b64encode(f"{sbx_user}:{sbx_pass}".encode("utf-8")).decode("ascii")
+        return f"Basic {b64}", {}
+
     if AUTH_MODE != "btp_pp":
         return incoming_auth_hdr, {}
 
@@ -514,12 +525,12 @@ async def proxy_mcp(request: Request) -> Response:
 
     sap_auth_hdr = auth_hdr
     extra_sap_headers: dict[str, str] = {}
-    if AUTH_MODE == "btp_pp" and mcp_method == "tools/call":
+    if AUTH_MODE in ("btp_pp", "basic_sbx") and mcp_method == "tools/call":
         try:
             sap_auth_hdr, extra_sap_headers = await _resolve_sap_auth_header(auth_hdr)
         except Exception as exc:
-            logging.getLogger("uvicorn.error").error("BTP Destination token exchange failed: %s", redact(exc))
-            return JSONResponse({"error": "SAP BTP Destination principal propagation failed."}, status_code=401)
+            logging.getLogger("uvicorn.error").error("SAP upstream auth resolution (%s) failed: %s", AUTH_MODE, redact(exc))
+            return JSONResponse({"error": "SAP upstream authentication resolution failed."}, status_code=401)
 
     # Force application/json on POST so upstream odata_mcp_go returns immediate JSON-RPC responses
     upstream_accept = (

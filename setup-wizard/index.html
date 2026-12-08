@@ -26,6 +26,10 @@
     </div>
 
     <div class="top-bar-actions">
+      <span id="chip-hosting-mode" class="status-chip hosted" style="display:none" title="Zero customer parameters or certificates are stored server-side">
+        <span class="material-symbols-outlined" style="font-size:15px">cloud_done</span>
+        <span>Stateless Hosted</span>
+      </span>
       <span id="chip-exec-mode" class="status-chip dryrun">
         <span class="material-symbols-outlined" style="font-size:15px">science</span>
         <span id="chip-exec-label">Offline Dry-Run</span>
@@ -34,12 +38,16 @@
         <span class="material-symbols-outlined" style="font-size:15px">shield_lock</span>
         <span id="chip-autonomy-label">read_only</span>
       </span>
+      <button type="button" id="btn-open-registry" class="m3-assist-chip" title="View recorded SAP agents, prevent naming collisions & export/import registry">
+        <span class="material-symbols-outlined" style="font-size:16px">inventory_2</span>
+        <span id="registry-btn-label">Registry (0)</span>
+      </button>
       <label class="m3-assist-chip" for="import-params-input" title="Load an existing install_params.json">
         <span class="material-symbols-outlined" style="font-size:16px">upload_file</span>
         <span>Import JSON</span>
         <input id="import-params-input" type="file" accept="application/json,.json" hidden>
       </label>
-      <button type="button" id="btn-reset-wizard" class="m3-assist-chip" title="Reset wizard to defaults">
+      <button type="button" id="btn-reset-wizard" class="m3-assist-chip" title="Reset wizard draft to defaults">
         <span class="material-symbols-outlined" style="font-size:16px">restart_alt</span>
         <span>Reset</span>
       </button>
@@ -72,12 +80,16 @@
         </div>
         <div class="guardrail-item">
           <span class="material-symbols-outlined">check_circle</span>
-          <span>Per-User SAP PFCG (sy-uname)</span>
+          <span>Per-User SAP PFCG (OAuth)</span>
         </div>
       </div>
     </aside>
 
     <main id="wizard-stage" class="wizard-stage" tabindex="-1"></main>
+  </div>
+
+  <div id="registry-backdrop" class="registry-backdrop" hidden>
+    <aside id="registry-drawer" class="registry-drawer" role="dialog" aria-modal="true" aria-label="Agent Deployment Registry"></aside>
   </div>
 
   <div id="toast" class="toast" role="status" aria-live="polite"></div>

@@ -74,6 +74,7 @@ export const INTEGRATION_OPTIONS = [
     supportsDirectMcp: false,
     usesCloudRun: false,
     usesAdk: false,
+    usesOAuth: true,
     flow: [
       'Gemini Enterprise Front Door',
       'Federated IAS / XSUAA OAuth',
@@ -83,8 +84,134 @@ export const INTEGRATION_OPTIONS = [
     ],
     summary:
       'Best when SAP Joule is already licensed and deployed. Registers SAP Joule directly as a federated A2A specialist in Gemini Enterprise alongside Google Workspace, GCS, and BigQuery.'
+  },
+  {
+    id: 'basic_sbx',
+    label: 'SAP Basic Auth — Sandbox / PoC Only (No SOAUTH2 / No BTP)',
+    shortLabel: 'Basic Auth (SBX PoC)',
+    badge: 'SBX / PoC Only · Non-Prod · Fastest 15-Min Demo',
+    icon: 'science',
+    defaultPattern: 'adk_agent_engine',
+    supportsDirectMcp: true,
+    usesCloudRun: true,
+    usesAdk: true,
+    usesOAuth: false,
+    isNonProd: true,
+    flow: [
+      'Gemini Enterprise (No OAuth Pop-Up)',
+      'ADK Agent Engine (Google IAM OIDC)',
+      'Private Cloud Run (Secret Manager Basic Auth)',
+      'Private VPC or HTTPS',
+      'SAP SBX Technical User (/nSU01)'
+    ],
+    summary:
+      'Fastest path for non-production Sandbox (SBX) PoCs before SAP Security provisions /nSOAUTH2 or BTP. Credentials stay strictly in Google Secret Manager and Cloud Run stays private (--no-allow-unauthenticated). Upgrade to Option 1–4 for per-user PFCG (sy-uname) in Production.'
   }
 ];
+
+export const STEP_DOCS = {
+  1: {
+    title: 'Guide: How SAP OData API Discovery Works (S/4HANA vs. ECC 6.0 & Custom Z* APIs)',
+    sections: [
+      {
+        heading: 'Standard S/4HANA vs. SAP ECC 6.0',
+        bullets: [
+          'Pick a pre-built industry blueprint to auto-populate standard SAP Business Accelerator Hub OData v2/v4 services, ZAPI_* OAuth scopes, and PFCG objects.',
+          'On SAP ECC 6.0, switch the edition toggle above — SAP_BASIS_HANDOFF.md automatically maps each API to its /nSEGW or BAPI wrapper equivalent.',
+          'Need custom Z* OData services? Use "+ Add Custom SAP OData Service" at the bottom of the table.'
+        ]
+      },
+      {
+        heading: 'Multi-Agent Consistency Tip',
+        bullets: [
+          'Blueprints marked with a green or blue "Recorded" badge already exist in your Agent Deployment Registry (top-right button).',
+          'You can still create another instance (e.g., for QA/Prod or another division) — Step 4C will automatically warn you if any Cloud Run service or OAuth ID collides.'
+        ]
+      }
+    ]
+  },
+  2: {
+    title: 'Guide: Basis Activation Gate, Offline Dry-Run & 3-Tier Autonomy Governance',
+    sections: [
+      {
+        heading: 'No Prior SAP Setup? Start With Offline Dry-Run',
+        bullets: [
+          'If SAP Basis has not activated the OData services yet, leave the confirmation checkbox UNCHECKED and download SAP_BASIS_HANDOFF.md to send to your SAP Basis team.',
+          'Your Cloud Platform team can still run Step 5 and execute "--stage bootstrap --skip-secret-check" in parallel while waiting on SAP Basis.'
+        ]
+      },
+      {
+        heading: 'Autonomy Modes & SAP Digital Access Licensing',
+        bullets: [
+          'read_only (Day-1 Default): Runs workers with --read-only and blocks writes with HTTP 403 — $0 SAP Digital Access document impact.',
+          'hitl_crud: Enables writes only on explicitly selected services (DELETE blocked by default) with Prompt-Injection Screening + HMAC HTTP 409 human confirmation.',
+          'autonomous_crud: Auto-commits verified low-risk writes under AUTONOMOUS_MAX_AMOUNT while escalating high-value writes and DELETE to human approval.'
+        ]
+      }
+    ]
+  },
+  3: {
+    title: 'Guide: Choosing the Right SAP ↔ Gemini Enterprise Integration Pattern',
+    sections: [
+      {
+        heading: '5 Integration Options at a Glance',
+        bullets: [
+          'Option 1 (OAuth No BTP): Production-grade per-user PFCG (sy-uname) over Direct VPC/Interconnect with $0 SAP BTP middleware cost.',
+          'Option 2 (BTP Principal Propagation): Best when SAP Cloud Connector is mandatory (exchanges user XSUAA JWT via BTP Destination Service in memory).',
+          'Option 3 (SAP MCP on BTP) & Option 4 (SAP Joule A2A): Skips Cloud Run BYO-MCP when your SAP BTP CoE already operates managed MCP or Joule.',
+          'Option 5 (Basic Auth — SBX PoC Only): Fastest non-production Sandbox PoC without /nSOAUTH2 or BTP; password stays strictly in Google Secret Manager.'
+        ]
+      },
+      {
+        heading: 'Front-Door Pattern A vs. Pattern B',
+        bullets: [
+          'Pattern B (ADK Agent Engine — Recommended): Adds private IAM dual-header auth, Vertex AI Memory Bank, and multi-API orchestration.',
+          'Pattern A (Direct Custom MCP Connector): Wires Discovery Engine directly to Cloud Run (requires Org Policy disableCustomMcpServerConnector = false).'
+        ]
+      }
+    ]
+  },
+  4: {
+    title: 'Guide: Where to Find Endpoints, Export /nSTRUST Public Certs & Store Secrets Safely',
+    sections: [
+      {
+        heading: 'SAP TLS Certificate (/nSTRUST) & SAP_VHOST Rule',
+        bullets: [
+          'In SAP GUI run /nSTRUST → SSL Server Standard → double-click Own Certificate → Export Certificate (Base64 .pem/.crt). Export ONLY the public certificate — private keys are rejected.',
+          'If SAP Base URL uses a private IP (e.g., https://10.x.x.x:44300), enter the certificate CN/SAN hostname in SAP_VHOST so strict TLS SNI verification passes.',
+          'If SAP uses a commercial CA (DigiCert/GlobalSign/Let\'s Encrypt), check "Commercial Public Trusted CA" instead.'
+        ]
+      },
+      {
+        heading: 'Zero Plaintext Secrets & Blank Day-0 GCP Projects',
+        bullets: [
+          'Never paste raw passwords or client secrets here — enter only Google Secret Manager secret names (e.g., sap-oauth-client-secret) and create them via the copyable CLI strip.',
+          'On a blank Day-0 GCP project, you only need to type your GCP Project ID and Gemini Enterprise App ID — deploy_commands.sh auto-enables APIs and creates Service Accounts, IAM, and GCS buckets.'
+        ]
+      }
+    ]
+  },
+  5: {
+    title: 'Guide: Multi-Team Separation of Duties, Google Cloud Shell & Safe Rollback',
+    sections: [
+      {
+        heading: 'Working Across Separate SAP, Cloud Platform & AI Teams',
+        bullets: [
+          'Hand SAP_BASIS_HANDOFF.md to SAP Basis/Security and CLOUD_PLATFORM_HANDOFF.md to your Cloud Platform/IAM team.',
+          'Toggle "Multi-Team Modular Stages" in the Cloud Shell panel to run --stage bootstrap, --stage mcp, --stage agent, and --stage frontdoor independently.',
+          'Every Cloud Shell bundle also includes teardown_commands.sh (--confirm required) for clean sandbox rollback without deleting BigQuery audit history or Secret Manager secrets.'
+        ]
+      },
+      {
+        heading: 'Recording Agents for Org-Wide Consistency',
+        bullets: [
+          'Click "Record Deployment in Registry" after deploying so your team sees the use case marked on Step 1 and gets automatic naming-collision warnings on Step 4C.',
+          'Use the top-bar Registry drawer to export/import agent_registry.json across teammates or clone dev → qa → prod.'
+        ]
+      }
+    ]
+  }
+};
 
 export const AUTONOMY_MODES = [
   {

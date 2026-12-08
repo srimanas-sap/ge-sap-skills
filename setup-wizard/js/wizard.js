@@ -1,13 +1,17 @@
-import { AUTONOMY_MODES, INDUSTRY_USE_CASES, INTEGRATION_OPTIONS } from './catalog_data.js';
+import { AUTONOMY_MODES, INDUSTRY_USE_CASES, INTEGRATION_OPTIONS, STEP_DOCS } from './catalog_data.js';
 
 const REDIRECT_URI = 'https://vertexaisearch.cloud.google.com/oauth-redirect';
 const GSM_NAME_RE = /^[A-Za-z0-9_-]{1,255}$/;
 const SECRET_LEAK_RE = new RegExp(
   '(eyJ[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}|github_' + 'pat_|ghp_|AIza[0-9A-Za-z_-]{20,}|BEGIN [A-Z ]*PRIVATE KEY)'
 );
+const DRAFT_STORAGE_KEY = 'ge_sap_setup_studio_draft_v1';
+const REGISTRY_STORAGE_KEY = 'ge_sap_agent_registry_v1';
 
-let serverCapabilities = { available: false, readonly_hosting: false };
+let serverCapabilities = { available: false, hosted_stateless: false, readonly_hosting: false, registry_mode: 'browser_local' };
 let workspaceCerts = [];
+let registryEntries = [];
+let registryDrawerOpen = false;
 let gcpDiscovery = {
   loaded: false,
   loading: false,
@@ -54,6 +58,7 @@ function createInitialState() {
     btpQuickRegion: 'us10',
     certMeta: null,
     certError: '',
+    uploadedCertPem: '',
     auth: {
       sap_base_url: '',
       sap_client: '100',
@@ -80,6 +85,7 @@ function createInitialState() {
       joule_agent_card_url: ''
     },
     gcp: {
+      environment: 'dev',
       project_id: '',
       region: 'us-central1',
       ge_location: 'global',
@@ -106,14 +112,140 @@ function createInitialState() {
       sink_name: 'sap-byomcp-telemetry-sink',
       dashboard_display_name: 'SAP BYO-MCP Governance, Latency & Digital Access Cockpit'
     },
+    recordDraft: {
+      status: 'live',
+      owner: '',
+      reasoning_engine_id: '',
+      notes: ''
+    },
     lastRunResult: null,
     isRunningAction: false,
+    isBuildingBundle: false,
     launchMode: 'full',
     checklist: {}
   };
 }
 
 let state = createInitialState();
+
+function saveDraftToLocal() {
+  try {
+    const toSave = { ...state, lastRunResult: null, isRunningAction: false, isBuildingBundle: false, uploadedCertPem: '' };
+    if (SECRET_LEAK_RE.test(JSON.stringify(toSave))) return;
+    localStorage.setItem(DRAFT_STORAGE_KEY, JSON.stringify(toSave));
+  } catch {
+    // ignore storage quota / private mode
+  }
+}
+
+function loadDraftFromLocal() {
+  try {
+    const raw = localStorage.getItem(DRAFT_STORAGE_KEY);
+    if (!raw) return;
+    const saved = JSON.parse(raw);
+    const base = createInitialState();
+    state = {
+      ...base,
+      ...saved,
+      autonomy: { ...base.autonomy, ...(saved.autonomy || {}) },
+      auth: { ...base.auth, ...(saved.auth || {}) },
+      gcp: { ...base.gcp, ...(saved.gcp || {}) },
+      metering: { ...base.metering, ...(saved.metering || {}) },
+      recordDraft: { ...base.recordDraft, ...(saved.recordDraft || {}) },
+      checklist: saved.checklist || {},
+      lastRunResult: null,
+      isRunningAction: false,
+      isBuildingBundle: false,
+      uploadedCertPem: ''
+    };
+  } catch {
+    // ignore corrupt draft
+  }
+}
+
+function loadRegistryLocal() {
+  try {
+    const raw = localStorage.getItem(REGISTRY_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : (parsed.entries || []);
+  } catch {
+    return [];
+  }
+}
+
+async function persistRegistry() {
+  try {
+    localStorage.setItem(REGISTRY_STORAGE_KEY, JSON.stringify(registryEntries));
+  } catch {
+    // ignore
+  }
+  if (serverCapabilities.available && serverCapabilities.registry_mode !== 'browser_local') {
+    try {
+      await fetch('/api/registry', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ entries: registryEntries })
+      });
+    } catch {
+      // non-fatal; localStorage still holds the update
+    }
+  }
+}
+
+function getRegistryEntriesForUseCase(ucId) {
+  return registryEntries.filter((e) => e.use_case_id === ucId);
+}
+
+function detectRegistryCollisions(params) {
+  const proj = (params.gcp.project_id || '').trim().toLowerCase();
+  const eng = (params.gcp.gemini_enterprise_engine_id || '').trim().toLowerCase();
+  const crSvc = (params.gcp.cloud_run_service || '').trim().toLowerCase();
+  const authId = (params.gcp.ge_authorization_id || '').trim().toLowerCase();
+  const disp = (params.gcp.agent_display_name || '').trim().toLowerCase();
+  const opt = params.integration_option;
+  const hits = [];
+
+  for (const entry of registryEntries) {
+    if (proj && entry.project_id && entry.project_id.toLowerCase() !== proj) continue;
+    const label = `${entry.agent_display_name || entry.use_case_name} (${entry.environment || 'dev'})`;
+    if (crSvc && entry.cloud_run_service && entry.cloud_run_service.toLowerCase() === crSvc && (opt === 'nobtp' || opt === 'btp_pp' || opt === 'basic_sbx')) {
+      hits.push(`Cloud Run service "${params.gcp.cloud_run_service}" is already recorded by ${label}.`);
+    }
+    if (opt !== 'basic_sbx' && authId && entry.ge_authorization_id && entry.ge_authorization_id.toLowerCase() === authId) {
+      hits.push(`Discovery Engine Authorization ID "${params.gcp.ge_authorization_id}" is already recorded by ${label}.`);
+    }
+    if (eng && disp && entry.gemini_enterprise_engine_id?.toLowerCase() === eng && entry.agent_display_name?.toLowerCase() === disp) {
+      hits.push(`Agent Display Name "${params.gcp.agent_display_name}" already exists on App "${params.gcp.gemini_enterprise_engine_id}" (${label}).`);
+    }
+  }
+  return hits;
+}
+
+function renderStepDoc(stepNum) {
+  const doc = STEP_DOCS[stepNum];
+  if (!doc) return '';
+  const cols = doc.sections
+    .map(
+      (s) => `
+      <div class="doc-col">
+        <h4>${esc(s.heading)}</h4>
+        <ul>${s.bullets.map((b) => `<li>${esc(b)}</li>`).join('')}</ul>
+      </div>`
+    )
+    .join('');
+  return `
+    <details class="doc-drawer">
+      <summary>
+        <span class="doc-summary-left">
+          <span class="material-symbols-outlined" style="font-size:18px">menu_book</span>
+          <span>${esc(doc.title)}</span>
+        </span>
+        <span class="material-symbols-outlined doc-chevron">expand_more</span>
+      </summary>
+      <div class="doc-body">${cols}</div>
+    </details>`;
+}
 
 function esc(str) {
   return String(str ?? '')
@@ -458,12 +590,13 @@ function detectSecurityWarnings(params) {
   if (SECRET_LEAK_RE.test(JSON.stringify(params))) {
     warnings.push('Potential plaintext JWT, PAT, or private key detected! Replace with a Google Secret Manager secret name.');
   }
+  const opt = params.integration_option;
   const gsmChecks = [
-    ['OAuth Client Secret GSM Name', params.auth.oauth_client_secret_gsm_name],
-    ...(params.integration_option === 'nobtp' || params.integration_option === 'btp_pp'
-      ? [['SAP Metadata Password GSM Name', params.auth.sap_metadata_password_gsm_secret]]
+    ...(opt !== 'basic_sbx' ? [['OAuth Client Secret GSM Name', params.auth.oauth_client_secret_gsm_name]] : []),
+    ...(opt === 'nobtp' || opt === 'btp_pp' || opt === 'basic_sbx'
+      ? [['SAP Technical User Password GSM Name', params.auth.sap_metadata_password_gsm_secret]]
       : []),
-    ...(params.integration_option === 'btp_pp'
+    ...(opt === 'btp_pp'
       ? [['BTP Destination Secret GSM Name', params.auth.btp_dest_client_secret_gsm_name]]
       : [])
   ];
@@ -483,15 +616,21 @@ function detectMissingLiveFields(params) {
 
   if (!gcp.project_id) missing.push('GCP Project ID');
   if (!gcp.gemini_enterprise_engine_id) missing.push('Gemini Enterprise Engine (App) ID');
-  if (!auth.oauth_client_id) missing.push('OAuth 2.0 Client ID');
-  if (!auth.oauth_authorize_url) missing.push('OAuth Authorize Endpoint URL');
-  if (!auth.oauth_token_url) missing.push('OAuth Token Endpoint URL');
+  if (opt !== 'basic_sbx') {
+    if (!auth.oauth_client_id) missing.push('OAuth 2.0 Client ID');
+    if (!auth.oauth_authorize_url) missing.push('OAuth Authorize Endpoint URL');
+    if (!auth.oauth_token_url) missing.push('OAuth Token Endpoint URL');
+  }
 
   if (opt === 'nobtp') {
     if (!auth.sap_base_url) missing.push('SAP Base URL (ICM HTTPS)');
     if (!auth.use_public_ca && !auth.sap_ca_cert_file) missing.push('SAP ICM Public Certificate (upload or toggle Public CA)');
     if (!auth.sap_metadata_user) missing.push('Startup $metadata User');
     if (!gcp.vpc_network) missing.push('Direct VPC Network');
+  } else if (opt === 'basic_sbx') {
+    if (!auth.sap_base_url) missing.push('SAP SBX Base URL (ICM HTTPS)');
+    if (!auth.use_public_ca && !auth.sap_ca_cert_file) missing.push('SAP ICM Public Certificate (upload or toggle Public CA)');
+    if (!auth.sap_metadata_user) missing.push('SAP SBX Technical User (/nSU01)');
   } else if (opt === 'btp_pp') {
     if (!auth.sap_base_url) missing.push('SAP Virtual Host URL (SCC)');
     if (!auth.btp_dest_api_url || !auth.btp_dest_token_url || !auth.btp_dest_client_id) {
@@ -511,6 +650,11 @@ function detectMissingLiveFields(params) {
 }
 
 function updateTopBarAndRail() {
+  const hostedChip = document.getElementById('chip-hosting-mode');
+  if (hostedChip) hostedChip.style.display = serverCapabilities.hosted_stateless ? 'inline-flex' : 'none';
+  const regLabel = document.getElementById('registry-btn-label');
+  if (regLabel) regLabel.textContent = `Registry (${registryEntries.length})`;
+
   const execChip = document.getElementById('chip-exec-mode');
   const execLabel = document.getElementById('chip-exec-label');
   if (state.allApisEnabled) {
@@ -596,17 +740,27 @@ function updateTopBarAndRail() {
 
 function renderStep1() {
   const uc = getCurrentUseCase();
-  const cards = INDUSTRY_USE_CASES.map(
-    (item) => `
+  const cards = INDUSTRY_USE_CASES.map((item) => {
+    const existing = getRegistryEntriesForUseCase(item.id);
+    const hasLive = existing.some((e) => e.status === 'live');
+    const regPill = existing.length
+      ? `<span class="pill-tag ${hasLive ? 'green' : 'purple'}">${
+          hasLive ? `Live (${existing.length})` : `Recorded (${existing.length})`
+        }</span>`
+      : '';
+    return `
       <button type="button" class="choice-card ${item.id === state.useCaseId ? 'selected' : ''}" data-select-uc="${item.id}">
         <div class="choice-card-top">
-          <span class="pill-tag blue">${esc(item.industry)}</span>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+            <span class="pill-tag blue">${esc(item.industry)}</span>
+            ${regPill}
+          </div>
           <span class="material-symbols-outlined" style="color:var(--md-sys-color-primary)">${esc(item.icon)}</span>
         </div>
         <div class="choice-card-title">${esc(item.name)}</div>
         <div class="choice-card-desc">${esc(item.summary)}</div>
-      </button>`
-  ).join('');
+      </button>`;
+  }).join('');
 
   const apiRows = state.apis
     .map(
@@ -642,6 +796,8 @@ function renderStep1() {
         <button type="button" class="segmented-btn ${state.sapEdition === 'SAP ECC 6.0' ? 'active' : ''}" data-edition="SAP ECC 6.0">SAP ECC 6.0</button>
       </div>
     </div>
+
+    ${renderStepDoc(1)}
 
     <section class="m3-card">
       <div class="m3-card-header">
@@ -777,6 +933,8 @@ function renderStep2() {
       </div>
     </div>
 
+    ${renderStepDoc(2)}
+
     <section class="m3-card">
       <div class="m3-card-header">
         <div class="m3-card-title"><span class="material-symbols-outlined">task_alt</span>SAP OData API Enablement Confirmation</div>
@@ -862,7 +1020,7 @@ function renderStep3() {
           <span class="choice-card-title">${esc(o.shortLabel)}</span>
           <span class="material-symbols-outlined" style="color:var(--md-sys-color-primary)">${esc(o.icon)}</span>
         </div>
-        <span class="pill-tag blue" style="width:fit-content">${esc(o.badge)}</span>
+        <span class="pill-tag ${o.isNonProd ? 'amber' : 'blue'}" style="width:fit-content">${esc(o.badge)}</span>
         <div class="choice-card-desc">${esc(o.summary)}</div>
       </button>`
   ).join('');
@@ -872,9 +1030,11 @@ function renderStep3() {
       <div>
         <div class="hero-kicker">Step 3 of 5 · Integration Architecture Selection</div>
         <h2 class="hero-title">Choose Your SAP ↔ Gemini Enterprise Integration Option</h2>
-        <p class="hero-desc">Select how Gemini Enterprise authenticates and reaches SAP. Step 4 dynamically displays only the exact endpoints and OAuth parameters required for your chosen path.</p>
+        <p class="hero-desc">Select how Gemini Enterprise authenticates and reaches SAP. Step 4 dynamically displays only the exact endpoints and credentials required for your chosen path.</p>
       </div>
     </div>
+
+    ${renderStepDoc(3)}
 
     <section class="m3-card">
       <div class="grid-2" style="align-items:end">
@@ -1014,16 +1174,18 @@ function renderStep4() {
   const opt = getCurrentIntegration();
   const params = buildInstallParams();
   const warnings = detectSecurityWarnings(params);
+  const collisions = detectRegistryCollisions(params);
   const scopesText = state.auth.oauth_scopes_override || getComputedScopes().join(', ');
   const projDisplay = state.gcp.project_id || '<PROJECT_ID>';
 
   // Build secret helper commands for every secret required by this option
-  const requiredSecrets = [
-    { label: 'OAuth Client Secret', name: state.auth.oauth_client_secret_gsm_name || 'sap-oauth-client-secret' }
-  ];
-  if (opt.id === 'nobtp' || opt.id === 'btp_pp') {
+  const requiredSecrets = [];
+  if (opt.id !== 'basic_sbx') {
+    requiredSecrets.push({ label: 'OAuth Client Secret', name: state.auth.oauth_client_secret_gsm_name || 'sap-oauth-client-secret' });
+  }
+  if (opt.id === 'nobtp' || opt.id === 'btp_pp' || opt.id === 'basic_sbx') {
     requiredSecrets.push({
-      label: 'SAP $metadata User Password',
+      label: opt.id === 'basic_sbx' ? 'SAP SBX Basic Auth Password' : 'SAP $metadata User Password',
       name: state.auth.sap_metadata_password_gsm_secret || 'sap-metadata-password'
     });
   }
@@ -1048,20 +1210,33 @@ function renderStep4() {
     .filter(Boolean)
     .join('');
 
-  // Section 4A: SAP Backend & TLS (Options 1 & 2, or BTP MCP / Joule URLs for 3 & 4)
+  // Section 4A: SAP Backend & TLS
   let card4A = '';
-  if (opt.id === 'nobtp') {
+  if (opt.id === 'nobtp' || opt.id === 'basic_sbx') {
+    const isSbx = opt.id === 'basic_sbx';
     card4A = `
       <section class="m3-card">
         <div class="m3-card-header">
-          <div class="m3-card-title"><span class="step-sub-badge">4A</span>SAP Backend &amp; TLS Trust (From SAP Basis)</div>
-          <span class="pill-tag blue">Direct Private VPC</span>
+          <div class="m3-card-title"><span class="step-sub-badge">4A</span>${isSbx ? 'SAP Sandbox (SBX) Backend, TLS &amp; Basic Auth (PoC Only)' : 'SAP Backend &amp; TLS Trust (From SAP Basis)'}</div>
+          <span class="pill-tag ${isSbx ? 'amber' : 'blue'}">${isSbx ? 'SBX / PoC Only · Non-Prod' : 'Direct Private VPC'}</span>
         </div>
+        ${
+          isSbx
+            ? `<div class="info-banner amber">
+                 <span class="material-symbols-outlined">science</span>
+                 <div>
+                   <strong>Sandbox / PoC Mode (Non-Production Only):</strong> Skips SAP <code>/nSOAUTH2</code> and SAP BTP completely so you can validate a live SBX PoC in minutes.
+                   Passwords stay strictly in <strong>Google Secret Manager</strong> and Cloud Run remains private (<code>--no-allow-unauthenticated</code>).
+                   Switch to Option 1–4 before Production for named-user <code>PFCG</code> (<code>sy-uname</code>).
+                 </div>
+               </div>`
+            : ''
+        }
         <div class="grid-3">
           <div class="field">
             <label>SAP Base URL (ICM HTTPS)<span class="req-star">*</span></label>
             <input type="url" class="mono" data-bind="auth.sap_base_url" value="${esc(state.auth.sap_base_url)}" placeholder="https://10.x.x.x:44300">
-            <span class="field-hint">Private SAP ICM endpoint reached over Direct VPC Egress.</span>
+            <span class="field-hint">${isSbx ? 'SAP Sandbox ICM HTTPS endpoint (private VPC or HTTPS).' : 'Private SAP ICM endpoint reached over Direct VPC Egress.'}</span>
           </div>
           <div class="field">
             <label>SAP Client<span class="req-star">*</span></label>
@@ -1078,15 +1253,16 @@ function renderStep4() {
 
         <div class="grid-2">
           <div class="field">
-            <label>Startup $metadata Technical User (/nSU01)<span class="req-star">*</span></label>
-            <input type="text" class="mono" data-bind="auth.sap_metadata_user" value="${esc(state.auth.sap_metadata_user)}" placeholder="e.g. SAP_META_RO">
-            <span class="field-hint">Isolated to startup $metadata compilation; never used on runtime user queries.</span>
+            <label>${isSbx ? 'SAP SBX Technical User (/nSU01)' : 'Startup $metadata Technical User (/nSU01)'}<span class="req-star">*</span></label>
+            <input type="text" class="mono" data-bind="auth.sap_metadata_user" value="${esc(state.auth.sap_metadata_user)}" placeholder="${isSbx ? 'e.g. SAP_SBX_POC_RO' : 'e.g. SAP_META_RO'}">
+            <span class="field-hint">${isSbx ? 'Dedicated read-only SBX user for PoC OData queries (assign ACTVT=03).' : 'Isolated to startup $metadata compilation; never used on runtime user queries.'}</span>
           </div>
           <div class="field">
-            <label>Startup $metadata Password (GSM Secret Name)<span class="req-star">*</span> ${gsmStatusBadge(state.auth.sap_metadata_password_gsm_secret)}</label>
+            <label>${isSbx ? 'SAP SBX Password (GSM Secret Name)' : 'Startup $metadata Password (GSM Secret Name)'}<span class="req-star">*</span> ${gsmStatusBadge(state.auth.sap_metadata_password_gsm_secret)}</label>
             <input type="text" class="mono" list="dl-gsm-secrets" data-bind="auth.sap_metadata_password_gsm_secret" value="${esc(state.auth.sap_metadata_password_gsm_secret)}" placeholder="sap-metadata-password">
           </div>
         </div>
+        ${isSbx && secretCmdStrips ? `<div style="display:flex;flex-direction:column;gap:6px"><div class="field-hint" style="font-weight:600">Create missing Secret Manager entry via CLI (never paste passwords in UI):</div>${secretCmdStrips}</div>` : ''}
       </section>`;
   } else if (opt.id === 'btp_pp') {
     card4A = `
@@ -1193,7 +1369,7 @@ function renderStep4() {
         <p class="hero-desc">Only parameters required for <strong>${esc(opt.label)}</strong> appear below. Never paste raw passwords—provide Google Secret Manager secret names only.</p>
       </div>
       ${
-        serverCapabilities.available && !serverCapabilities.readonly_hosting
+        serverCapabilities.available && !serverCapabilities.hosted_stateless
           ? `<button type="button" id="btn-gcp-autodiscover" class="btn btn-tonal" title="Convenience only — skip if starting on a blank Day-0 GCP project" ${gcpDiscovery.loading ? 'disabled' : ''}>
                <span class="material-symbols-outlined">auto_fix_high</span>
                <span>${gcpDiscovery.loading ? 'Detecting from gcloud...' : 'Optional: Auto-Fill from gcloud'}</span>
@@ -1201,6 +1377,8 @@ function renderStep4() {
           : ''
       }
     </div>
+
+    ${renderStepDoc(4)}
 
     ${
       gcpDiscovery.loaded && gcpDiscovery.token_expired
@@ -1241,7 +1419,18 @@ function renderStep4() {
 
     ${card4A}
 
-    <section class="m3-card">
+    ${
+      opt.id === 'basic_sbx'
+        ? `<section class="m3-card">
+             <div class="m3-card-header">
+               <div class="m3-card-title"><span class="step-sub-badge">4B</span>OAuth 2.0 Identity (Skipped for SBX Basic Auth PoC)</div>
+               <span class="pill-tag amber">No /nSOAUTH2 or BTP Needed</span>
+             </div>
+             <div class="field-hint">
+               Gemini Enterprise connects directly to the ADK Agent Engine without a user OAuth popup; the private Cloud Run proxy injects your Secret-Manager-backed SBX Basic Auth header in memory. Switch to Option 1–4 when graduating beyond SBX PoC.
+             </div>
+           </section>`
+        : `<section class="m3-card">
       <div class="m3-card-header">
         <div class="m3-card-title"><span class="step-sub-badge">4B</span>OAuth 2.0 Identity &amp; Principal Propagation</div>
         <span class="pill-tag green">Zero Plaintext Secrets</span>
@@ -1291,13 +1480,27 @@ function renderStep4() {
       </div>
 
       ${secretCmdStrips ? `<div style="display:flex;flex-direction:column;gap:6px"><div class="field-hint" style="font-weight:600">Create missing Secret Manager entries via CLI (never paste passwords in UI):</div>${secretCmdStrips}</div>` : ''}
-    </section>
+    </section>`
+    }
 
     <section class="m3-card">
       <div class="m3-card-header">
         <div class="m3-card-title"><span class="step-sub-badge">4C</span>Google Cloud &amp; Gemini Enterprise Targets</div>
         <span class="pill-tag green">Day-0 Blank-Project Ready</span>
       </div>
+
+      ${
+        collisions.length
+          ? `<div class="info-banner amber">
+               <span class="material-symbols-outlined">warning</span>
+               <div>
+                 <strong>Naming Collision Detected in Agent Registry:</strong><br>
+                 ${collisions.map((c) => `• ${esc(c)}`).join('<br>')}
+                 <div class="field-hint" style="margin-top:4px">Use a distinct Cloud Run service, Authorization ID, or Display Name unless you intentionally want to update that existing agent in place.</div>
+               </div>
+             </div>`
+          : ''
+      }
 
       <div class="info-banner blue">
         <span class="material-symbols-outlined">rocket_launch</span>
@@ -1310,6 +1513,16 @@ function renderStep4() {
       </div>
 
       <div class="grid-3">
+        <div class="field">
+          <label>Target Environment</label>
+          <select data-bind="gcp.environment">
+            <option value="sbx" ${state.gcp.environment === 'sbx' ? 'selected' : ''}>sbx (Sandbox / PoC)</option>
+            <option value="dev" ${state.gcp.environment === 'dev' ? 'selected' : ''}>dev (Development)</option>
+            <option value="qa" ${state.gcp.environment === 'qa' ? 'selected' : ''}>qa (Quality / UAT)</option>
+            <option value="prod" ${state.gcp.environment === 'prod' ? 'selected' : ''}>prod (Production)</option>
+          </select>
+          <span class="field-hint">Recorded in Agent Registry for clean dev → qa → prod promotion.</span>
+        </div>
         <div class="field">
           <label>GCP Project ID<span class="req-star">*</span></label>
           <input type="text" class="mono" data-bind="gcp.project_id" value="${esc(state.gcp.project_id)}" placeholder="e.g. my-sap-gcp-project">
@@ -1332,11 +1545,15 @@ function renderStep4() {
           <input type="text" class="mono" list="dl-ge-engines" data-bind="gcp.gemini_enterprise_engine_id" value="${esc(state.gcp.gemini_enterprise_engine_id)}" placeholder="e.g. ge-sap-enterprise-app">
           <span class="field-hint">Create once in Cloud Console → AI Applications → Apps.</span>
         </div>
-        <div class="field">
-          <label>Discovery Engine Authorization ID<span class="req-star">*</span></label>
-          <input type="text" class="mono" data-bind="gcp.ge_authorization_id" value="${esc(state.gcp.ge_authorization_id)}" placeholder="sap-enterprise-oauth">
-          <span class="field-hint">Auto-created by <code>register_ge_frontdoor.py</code>.</span>
-        </div>
+        ${
+          opt.id !== 'basic_sbx'
+            ? `<div class="field">
+                 <label>Discovery Engine Authorization ID<span class="req-star">*</span></label>
+                 <input type="text" class="mono" data-bind="gcp.ge_authorization_id" value="${esc(state.gcp.ge_authorization_id)}" placeholder="sap-enterprise-oauth">
+                 <span class="field-hint">Auto-created by <code>register_ge_frontdoor.py</code>.</span>
+               </div>`
+            : ''
+        }
         <div class="field">
           <label>Agent Display Name</label>
           <input type="text" data-bind="gcp.agent_display_name" value="${esc(state.gcp.agent_display_name)}" placeholder="SAP Enterprise Specialist">
@@ -1354,9 +1571,9 @@ function renderStep4() {
                    <span class="field-hint">Deployed with dedicated least-privilege runtime SA.</span>
                  </div>
                  ${
-                   opt.id === 'nobtp'
+                   opt.id === 'nobtp' || opt.id === 'basic_sbx'
                      ? `<div class="field">
-                          <label>Direct VPC Network<span class="req-star">*</span></label>
+                          <label>Direct VPC Network${opt.id === 'nobtp' ? '<span class="req-star">*</span>' : ' (Optional for HTTPS SBX)'}</label>
                           <input type="text" class="mono" list="dl-vpcs" data-bind="gcp.vpc_network" value="${esc(state.gcp.vpc_network)}" placeholder="e.g. default or sap-vpc">
                           <span class="field-hint">VPC with private routing to SAP ICM.</span>
                         </div>
@@ -1623,13 +1840,19 @@ function renderStep5() {
   const sc = state.lastRunResult && !state.lastRunResult.error ? state.lastRunResult.scaffold : null;
   const val = state.lastRunResult && !state.lastRunResult.error ? state.lastRunResult.validation : null;
   const scaffoldPassed = Boolean(sc && val?.overall_pass);
-  const targetDirRel = sc?.target_dir_rel || `${params.use_case.id.replace(/[^a-zA-Z0-9_-]/g, '-')}-sandbox`;
+  const envSuffix = (params.gcp.environment || 'dev').trim().toLowerCase();
+  const ucCleanSlug = params.use_case.id.replace(/[^a-zA-Z0-9_-]/g, '-');
+  const defaultDirRel = serverCapabilities.hosted_stateless
+    ? `${ucCleanSlug}-${envSuffix}-sandbox`
+    : `${ucCleanSlug}-sandbox`;
+  const targetDirRel = sc?.target_dir_rel || defaultDirRel;
   const bundleName = `${targetDirRel}-cloudshell-bundle.tar.gz`;
   const projId = params.gcp.project_id || '';
   const cloudShellUrl = projId
     ? `https://shell.cloud.google.com/?project=${encodeURIComponent(projId)}`
     : 'https://shell.cloud.google.com/';
   const cloudShellCmds = buildCloudShellCommands(params, targetDirRel, state.launchMode);
+  const existingForUc = getRegistryEntriesForUseCase(params.use_case.id);
 
   let validationHtml = '';
   if (state.lastRunResult) {
@@ -1653,8 +1876,12 @@ function renderStep5() {
         <div class="info-banner ${val?.overall_pass ? 'green' : 'error'}">
           <span class="material-symbols-outlined">${val?.overall_pass ? 'verified' : 'warning'}</span>
           <div>
-            <strong>${val?.overall_pass ? 'Scaffold & Local Validation Passed!' : 'Validation Detected Issues'}</strong><br>
-            Generated <code>${esc(sc?.target_dir_rel || '')}/</code> (${(sc?.generated_files || []).length} files including <code>deploy_commands.sh</code>, <code>CLOUD_PLATFORM_HANDOFF.md</code>, <code>SAP_BASIS_HANDOFF.md</code>, and <code>VALIDATION_REPORT.md</code>).
+            <strong>${val?.overall_pass ? (serverCapabilities.hosted_stateless ? 'Stateless Validation Passed (Zero Server Retention)!' : 'Scaffold & Local Validation Passed!') : 'Validation Detected Issues'}</strong><br>
+            ${
+              serverCapabilities.hosted_stateless
+                ? `Verified ${(sc?.generated_files || []).length} generated files ephemerally (including <code>deploy_commands.sh</code>, <code>teardown_commands.sh</code>, <code>CLOUD_PLATFORM_HANDOFF.md</code>, and <code>SAP_BASIS_HANDOFF.md</code>) — click <strong>Download Cloud Shell Bundle (.tar.gz)</strong> below!`
+                : `Generated <code>${esc(sc?.target_dir_rel || '')}/</code> (${(sc?.generated_files || []).length} files including <code>deploy_commands.sh</code>, <code>teardown_commands.sh</code>, <code>CLOUD_PLATFORM_HANDOFF.md</code>, <code>SAP_BASIS_HANDOFF.md</code>, and <code>VALIDATION_REPORT.md</code>).`
+            }
           </div>
         </div>
         <div class="val-list">${cards}</div>`;
@@ -1665,19 +1892,21 @@ function renderStep5() {
     <div class="hero-header">
       <div>
         <div class="hero-kicker">Step 5 of 5 · Parameter-Driven Package, Cross-Team Checklist &amp; Launch</div>
-        <h2 class="hero-title">Review Configuration, Scaffold Sandbox &amp; Launch in Cloud Shell</h2>
-        <p class="hero-desc">Everything below is generated purely from your parameters with zero hardcoded values. Click <strong>Scaffold &amp; Validate Locally</strong> to verify all guardrails, then launch via <strong>Google Cloud Shell</strong> (all-at-once or stage-by-stage across SAP, Cloud Platform &amp; AI teams).</p>
+        <h2 class="hero-title">Review Configuration, Validate &amp; Launch in Cloud Shell</h2>
+        <p class="hero-desc">Everything below is generated purely from your parameters with zero hardcoded values. Validate all guardrails, download your Cloud Shell bundle (<code>.tar.gz</code>), and record the deployment in your Agent Registry.</p>
       </div>
     </div>
+
+    ${renderStepDoc(5)}
 
     ${readinessBanner}
 
     <section class="m3-card">
       <div class="grid-3">
         <div class="choice-card" style="cursor:default">
-          <span class="pill-tag blue" style="width:fit-content">Integration Path</span>
+          <span class="pill-tag ${opt.isNonProd ? 'amber' : 'blue'}" style="width:fit-content">Integration Path</span>
           <div class="choice-card-title">${esc(opt.shortLabel)}</div>
-          <div class="choice-card-desc">Front Door: <code>${esc(fdCfg.frontdoor_pattern)}</code></div>
+          <div class="choice-card-desc">Front Door: <code>${esc(fdCfg.frontdoor_pattern)}</code> · Env: <code>${esc(envSuffix)}</code></div>
         </div>
         <div class="choice-card" style="cursor:default">
           <span class="pill-tag ${params.all_apis_enabled ? 'green' : 'amber'}" style="width:fit-content">${
@@ -1695,12 +1924,16 @@ function renderStep5() {
 
       <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">
         <button type="button" id="btn-scaffold-validate" class="btn btn-primary" ${
-          state.isRunningAction || warnings.length || !serverCapabilities.available || serverCapabilities.readonly_hosting
-            ? 'disabled'
-            : ''
+          state.isRunningAction || warnings.length || !serverCapabilities.available ? 'disabled' : ''
         }>
           <span class="material-symbols-outlined">play_circle</span>
-          <span>${state.isRunningAction ? 'Scaffolding & Running Local Tests...' : 'Scaffold & Validate Locally'}</span>
+          <span>${
+            state.isRunningAction
+              ? 'Running Security & Guardrail Tests...'
+              : serverCapabilities.hosted_stateless
+              ? 'Validate Configuration (Stateless)'
+              : 'Scaffold & Validate Locally'
+          }</span>
         </button>
         <button type="button" id="btn-dl-params" class="btn btn-tonal">
           <span class="material-symbols-outlined">download</span>install_params.json
@@ -1717,10 +1950,10 @@ function renderStep5() {
       </div>
 
       ${
-        !serverCapabilities.available || serverCapabilities.readonly_hosting
+        serverCapabilities.hosted_stateless
           ? `<div class="info-banner blue">
-               <span class="material-symbols-outlined">info</span>
-               <div>Running in hosted/static download mode. Download <code>install_params.json</code> + both team handoff checklists into your cloned <code>ge-sap-skills</code> repo (or Google Cloud Shell) and run <code>python3 setup-wizard/apply_install_params.py --params install_params.json</code>!</div>
+               <span class="material-symbols-outlined">verified_user</span>
+               <div><strong>Public Stateless Cloud Run Mode:</strong> Zero customer parameters or SAP certificates are persisted on the server. Validation and Cloud Shell <code>.tar.gz</code> generation run in ephemeral memory and wipe immediately.</div>
              </div>`
           : ''
       }
@@ -1744,7 +1977,7 @@ function renderStep5() {
         <div class="launch-step-box">
           <div><span class="launch-step-num">1</span><strong>Download Bundle</strong></div>
           <div class="field-hint" style="margin-top:4px">
-            Packages <code>.agents/skills/</code> + <code>${esc(targetDirRel)}/</code> into a clean POSIX <code>.tar.gz</code> (zero plaintext secrets).
+            Packages <code>.agents/skills/</code> + <code>${esc(targetDirRel)}/</code> (including <code>deploy_commands.sh</code> &amp; <code>teardown_commands.sh</code>) into a clean POSIX <code>.tar.gz</code>.
           </div>
         </div>
         <div class="launch-step-box">
@@ -1756,17 +1989,17 @@ function renderStep5() {
         <div class="launch-step-box">
           <div><span class="launch-step-num">3</span><strong>Run &amp; Test Live</strong></div>
           <div class="field-hint" style="margin-top:4px">
-            Paste the commands below. Auto-bootstraps APIs, IAM (including Agent Engine Sessions/Memory/Trace), GCS, Cloud Run, ADK &amp; Gemini Enterprise!
+            Paste the commands below. Auto-bootstraps APIs, IAM (including Sessions/Memory/Trace), GCS, Cloud Run, ADK &amp; Gemini Enterprise!
           </div>
         </div>
       </div>
 
       <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">
         <button type="button" id="btn-dl-cloudshell-bundle" class="btn btn-primary" ${
-          !scaffoldPassed || !serverCapabilities.available || serverCapabilities.readonly_hosting ? 'disabled' : ''
-        } title="${scaffoldPassed ? 'Download ready-to-upload Cloud Shell archive' : 'Click Scaffold & Validate Locally first to generate the bundle'}">
+          state.isBuildingBundle || warnings.length || !serverCapabilities.available ? 'disabled' : ''
+        } title="Generate and download ready-to-upload Cloud Shell archive">
           <span class="material-symbols-outlined">archive</span>
-          <span>Download Cloud Shell Bundle (.tar.gz)</span>
+          <span>${state.isBuildingBundle ? 'Packaging .tar.gz Bundle...' : 'Download Cloud Shell Bundle (.tar.gz)'}</span>
         </button>
         <a href="${esc(cloudShellUrl)}" target="_blank" rel="noopener noreferrer" class="btn btn-tonal" style="text-decoration:none">
           <span class="material-symbols-outlined">open_in_new</span>
@@ -1777,19 +2010,61 @@ function renderStep5() {
         </button>
       </div>
 
-      ${
-        !scaffoldPassed && serverCapabilities.available && !serverCapabilities.readonly_hosting
-          ? `<div class="field-hint">Click <strong>Scaffold &amp; Validate Locally</strong> above to unlock the 1-click <code>.tar.gz</code> bundle download.</div>`
-          : ''
-      }
-
       <pre class="code-preview" id="cloudshell-cmds-box" style="max-height:240px">${esc(cloudShellCmds)}</pre>
 
       <div class="info-banner green" style="padding:10px 14px">
         <span class="material-symbols-outlined" style="font-size:18px">tips_and_updates</span>
         <div>
-          <strong>Cloud Shell Safe Defaults Baked In:</strong> ADK virtualenv builds in <code>/tmp/ge-sap-venv-adk</code> with <code>--no-cache-dir</code> (0 MB on Cloud Shell's 5 GB <code>$HOME</code>),
-          BigQuery views use schema-evolution-safe <code>TO_JSON()</code>, and Agent Engine SA gets <code>sessionUser</code>, <code>memoryUser</code> &amp; <code>cloudtrace.agent</code> automatically.
+          <strong>Production &amp; Cloud Shell Safeguards Baked In:</strong> ADK venv builds in <code>/tmp/ge-sap-venv-adk</code> with <code>--no-cache-dir</code>,
+          BigQuery views use schema-evolution-safe <code>TO_JSON()</code>, Agent Engine SA gets <code>sessionUser</code>/<code>memoryUser</code>/<code>cloudtrace.agent</code>,
+          and <code>teardown_commands.sh --confirm</code> provides clean rollback while preserving audit logs &amp; secrets.
+        </div>
+      </div>
+    </section>
+
+    <section class="m3-card">
+      <div class="m3-card-header">
+        <div class="m3-card-title">
+          <span class="material-symbols-outlined">inventory_2</span>
+          <span>Record Deployment in Agent Registry (Consistency &amp; Anti-Collision)</span>
+        </div>
+        <span class="pill-tag ${existingForUc.length ? 'green' : 'blue'}">${
+          existingForUc.length ? `${existingForUc.length} Recorded for This Use Case` : 'Not Recorded Yet'
+        }</span>
+      </div>
+      <div class="record-box">
+        <div class="field-hint">
+          Record this agent (e.g., P2P or O2C) so Step 1 displays a <strong>Live / Recorded</strong> badge and Step 4C prevents naming collisions across your team. Export <code>agent_registry.json</code> from the top-right Registry drawer to share across teammates.
+        </div>
+        <div class="grid-3">
+          <div class="field">
+            <label>Deployment Status</label>
+            <select id="rec-status">
+              <option value="live" ${state.recordDraft.status === 'live' ? 'selected' : ''}>Live in Gemini Enterprise</option>
+              <option value="bootstrapped" ${state.recordDraft.status === 'bootstrapped' ? 'selected' : ''}>GCP Bootstrapped (Pending SAP Basis)</option>
+              <option value="planned" ${state.recordDraft.status === 'planned' ? 'selected' : ''}>Planned / Dry-Run</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>Owner / Team</label>
+            <input type="text" id="rec-owner" value="${esc(state.recordDraft.owner)}" placeholder="e.g. SAP Procurement CoE">
+          </div>
+          <div class="field">
+            <label>Reasoning Engine ID (Optional)</label>
+            <input type="text" id="rec-re-id" class="mono" value="${esc(state.recordDraft.reasoning_engine_id || state.gcp.reasoning_engine_id)}" placeholder="e.g. 499617259027693568">
+          </div>
+        </div>
+        <div style="display:flex;gap:10px;align-items:flex-end;flex-wrap:wrap">
+          <div class="field" style="flex:1;min-width:240px">
+            <label>Notes (Optional)</label>
+            <input type="text" id="rec-notes" value="${esc(state.recordDraft.notes)}" placeholder="e.g. Verified PO 4500001563 & read_only block">
+          </div>
+          <button type="button" id="btn-record-deployment" class="btn btn-primary">
+            <span class="material-symbols-outlined">bookmark_added</span>Record in Agent Registry
+          </button>
+          <button type="button" id="btn-open-registry-inline" class="btn btn-outlined">
+            <span class="material-symbols-outlined">inventory_2</span>Open Registry (${registryEntries.length})
+          </button>
         </div>
       </div>
     </section>
@@ -1835,23 +2110,26 @@ async function handleCertFileUpload(file) {
     render();
     return;
   }
-  if (!serverCapabilities.available || serverCapabilities.readonly_hosting) {
+  if (!serverCapabilities.available) {
+    state.uploadedCertPem = content;
     state.auth.sap_ca_cert_file = file.name;
-    state.certMeta = { path: file.name, cn: '', not_after: 'Validated locally on scaffold' };
-    showToast(`Selected ${file.name} (copy into repo root before running deploy)`);
+    state.certMeta = { path: file.name, cn: '', not_after: 'Held in browser memory' };
+    showToast(`Loaded ${file.name} in browser memory`);
     render();
     return;
   }
+  const endpoint = serverCapabilities.hosted_stateless ? '/api/inspect-cert' : '/api/upload-cert';
   try {
-    const resp = await fetch('/api/upload-cert', {
+    const resp = await fetch(endpoint, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ filename: file.name, content })
     });
     const data = await resp.json();
     if (!resp.ok || !data.ok) {
-      state.certError = data.error || `Upload failed (HTTP ${resp.status})`;
+      state.certError = data.error || `Cert check failed (HTTP ${resp.status})`;
     } else {
+      state.uploadedCertPem = content;
       state.auth.sap_ca_cert_file = data.path;
       state.auth.use_public_ca = false;
       state.certMeta = data;
@@ -1859,8 +2137,12 @@ async function handleCertFileUpload(file) {
       if (suggestedHost && !state.auth.sap_vhost) {
         state.auth.sap_vhost = suggestedHost;
       }
-      await refreshWorkspaceCerts();
-      showToast(`Uploaded public cert (${data.cn ? `CN=${data.cn}` : data.name})`);
+      if (!serverCapabilities.hosted_stateless) {
+        await refreshWorkspaceCerts();
+      }
+      showToast(
+        `${serverCapabilities.hosted_stateless ? 'Verified public cert in memory' : 'Uploaded public cert'} (${data.cn ? `CN=${data.cn}` : data.name})`
+      );
     }
   } catch (err) {
     state.certError = `Upload error: ${err.message}`;
@@ -1869,7 +2151,7 @@ async function handleCertFileUpload(file) {
 }
 
 async function refreshWorkspaceCerts() {
-  if (!serverCapabilities.available || serverCapabilities.readonly_hosting) return;
+  if (!serverCapabilities.available || serverCapabilities.hosted_stateless) return;
   try {
     const resp = await fetch('/api/workspace-detect');
     if (resp.ok) {
@@ -2265,13 +2547,100 @@ function attachStageEvents() {
 
   const btnDlBundle = document.getElementById('btn-dl-cloudshell-bundle');
   if (btnDlBundle) {
-    btnDlBundle.addEventListener('click', () => {
-      const targetRel = state.lastRunResult?.scaffold?.target_dir_rel;
-      if (!targetRel) return showToast('Run Scaffold & Validate Locally first');
-      state.checklist.eng_bundle = true;
-      window.location.href = `/api/download-bundle?dir=${encodeURIComponent(targetRel)}`;
-      showToast(`Downloading ${targetRel}-cloudshell-bundle.tar.gz`);
+    btnDlBundle.addEventListener('click', async () => {
+      state.isBuildingBundle = true;
       render();
+      try {
+        const resp = await fetch('/api/build-bundle', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ params: buildInstallParams(), cert_pem: state.uploadedCertPem || '' })
+        });
+        if (!resp.ok) {
+          let errMsg = `HTTP ${resp.status}`;
+          try {
+            const errJson = await resp.json();
+            errMsg = errJson.error || errMsg;
+          } catch {}
+          showToast(`Bundle failed: ${errMsg}`);
+          return;
+        }
+        const disp = resp.headers.get('Content-Disposition') || '';
+        const match = disp.match(/filename="([^"]+)"/);
+        const filename = match ? match[1] : 'sap-cloudshell-bundle.tar.gz';
+        const blob = await resp.blob();
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+        state.checklist.eng_bundle = true;
+        showToast(`Downloaded ${filename}`);
+      } catch (err) {
+        showToast(`Bundle download error: ${err.message}`);
+      } finally {
+        state.isBuildingBundle = false;
+        render();
+      }
+    });
+  }
+
+  const recStatus = document.getElementById('rec-status');
+  if (recStatus) recStatus.addEventListener('change', (e) => { state.recordDraft.status = e.target.value; saveDraftToLocal(); });
+  const recOwner = document.getElementById('rec-owner');
+  if (recOwner) recOwner.addEventListener('input', (e) => { state.recordDraft.owner = e.target.value; saveDraftToLocal(); });
+  const recReId = document.getElementById('rec-re-id');
+  if (recReId) recReId.addEventListener('input', (e) => { state.recordDraft.reasoning_engine_id = e.target.value.trim(); saveDraftToLocal(); });
+  const recNotes = document.getElementById('rec-notes');
+  if (recNotes) recNotes.addEventListener('input', (e) => { state.recordDraft.notes = e.target.value; saveDraftToLocal(); });
+
+  const btnRecord = document.getElementById('btn-record-deployment');
+  if (btnRecord) {
+    btnRecord.addEventListener('click', async () => {
+      const p = buildInstallParams();
+      const entry = {
+        id: `${p.use_case.id}_${p.gcp.environment || 'dev'}_${(p.gcp.cloud_run_service || p.gcp.agent_display_name || 'agent').toLowerCase().replace(/[^a-z0-9]+/g, '-')}`,
+        use_case_id: p.use_case.id,
+        use_case_name: p.use_case.name,
+        industry: p.use_case.industry,
+        sap_edition: p.use_case.sap_edition,
+        integration_option: p.integration_option,
+        autonomy_mode: p.autonomy.mode,
+        environment: p.gcp.environment || 'dev',
+        status: state.recordDraft.status || 'live',
+        owner: state.recordDraft.owner || '',
+        notes: state.recordDraft.notes || '',
+        project_id: p.gcp.project_id || '',
+        region: p.gcp.region || 'us-central1',
+        gemini_enterprise_engine_id: p.gcp.gemini_enterprise_engine_id || '',
+        ge_authorization_id: p.integration_option === 'basic_sbx' ? '' : (p.gcp.ge_authorization_id || ''),
+        cloud_run_service: p.gcp.cloud_run_service || '',
+        agent_display_name: p.gcp.agent_display_name || p.use_case.name,
+        reasoning_engine_id: state.recordDraft.reasoning_engine_id || p.gcp.reasoning_engine_id || '',
+        apis: p.apis.map((a) => a.service_name),
+        updated_at: new Date().toISOString(),
+        params_snapshot: p
+      };
+      const existingIdx = registryEntries.findIndex((e) => e.id === entry.id);
+      if (existingIdx >= 0) {
+        registryEntries[existingIdx] = entry;
+      } else {
+        registryEntries.unshift(entry);
+      }
+      await persistRegistry();
+      showToast(`Recorded "${entry.agent_display_name}" (${entry.environment}) in Agent Registry`);
+      render();
+    });
+  }
+
+  const btnOpenRegInline = document.getElementById('btn-open-registry-inline');
+  if (btnOpenRegInline) {
+    btnOpenRegInline.addEventListener('click', () => {
+      registryDrawerOpen = true;
+      renderRegistryDrawer();
     });
   }
 
@@ -2300,21 +2669,22 @@ function attachStageEvents() {
       state.isRunningAction = true;
       state.lastRunResult = null;
       render();
+      const endpoint = serverCapabilities.hosted_stateless ? '/api/validate-ephemeral' : '/api/scaffold-and-validate';
       try {
-        const resp = await fetch('/api/scaffold-and-validate', {
+        const resp = await fetch(endpoint, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(buildInstallParams())
+          body: JSON.stringify({ params: buildInstallParams(), cert_pem: state.uploadedCertPem || '' })
         });
         const data = await resp.json();
         if (!resp.ok && !data.validation) {
           state.lastRunResult = { error: data.error || `HTTP ${resp.status}` };
         } else {
           state.lastRunResult = data;
-          showToast(data.ok ? 'Scaffold & local validation passed!' : 'Validation finished with warnings');
+          showToast(data.ok ? 'All security & guardrail checks passed!' : 'Validation finished with warnings');
         }
       } catch (err) {
-        state.lastRunResult = { error: `Failed to reach local server: ${err.message}` };
+        state.lastRunResult = { error: `Failed to reach Setup Studio server: ${err.message}` };
       } finally {
         state.isRunningAction = false;
         render();
@@ -2323,7 +2693,204 @@ function attachStageEvents() {
   }
 }
 
+function applyParamsSnapshot(parsed) {
+  if (parsed.use_case?.id) state.useCaseId = parsed.use_case.id;
+  if (parsed.use_case?.name) state.customUseCaseName = parsed.use_case.name;
+  if (parsed.use_case?.industry) state.customIndustry = parsed.use_case.industry;
+  if (parsed.use_case?.sap_edition) state.sapEdition = parsed.use_case.sap_edition;
+  if (Array.isArray(parsed.apis) && parsed.apis.length) state.apis = parsed.apis;
+  state.allApisEnabled = Boolean(parsed.all_apis_enabled);
+  if (parsed.autonomy) state.autonomy = { ...state.autonomy, ...parsed.autonomy };
+  if (parsed.integration_option) state.integrationOption = parsed.integration_option;
+  if (parsed.auth) state.auth = { ...state.auth, ...parsed.auth };
+  if (parsed.gcp) {
+    state.gcp = { ...state.gcp, ...parsed.gcp };
+    if (parsed.gcp.frontdoor_pattern) state.frontdoorPattern = parsed.gcp.frontdoor_pattern;
+  }
+  if (parsed.metering) state.metering = { ...state.metering, ...parsed.metering };
+  state.lastRunResult = null;
+}
+
+function renderRegistryDrawer() {
+  const backdrop = document.getElementById('registry-backdrop');
+  const drawer = document.getElementById('registry-drawer');
+  if (!backdrop || !drawer) return;
+  backdrop.hidden = !registryDrawerOpen;
+  if (!registryDrawerOpen) return;
+
+  const modeLabel =
+    serverCapabilities.registry_mode === 'gcs'
+      ? 'Shared Team GCS Registry'
+      : serverCapabilities.registry_mode === 'server_file'
+      ? 'Local Workspace File'
+      : 'Browser Local + JSON Export/Import';
+
+  const cardsHtml = registryEntries.length
+    ? registryEntries
+        .map(
+          (e, idx) => `
+          <div class="registry-card">
+            <div class="registry-card-top">
+              <div>
+                <strong style="font-size:13.5px">${esc(e.agent_display_name || e.use_case_name)}</strong>
+                <div class="field-hint">${esc(e.use_case_name)} · ${esc(e.integration_option)} · <code>${esc(e.autonomy_mode || 'read_only')}</code></div>
+              </div>
+              <div style="display:flex;gap:5px;flex-wrap:wrap">
+                <span class="pill-tag ${e.status === 'live' ? 'green' : e.status === 'bootstrapped' ? 'purple' : 'amber'}">${esc(e.status || 'live')}</span>
+                <span class="pill-tag blue">${esc(e.environment || 'dev')}</span>
+              </div>
+            </div>
+            <div class="registry-meta-grid">
+              <div>Project: <code>${esc(e.project_id || '—')}</code></div>
+              <div>GE App: <code>${esc(e.gemini_enterprise_engine_id || '—')}</code></div>
+              <div>Cloud Run: <code>${esc(e.cloud_run_service || '—')}</code></div>
+              <div>OAuth ID: <code>${esc(e.ge_authorization_id || 'None (SBX)')}</code></div>
+              ${e.reasoning_engine_id ? `<div>Reasoning Eng: <code>${esc(e.reasoning_engine_id)}</code></div>` : ''}
+              ${e.owner ? `<div>Owner: <strong>${esc(e.owner)}</strong></div>` : ''}
+            </div>
+            ${e.notes ? `<div class="field-hint">${esc(e.notes)}</div>` : ''}
+            <div class="field-hint">APIs: ${(e.apis || []).map((a) => `<code>${esc(a)}</code>`).join(', ') || '—'} · Updated ${esc((e.updated_at || '').slice(0, 10))}</div>
+            <div class="registry-actions">
+              ${e.params_snapshot ? `<button type="button" class="btn btn-tonal btn-sm" data-reg-load="${idx}">Load / Clone into Wizard</button>` : ''}
+              <button type="button" class="btn btn-outlined btn-sm" data-reg-cycle-status="${idx}">Toggle Status</button>
+              <button type="button" class="btn btn-outlined btn-sm" data-reg-delete="${idx}">Remove</button>
+            </div>
+          </div>`
+        )
+        .join('')
+    : `<div class="info-banner blue">
+         <span class="material-symbols-outlined">inventory_2</span>
+         <div>
+           <strong>No agents recorded yet.</strong><br>
+           Finish Step 5 and click <strong>Record in Agent Registry</strong> (or import an existing <code>agent_registry.json</code> from a teammate) to track deployed use cases like P2P or O2C and prevent naming collisions.
+         </div>
+       </div>`;
+
+  const discoverCmd = `PROJECT_ID="${state.gcp.project_id || '<PROJECT_ID>'}" ENGINE_ID="${state.gcp.gemini_enterprise_engine_id || '<GE_ENGINE_ID>'}" python3 -c 'import json,os,subprocess,urllib.request; p=os.environ["PROJECT_ID"]; e=os.environ["ENGINE_ID"]; t=subprocess.check_output(["gcloud","auth","print-access-token"]).decode().strip(); n=subprocess.check_output(["gcloud","projects","describe",p,"--format=value(projectNumber)"]).decode().strip(); u=f"https://discoveryengine.googleapis.com/v1alpha/projects/{n}/locations/global/collections/default_collection/engines/{e}/assistants/default_assistant/agents"; r=urllib.request.urlopen(urllib.request.Request(u,headers={"Authorization":f"Bearer {t}","X-Goog-User-Project":p})); print(json.dumps(json.loads(r.read().decode()).get("agents",[]),indent=2))'`;
+
+  drawer.innerHTML = `
+    <div class="registry-head">
+      <div>
+        <h2><span class="material-symbols-outlined" style="color:var(--md-sys-color-primary)">inventory_2</span>Agent Deployment Registry</h2>
+        <div class="field-hint">${esc(modeLabel)} · ${registryEntries.length} recorded agent(s)</div>
+      </div>
+      <button type="button" id="btn-close-registry" class="btn btn-outlined btn-sm">Close</button>
+    </div>
+    <div class="registry-body">
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <button type="button" id="btn-export-registry" class="btn btn-tonal btn-sm">
+          <span class="material-symbols-outlined" style="font-size:15px">download</span>Export agent_registry.json
+        </button>
+        <label class="btn btn-outlined btn-sm" for="import-registry-input" style="cursor:pointer">
+          <span class="material-symbols-outlined" style="font-size:15px">upload</span>Import agent_registry.json
+          <input id="import-registry-input" type="file" accept="application/json,.json" hidden>
+        </label>
+      </div>
+
+      ${cardsHtml}
+
+      <details class="doc-drawer">
+        <summary>
+          <span class="doc-summary-left">
+            <span class="material-symbols-outlined" style="font-size:16px">terminal</span>
+            <span>Inspect Live Agents in Your GCP Project via Cloud Shell</span>
+          </span>
+          <span class="material-symbols-outlined doc-chevron">expand_more</span>
+        </summary>
+        <div style="padding:10px 14px;border-top:1px solid var(--md-sys-color-outline-variant);display:flex;flex-direction:column;gap:8px">
+          <div class="field-hint">Run in Cloud Shell to list every live agent currently registered in your Gemini Enterprise App:</div>
+          <pre class="code-preview" style="max-height:140px">${esc(discoverCmd)}</pre>
+          <button type="button" id="btn-copy-reg-discover" class="btn btn-tonal btn-sm" style="width:fit-content">Copy Cloud Shell Command</button>
+        </div>
+      </details>
+    </div>
+  `;
+
+  document.getElementById('btn-close-registry')?.addEventListener('click', () => {
+    registryDrawerOpen = false;
+    renderRegistryDrawer();
+  });
+
+  document.getElementById('btn-export-registry')?.addEventListener('click', () => {
+    downloadFile(
+      'agent_registry.json',
+      JSON.stringify({ schema_version: '1.0', exported_at: new Date().toISOString(), entries: registryEntries }, null, 2) + '\n',
+      'application/json'
+    );
+  });
+
+  document.getElementById('import-registry-input')?.addEventListener('change', async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const parsed = JSON.parse(await file.text());
+      const incoming = Array.isArray(parsed) ? parsed : (parsed.entries || []);
+      if (!Array.isArray(incoming)) throw new Error('Expected entries array');
+      const byId = new Map(registryEntries.map((item) => [item.id, item]));
+      for (const item of incoming) {
+        if (item && item.id) byId.set(item.id, item);
+      }
+      registryEntries = Array.from(byId.values());
+      await persistRegistry();
+      showToast(`Imported ${incoming.length} registry entry(ies)`);
+      render();
+      renderRegistryDrawer();
+    } catch (err) {
+      showToast(`Registry import failed: ${err.message}`);
+    } finally {
+      e.target.value = '';
+    }
+  });
+
+  document.getElementById('btn-copy-reg-discover')?.addEventListener('click', () => {
+    copyText(discoverCmd, 'Copied live agent discovery command');
+  });
+
+  drawer.querySelectorAll('[data-reg-load]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const entry = registryEntries[Number(btn.dataset.regLoad)];
+      if (!entry?.params_snapshot) return;
+      applyParamsSnapshot(entry.params_snapshot);
+      state.recordDraft = {
+        status: entry.status || 'live',
+        owner: entry.owner || '',
+        reasoning_engine_id: entry.reasoning_engine_id || '',
+        notes: entry.notes || ''
+      };
+      registryDrawerOpen = false;
+      state.step = 4;
+      showToast(`Loaded "${entry.agent_display_name}" into wizard`);
+      renderRegistryDrawer();
+      render();
+    });
+  });
+
+  drawer.querySelectorAll('[data-reg-cycle-status]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const entry = registryEntries[Number(btn.dataset.regCycleStatus)];
+      if (!entry) return;
+      const order = ['planned', 'bootstrapped', 'live'];
+      entry.status = order[(order.indexOf(entry.status || 'live') + 1) % order.length];
+      entry.updated_at = new Date().toISOString();
+      await persistRegistry();
+      render();
+      renderRegistryDrawer();
+    });
+  });
+
+  drawer.querySelectorAll('[data-reg-delete]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      registryEntries.splice(Number(btn.dataset.regDelete), 1);
+      await persistRegistry();
+      showToast('Removed entry from Agent Registry');
+      render();
+      renderRegistryDrawer();
+    });
+  });
+}
+
 function render() {
+  saveDraftToLocal();
   updateTopBarAndRail();
   const stage = document.getElementById('wizard-stage');
   if (state.step === 1) stage.innerHTML = renderStep1();
@@ -2335,9 +2902,22 @@ function render() {
 }
 
 // Top-bar global controls
+document.getElementById('btn-open-registry')?.addEventListener('click', () => {
+  registryDrawerOpen = true;
+  renderRegistryDrawer();
+});
+
+document.getElementById('registry-backdrop')?.addEventListener('click', (e) => {
+  if (e.target.id === 'registry-backdrop') {
+    registryDrawerOpen = false;
+    renderRegistryDrawer();
+  }
+});
+
 document.getElementById('btn-reset-wizard').addEventListener('click', () => {
+  try { localStorage.removeItem(DRAFT_STORAGE_KEY); } catch {}
   state = createInitialState();
-  showToast('Reset setup wizard to defaults');
+  showToast('Reset setup wizard draft to defaults');
   render();
 });
 
@@ -2346,20 +2926,7 @@ document.getElementById('import-params-input').addEventListener('change', async 
   if (!file) return;
   try {
     const parsed = JSON.parse(await file.text());
-    if (parsed.use_case?.id) state.useCaseId = parsed.use_case.id;
-    if (parsed.use_case?.name) state.customUseCaseName = parsed.use_case.name;
-    if (parsed.use_case?.industry) state.customIndustry = parsed.use_case.industry;
-    if (parsed.use_case?.sap_edition) state.sapEdition = parsed.use_case.sap_edition;
-    if (Array.isArray(parsed.apis) && parsed.apis.length) state.apis = parsed.apis;
-    state.allApisEnabled = Boolean(parsed.all_apis_enabled);
-    if (parsed.autonomy) state.autonomy = { ...state.autonomy, ...parsed.autonomy };
-    if (parsed.integration_option) state.integrationOption = parsed.integration_option;
-    if (parsed.auth) state.auth = { ...state.auth, ...parsed.auth };
-    if (parsed.gcp) {
-      state.gcp = { ...state.gcp, ...parsed.gcp };
-      if (parsed.gcp.frontdoor_pattern) state.frontdoorPattern = parsed.gcp.frontdoor_pattern;
-    }
-    if (parsed.metering) state.metering = { ...state.metering, ...parsed.metering };
+    applyParamsSnapshot(parsed);
     showToast(`Loaded ${file.name}`);
     render();
   } catch (err) {
@@ -2370,14 +2937,28 @@ document.getElementById('import-params-input').addEventListener('change', async 
 });
 
 async function bootstrap() {
+  loadDraftFromLocal();
+  registryEntries = loadRegistryLocal();
   try {
     const resp = await fetch('/api/health');
     if (resp.ok) {
       const info = await resp.json();
-      serverCapabilities = { available: true, readonly_hosting: Boolean(info.readonly_hosting) };
+      serverCapabilities = {
+        available: true,
+        hosted_stateless: Boolean(info.hosted_stateless || info.readonly_hosting),
+        readonly_hosting: Boolean(info.readonly_hosting),
+        registry_mode: info.registry_mode || 'browser_local'
+      };
+      if (serverCapabilities.registry_mode !== 'browser_local') {
+        const regResp = await fetch('/api/registry');
+        if (regResp.ok) {
+          const regData = await regResp.json();
+          if (Array.isArray(regData.entries)) registryEntries = regData.entries;
+        }
+      }
     }
   } catch {
-    serverCapabilities = { available: false, readonly_hosting: true };
+    serverCapabilities = { available: false, hosted_stateless: true, readonly_hosting: true, registry_mode: 'browser_local' };
   }
   await refreshWorkspaceCerts();
   render();

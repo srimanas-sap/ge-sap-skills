@@ -1010,6 +1010,169 @@ input.input-error {
   margin-right: 6px;
 }
 
+/* ── Collapsible Per-Step Documentation Dropdown ────────────────────────── */
+.doc-drawer {
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: var(--radius-md);
+  background: var(--md-sys-color-surface-container-low);
+  overflow: hidden;
+  transition: border-color var(--transition-fast), box-shadow var(--transition-fast);
+}
+.doc-drawer[open] {
+  border-color: var(--md-ref-palette-blue70, #76acff);
+  background: var(--md-sys-color-surface);
+  box-shadow: var(--shadow-sm);
+}
+.doc-drawer summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 14px;
+  cursor: pointer;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--md-sys-color-primary);
+  user-select: none;
+}
+.doc-drawer summary::-webkit-details-marker { display: none; }
+.doc-drawer summary:hover {
+  background: var(--md-ref-palette-blue98);
+}
+.doc-summary-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.doc-chevron {
+  font-size: 18px;
+  transition: transform 180ms ease;
+}
+.doc-drawer[open] .doc-chevron {
+  transform: rotate(180deg);
+}
+.doc-body {
+  padding: 12px 16px 14px;
+  border-top: 1px solid var(--md-sys-color-outline-variant);
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+.doc-col h4 {
+  margin: 0 0 6px;
+  font-family: var(--font-display);
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--md-sys-color-on-surface);
+}
+.doc-col ul {
+  margin: 0;
+  padding-left: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 12px;
+  line-height: 1.48;
+  color: var(--md-sys-color-on-surface-variant);
+}
+
+/* ── Hosted Chip & Agent Deployment Registry Slide-Over Drawer ──────────── */
+.status-chip.hosted {
+  background: var(--md-ref-palette-blue95);
+  color: var(--md-sys-color-primary);
+  border: 1px solid var(--md-ref-palette-blue70, #76acff);
+}
+
+.registry-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(17, 24, 39, 0.36);
+  backdrop-filter: blur(2px);
+  z-index: 90;
+  display: flex;
+  justify-content: flex-end;
+}
+.registry-backdrop[hidden] {
+  display: none;
+}
+.registry-drawer {
+  width: min(560px, 95vw);
+  height: 100%;
+  background: var(--md-sys-color-surface);
+  box-shadow: -8px 0 32px rgba(0, 0, 0, 0.16);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.registry-head {
+  padding: 18px 20px;
+  border-bottom: 1px solid var(--md-sys-color-outline-variant);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.registry-head h2 {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: 17px;
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.registry-body {
+  flex: 1;
+  overflow-y: auto;
+  padding: 16px 20px 28px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.registry-card {
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: var(--radius-md);
+  background: var(--md-sys-color-surface-container-low);
+  padding: 13px 15px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.registry-card-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+.registry-meta-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 12px;
+  font-size: 11.5px;
+  color: var(--md-sys-color-on-surface-variant);
+}
+.registry-meta-grid code {
+  font-size: 11px;
+  color: var(--md-sys-color-on-surface);
+}
+.registry-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding-top: 6px;
+  border-top: 1px solid var(--md-sys-color-outline-variant);
+}
+.record-box {
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: var(--radius-md);
+  background: var(--md-sys-color-surface-container-low);
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
 @media (max-width: 960px) {
   .app-shell { grid-template-columns: 1fr; }
   .stepper-rail {
@@ -1018,6 +1181,6 @@ input.input-error {
     border-right: none;
     border-bottom: 1px solid var(--md-sys-color-outline-variant);
   }
-  .grid-2, .grid-3, .team-checklist-grid, .launch-steps { grid-template-columns: 1fr; }
+  .grid-2, .grid-3, .team-checklist-grid, .launch-steps, .doc-body, .registry-meta-grid { grid-template-columns: 1fr; }
   .wizard-stage { padding: 20px 16px 40px; }
 }

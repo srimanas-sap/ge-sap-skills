@@ -38,7 +38,8 @@ SECRET_VALUE_PATTERNS = [
     re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
 ]
 
-VALID_OPTIONS = ("nobtp", "btp_pp", "sap_mcp_btp", "joule_a2a")
+VALID_OPTIONS = ("nobtp", "btp_pp", "sap_mcp_btp", "joule_a2a", "basic_sbx")
+BYO_MCP_OPTIONS = ("nobtp", "btp_pp", "basic_sbx")
 VALID_AUTONOMY = ("read_only", "hitl_crud", "autonomous_crud")
 WIZARD_CERTS_DIR = REPO_ROOT / ".wizard_certs"
 
@@ -129,7 +130,7 @@ def reject_plaintext_secrets(params: dict[str, Any]) -> None:
 
 def _selected_apis(params: dict[str, Any]) -> list[dict[str, Any]]:
     apis = [a for a in (params.get("apis") or []) if a.get("selected", True)]
-    if not apis and params.get("integration_option") in ("nobtp", "btp_pp"):
+    if not apis and params.get("integration_option") in BYO_MCP_OPTIONS:
         raise ValueError("Select at least one SAP OData API before scaffolding BYO-MCP.")
     return apis
 
@@ -168,6 +169,7 @@ def render_basis_handoff(params: dict[str, Any]) -> str:
         "btp_pp": "Option 2 — BYO-MCP + SAP BTP Principal Propagation (XSUAA + Destination + SCC)",
         "sap_mcp_btp": "Option 3 — Managed SAP MCP Gateway on SAP BTP",
         "joule_a2a": "Option 4 — Open Agent2Agent (A2A) Federation with SAP Joule",
+        "basic_sbx": "Option 5 — SAP Basic Auth (Sandbox / PoC Only — Non-Production)",
     }
     uc = params.get("use_case") or {}
     auth = params.get("auth") or {}
@@ -238,6 +240,21 @@ def render_basis_handoff(params: dict[str, Any]) -> str:
 2. **SAP BTP `XSUAA` / `SAP Cloud Identity (IAS)` Client**:
    - Allowlist Redirect URI **`https://vertexaisearch.cloud.google.com/oauth-redirect`** for Client ID **`{auth.get('oauth_client_id') or '<BTP_OAUTH_CLIENT_ID>'}`**.
    - Store OAuth `client_secret` in Google Secret Manager secret: **`{auth.get('oauth_client_secret_gsm_name') or 'sap-btp-mcp-oauth-secret'}`**."""
+    elif opt == "basic_sbx":
+        cert_line = (
+            "- Public Trusted CA selected (`use_public_ca = true`) — no custom `/nSTRUST` cert export required."
+            if auth.get("use_public_ca")
+            else f"- Export **SSL Server Standard** public cert as `{auth.get('sap_ca_cert_file') or 'sap_icm_cert.pem'}` (CN/SAN for `SAP_VHOST`: `{auth.get('sap_vhost') or '<CERT_CN>'}`)."
+        )
+        oauth_section = f"""### Path 5 — SAP Basic Auth (Sandbox / PoC Only — Non-Production)
+> **Security Notice**: Designed strictly for rapid **Sandbox (SBX) PoCs** before `/nSOAUTH2` or SAP BTP is provisioned. All runtime queries execute as the single technical user below — upgrade to Option 1–4 for per-user `sy-uname` / `PFCG` enforcement in Production.
+1. **`/nSU01` + `/nPFCG`**:
+   - Create a dedicated read-only Sandbox technical user **`{auth.get('sap_metadata_user') or '<SAP_SBX_USER>'}`** assigned strictly `ACTVT = 03` (Display) on the OData services in Section 1.
+   - Verify `/nSICF` active on each `/sap/opu/odata/...` path (no `/nSOAUTH2` setup needed for SBX PoC).
+2. **`/nSTRUST`**:
+   {cert_line}
+3. **Google Secret Manager (Zero Plaintext in Git/Chat)**:
+   - Store the SBX technical user's password strictly in Secret Manager secret: **`{auth.get('sap_metadata_password_gsm_secret') or 'sap-sbx-basic-password'}`**"""
     else:
         oauth_section = f"""### Path 4 — Federated SAP Joule (`Open A2A`)
 1. **SAP Joule A2A Agent Card**:
@@ -304,13 +321,18 @@ def render_cloud_platform_handoff(params: dict[str, Any], target_dir_name: str) 
     runtime_sa_name = f"{sanitize_slug(cr_svc, 'sap-mcp')[:24]}-sa"
     runtime_sa = f"{runtime_sa_name}@{proj}.iam.gserviceaccount.com"
 
-    required_secrets = [
-        ("OAuth 2.0 Client Secret (SAP SOAUTH2 or BTP XSUAA)", auth.get("oauth_client_secret_gsm_name") or "sap-oauth-client-secret"),
-    ]
-    if opt in ("nobtp", "btp_pp"):
+    required_secrets: list[tuple[str, str]] = []
+    if opt != "basic_sbx":
         required_secrets.append(
-            ("SAP Startup $metadata Technical User Password", auth.get("sap_metadata_password_gsm_secret") or "sap-metadata-password")
+            ("OAuth 2.0 Client Secret (SAP SOAUTH2 or BTP XSUAA)", auth.get("oauth_client_secret_gsm_name") or "sap-oauth-client-secret")
         )
+    if opt in BYO_MCP_OPTIONS:
+        lbl = (
+            "SAP Sandbox PoC Technical User Password (Basic Auth — Non-Prod)"
+            if opt == "basic_sbx"
+            else "SAP Startup $metadata Technical User Password"
+        )
+        required_secrets.append((lbl, auth.get("sap_metadata_password_gsm_secret") or "sap-metadata-password"))
     if opt == "btp_pp":
         required_secrets.append(
             ("SAP BTP Destination Service Client Secret", auth.get("btp_dest_client_secret_gsm_name") or "sap-btp-dest-secret")
@@ -325,6 +347,7 @@ def render_cloud_platform_handoff(params: dict[str, Any], target_dir_name: str) 
 
     net_note = {
         "nobtp": f"- **Direct Private VPC Connectivity**: Ensure Cloud Run Direct VPC Egress on VPC `{vpc}` (region `{region}`) can reach `{auth.get('sap_base_url') or 'https://<SAP_HOST>:<PORT>'}` over VPC peering, Cloud Interconnect, or Cloud VPN. No public SAP OData exposure required.\n- **Browser OAuth Edge**: Ensure `{auth.get('oauth_authorize_url') or '<OAUTH_AUTHORIZE_URL>'}` is reachable from business-user browsers via your corporate Load Balancer / Cloud Armor / Web Dispatcher.",
+        "basic_sbx": f"- **Sandbox Connectivity (SBX / PoC Only)**: Cloud Run reaches `{auth.get('sap_base_url') or 'https://<SAP_SBX_HOST>:<PORT>'}` over Direct VPC Egress (`{vpc}` if private IP) or HTTPS without requiring a browser OAuth edge or SAP BTP.\n- **Zero Plaintext Passwords**: Basic Auth credentials stay strictly inside Google Secret Manager (`{auth.get('sap_metadata_password_gsm_secret') or 'sap-metadata-password'}`) and private Cloud Run remains `--no-allow-unauthenticated`.",
         "btp_pp": "- **SAP Cloud Connector & BTP**: Cloud Run reaches SAP BTP Destination Service over HTTPS (`--no-allow-unauthenticated`), which propagates user identity through SAP Cloud Connector to on-prem SAP without requiring direct GCP-to-SAP VPC peering.",
         "sap_mcp_btp": "- **Managed SAP BTP MCP Gateway**: Skips Cloud Run entirely; Vertex AI Agent Engine connects directly to your BTP StreamableHTTP MCP endpoint(s) with delegated user OAuth.",
         "joule_a2a": "- **Federated SAP Joule A2A**: Skips Cloud Run & Vertex AI Agent Engine; Discovery Engine connects directly to your SAP Joule Agent Card (`/.well-known/agent.json`).",
@@ -338,7 +361,7 @@ def render_cloud_platform_handoff(params: dict[str, Any], target_dir_name: str) 
         iam_lines.append(
             f"- **Agent Engine Runtime SA (`{agent_sa}`)**: Auto-created by `--stage bootstrap` with least-privilege roles: `roles/aiplatform.user`, `roles/aiplatform.sessionUser`, `roles/aiplatform.memoryUser`, `roles/logging.logWriter`, `roles/monitoring.metricWriter`, `roles/cloudtrace.agent`, plus `roles/storage.objectViewer` on `{staging_bucket}`."
         )
-    if opt in ("nobtp", "btp_pp"):
+    if opt in BYO_MCP_OPTIONS:
         iam_lines.append(
             f"- **Cloud Run Runtime SA (`{runtime_sa}`)**: Auto-created by `--stage bootstrap` with `roles/secretmanager.secretAccessor` scoped strictly to the mounted secrets (zero `allUsers` exposure; `roles/run.invoker` granted strictly to `{agent_sa if fd_pattern == 'adk_agent_engine' else 'Discovery Engine Service Agent'}`)."
         )
@@ -493,9 +516,11 @@ def render_deploy_commands(params: dict[str, Any], target_dir_name: str) -> str:
     runtime_sa = f"{runtime_sa_name}@{proj}.iam.gserviceaccount.com"
     agent_sa_short = agent_sa.split("@", 1)[0] if "@" in agent_sa else "agent-engine-sa"
 
-    required_secrets = [auth.get("oauth_client_secret_gsm_name") or "sap-oauth-client-secret"]
+    required_secrets: list[str] = []
     mounted_secrets: list[str] = []
-    if opt in ("nobtp", "btp_pp"):
+    if opt != "basic_sbx":
+        required_secrets.append(auth.get("oauth_client_secret_gsm_name") or "sap-oauth-client-secret")
+    if opt in BYO_MCP_OPTIONS:
         meta_sec = auth.get("sap_metadata_password_gsm_secret") or "sap-metadata-password"
         required_secrets.append(meta_sec)
         mounted_secrets.append(meta_sec)
@@ -514,7 +539,7 @@ def render_deploy_commands(params: dict[str, Any], target_dir_name: str) -> str:
         "discoveryengine.googleapis.com",
         "secretmanager.googleapis.com",
     ]
-    if opt in ("nobtp", "btp_pp"):
+    if opt in BYO_MCP_OPTIONS:
         apis_to_enable.extend([
             "run.googleapis.com",
             "cloudbuild.googleapis.com",
@@ -523,7 +548,7 @@ def render_deploy_commands(params: dict[str, Any], target_dir_name: str) -> str:
             "logging.googleapis.com",
             "monitoring.googleapis.com",
         ])
-    if opt == "nobtp":
+    if opt == "nobtp" or (opt == "basic_sbx" and vpc and vpc != "<VPC_NETWORK>"):
         apis_to_enable.append("compute.googleapis.com")
     if fd_pattern == "adk_agent_engine":
         apis_to_enable.extend(["aiplatform.googleapis.com", "storage.googleapis.com"])
@@ -635,7 +660,7 @@ def render_deploy_commands(params: dict[str, Any], target_dir_name: str) -> str:
             '    --role="roles/storage.objectViewer" --quiet >/dev/null || true',
         ])
 
-    if opt in ("nobtp", "btp_pp"):
+    if opt in BYO_MCP_OPTIONS:
         lines.extend([
             "",
             f'  export RUNTIME_SA="{runtime_sa}"',
@@ -665,7 +690,7 @@ def render_deploy_commands(params: dict[str, Any], target_dir_name: str) -> str:
         "",
     ])
 
-    if opt in ("nobtp", "btp_pp"):
+    if opt in BYO_MCP_OPTIONS:
         env_pairs = [
             f"AUTH_MODE={opt}",
             f"AUTONOMY_MODE={autonomy_mode}",
@@ -681,6 +706,8 @@ def render_deploy_commands(params: dict[str, Any], target_dir_name: str) -> str:
             env_pairs.append(f"SAP_VHOST={auth['sap_vhost']}")
         if auth.get("sap_metadata_user"):
             env_pairs.append(f"SAP_METADATA_USER={auth['sap_metadata_user']}")
+            if opt == "basic_sbx":
+                env_pairs.append(f"SAP_BASIC_USER={auth['sap_metadata_user']}")
         if perms_map:
             env_pairs.append(f"SERVICE_PERMISSIONS_MAP={perms_map}")
         if opt == "btp_pp":
@@ -691,9 +718,10 @@ def render_deploy_commands(params: dict[str, Any], target_dir_name: str) -> str:
                 f"BTP_DEST_CLIENT_ID={auth.get('btp_dest_client_id') or '<BTP_DEST_CLIENT_ID>'}",
             ])
 
-        secret_pairs = [
-            f"SAP_METADATA_PASSWORD={auth.get('sap_metadata_password_gsm_secret') or 'sap-metadata-password'}:latest",
-        ]
+        meta_secret_name = auth.get("sap_metadata_password_gsm_secret") or "sap-metadata-password"
+        secret_pairs = [f"SAP_METADATA_PASSWORD={meta_secret_name}:latest"]
+        if opt == "basic_sbx":
+            secret_pairs.append(f"SAP_BASIC_PASSWORD={meta_secret_name}:latest")
         if opt == "btp_pp":
             secret_pairs.append(
                 f"BTP_DEST_CLIENT_SECRET={auth.get('btp_dest_client_secret_gsm_name') or 'sap-btp-dest-secret'}:latest"
@@ -715,7 +743,7 @@ def render_deploy_commands(params: dict[str, Any], target_dir_name: str) -> str:
             f'    --set-env-vars={shlex.quote(env_arg)} \\',
             f'    --set-secrets={shlex.quote(sec_arg)} \\',
         ]
-        if opt == "nobtp":
+        if opt == "nobtp" or (opt == "basic_sbx" and vpc and vpc != "<VPC_NETWORK>"):
             deploy_cmd.append(f'    --network="{vpc}" \\')
             if subnet:
                 deploy_cmd.append(f'    --subnet="{subnet}" \\')
@@ -781,7 +809,7 @@ def render_deploy_commands(params: dict[str, Any], target_dir_name: str) -> str:
         "# ==============================================================================",
         'if run_stage "agent"; then',
     ])
-    if opt in ("nobtp", "btp_pp"):
+    if opt in BYO_MCP_OPTIONS:
         lines.extend([
             f'  if CLOUD_RUN_URL="$(gcloud run services describe "{cr_svc}" --project="${{PROJECT_ID}}" --region="${{REGION}}" --format="value(status.url)" 2>/dev/null)" && [[ -n "${{CLOUD_RUN_URL}}" ]]; then',
             '    export CLOUD_RUN_URL',
@@ -796,7 +824,7 @@ def render_deploy_commands(params: dict[str, Any], target_dir_name: str) -> str:
         '    --ge-location "${GE_LOCATION}" \\',
         '    --engine-id "${ENGINE_ID}" \\',
     ]
-    if opt in ("nobtp", "btp_pp"):
+    if opt in BYO_MCP_OPTIONS:
         preflight_cmd.append(f'    --mcp-service "{cr_svc}" \\')
         if fd_pattern == "adk_agent_engine":
             preflight_cmd.append('    --agent-sa "${AGENT_ENGINE_SA}"')
@@ -855,6 +883,92 @@ def render_deploy_commands(params: dict[str, Any], target_dir_name: str) -> str:
     return "\n".join(lines)
 
 
+def render_teardown_commands(params: dict[str, Any], target_dir_name: str) -> str:
+    opt = params.get("integration_option", "nobtp")
+    gcp = params.get("gcp") or {}
+    proj = gcp.get("project_id") or "<PROJECT_ID>"
+    region = gcp.get("region") or "us-central1"
+    ge_loc = gcp.get("ge_location") or "global"
+    engine_id = gcp.get("gemini_enterprise_engine_id") or "<GE_ENGINE_ID>"
+    auth_id = gcp.get("ge_authorization_id") or "sap-enterprise-oauth"
+    cr_svc = gcp.get("cloud_run_service") or sanitize_slug(target_dir_name.replace("-sandbox", ""), "sap-odata-mcp")
+    display_name = gcp.get("agent_display_name") or "SAP Enterprise Specialist"
+    fd_pattern = "joule_a2a" if opt == "joule_a2a" else (gcp.get("frontdoor_pattern") or "adk_agent_engine")
+
+    lines = [
+        "#!/usr/bin/env bash",
+        "set -euo pipefail",
+        "",
+        f"# Safe Rollback / Teardown Script for {target_dir_name} ({opt})",
+        "# Preserves Secret Manager secrets, BigQuery audit logs, GCS staging buckets & shared SAs.",
+        "# Usage: bash teardown_commands.sh --confirm",
+        "",
+        'if [[ "${1:-}" != "--confirm" ]]; then',
+        '  echo "⚠️  Dry-check only. Pass --confirm to delete this sandbox\'s Gemini Enterprise agent, Reasoning Engine, and Cloud Run service:"',
+        f'  echo "    • Gemini Enterprise Agent : {display_name} (engine={engine_id})"',
+        f'  echo "    • Vertex AI Reasoning Eng : (from frontdoor_config.json reasoning_engine_id)"' if fd_pattern == "adk_agent_engine" else '  echo "    • Vertex AI Reasoning Eng : N/A"',
+        f'  echo "    • Cloud Run BYO-MCP       : {cr_svc} ({region})"' if opt in BYO_MCP_OPTIONS else '  echo "    • Cloud Run BYO-MCP       : N/A"',
+        '  echo "  Re-run with: bash teardown_commands.sh --confirm"',
+        '  exit 0',
+        'fi',
+        "",
+        f'export PROJECT_ID="{proj}"',
+        f'export REGION="{region}"',
+        f'export GE_LOCATION="{ge_loc}"',
+        f'export ENGINE_ID="{engine_id}"',
+        f'export AGENT_DISPLAY_NAME={shlex.quote(display_name)}',
+        'export TOKEN="$(gcloud auth print-access-token)"',
+        'export PROJECT_NUMBER="$(gcloud projects describe "${PROJECT_ID}" --format="value(projectNumber)")"',
+        'DE_HOST="https://discoveryengine.googleapis.com"',
+        '[[ "${GE_LOCATION}" != "global" ]] && DE_HOST="https://${GE_LOCATION}-discoveryengine.googleapis.com"',
+        "",
+        'echo "🗑️  [1/3] Removing Gemini Enterprise agent (${AGENT_DISPLAY_NAME}) if present..."',
+        'AGENTS_URL="${DE_HOST}/v1alpha/projects/${PROJECT_NUMBER}/locations/${GE_LOCATION}/collections/default_collection/engines/${ENGINE_ID}/assistants/default_assistant/agents"',
+        'python3 - <<\'PY\'',
+        'import json, os, urllib.request',
+        'tok, proj, target_name = os.environ["TOKEN"], os.environ["PROJECT_ID"], os.environ["AGENT_DISPLAY_NAME"]',
+        'hdrs = {"Authorization": f"Bearer {tok}", "X-Goog-User-Project": proj}',
+        'req = urllib.request.Request(os.environ["AGENTS_URL"], headers=hdrs)',
+        'with urllib.request.urlopen(req, timeout=20) as r:',
+        '    agents = json.loads(r.read().decode()).get("agents", [])',
+        'for ag in agents:',
+        '    if ag.get("displayName") == target_name:',
+        '        del_url = f"{os.environ[\'DE_HOST\']}/v1alpha/{ag[\'name\']}"',
+        '        urllib.request.urlopen(urllib.request.Request(del_url, headers=hdrs, method="DELETE"), timeout=20)',
+        '        print(f"  ✅ Deleted Gemini Enterprise agent: {ag[\'name\']}")',
+        'PY',
+        "",
+    ]
+
+    if opt != "basic_sbx":
+        lines.extend([
+            f'echo "ℹ️  Discovery Engine OAuth Authorization \'{auth_id}\' preserved by default (delete manually if unused)."',
+        ])
+
+    if fd_pattern == "adk_agent_engine":
+        lines.extend([
+            'RE_ID="$(python3 -c \'import json, pathlib; print(json.loads(pathlib.Path("frontdoor_config.json").read_text()).get("reasoning_engine_id", ""))\' 2>/dev/null || true)"',
+            'if [[ -n "${RE_ID}" ]]; then',
+            '  echo "🗑️  [2/3] Deleting Vertex AI Reasoning Engine ${RE_ID}..."',
+            '  curl -fsS -X DELETE -H "Authorization: Bearer ${TOKEN}" -H "X-Goog-User-Project: ${PROJECT_ID}" \\',
+            '    "https://${REGION}-aiplatform.googleapis.com/v1beta1/projects/${PROJECT_NUMBER}/locations/${REGION}/reasoningEngines/${RE_ID}?force=true" >/dev/null || true',
+            '  echo "  ✅ Requested deletion of Reasoning Engine ${RE_ID}."',
+            'fi',
+            "",
+        ])
+
+    if opt in BYO_MCP_OPTIONS:
+        lines.extend([
+            f'echo "🗑️  [3/3] Deleting Cloud Run service {cr_svc}..."',
+            f'gcloud run services delete "{cr_svc}" --region="${{REGION}}" --project="${{PROJECT_ID}}" --quiet || true',
+            "",
+        ])
+
+    lines.append('echo "✅ Teardown complete (BigQuery audit logs & Secret Manager secrets preserved)."')
+    lines.append("")
+    return "\n".join(lines)
+
+
 def build_tailored_hints(params: dict[str, Any]) -> dict[str, Any]:
     base_hints_path = SKILLS_ROOT / "sap-odata-mcp-go" / "resources" / "sap-hints.json"
     hints = json.loads(base_hints_path.read_text(encoding="utf-8"))
@@ -865,7 +979,13 @@ def build_tailored_hints(params: dict[str, Any]) -> dict[str, Any]:
     return hints
 
 
-def scaffold_from_params(params: dict[str, Any], target_dir: pathlib.Path | None = None) -> dict[str, Any]:
+def scaffold_from_params(
+    params: dict[str, Any],
+    target_dir: pathlib.Path | None = None,
+    *,
+    allow_outside_repo: bool = False,
+    cert_pem_override: str | None = None,
+) -> dict[str, Any]:
     reject_plaintext_secrets(params)
 
     opt = str(params.get("integration_option") or "nobtp").strip().lower()
@@ -883,11 +1003,12 @@ def scaffold_from_params(params: dict[str, Any], target_dir: pathlib.Path | None
         target_dir = target_dir.resolve()
         dir_name = target_dir.name
 
-    # Prevent writing outside the repository root
-    try:
-        target_dir.relative_to(REPO_ROOT)
-    except ValueError as exc:
-        raise ValueError("Target scaffold directory must remain inside the workspace root.") from exc
+    # Prevent writing outside the repository root unless explicitly running ephemeral stateless mode
+    if not allow_outside_repo:
+        try:
+            target_dir.relative_to(REPO_ROOT)
+        except ValueError as exc:
+            raise ValueError("Target scaffold directory must remain inside the workspace root.") from exc
 
     target_dir.mkdir(parents=True, exist_ok=True)
     generated_files: list[str] = []
@@ -910,8 +1031,8 @@ def scaffold_from_params(params: dict[str, Any], target_dir: pathlib.Path | None
     (target_dir / "frontdoor_config.json").write_text(json.dumps(fd_cfg, indent=2) + "\n", encoding="utf-8")
     generated_files.append("frontdoor_config.json")
 
-    # 4. BYO-MCP Cloud Run artifacts (Options 1 & 2)
-    if opt in ("nobtp", "btp_pp"):
+    # 4. BYO-MCP Cloud Run artifacts (Options 1, 2, 5)
+    if opt in BYO_MCP_OPTIONS:
         shutil.copy2(SKILLS_ROOT / "sap-odata-mcp-go" / "resources" / "Dockerfile.odata-mcp", target_dir / "Dockerfile")
         shutil.copy2(SKILLS_ROOT / "sap-odata-mcp-go" / "resources" / "entrypoint.sh", target_dir / "entrypoint.sh")
         shutil.copy2(
@@ -921,19 +1042,23 @@ def scaffold_from_params(params: dict[str, Any], target_dir: pathlib.Path | None
         (target_dir / "requirements.txt").write_text("httpx>=0.27.0,<1.0.0\nstarlette>=0.37.0\nuvicorn>=0.30.0\n", encoding="utf-8")
         (target_dir / "hints.json").write_text(json.dumps(build_tailored_hints(params), indent=2) + "\n", encoding="utf-8")
         (target_dir / ".dockerignore").write_text(
-            ".venv*\n__pycache__/\n*.pyc\n*.tar.gz\nVALIDATION_REPORT.md\n*_HANDOFF.md\ndeploy_commands.sh\ninstall_params.json\n",
+            ".venv*\n__pycache__/\n*.pyc\n*.tar.gz\nVALIDATION_REPORT.md\n*_HANDOFF.md\ndeploy_commands.sh\nteardown_commands.sh\ninstall_params.json\n",
             encoding="utf-8",
         )
         certs_dir = target_dir / "certs"
         certs_dir.mkdir(exist_ok=True)
         use_public_ca = bool((params.get("auth") or {}).get("use_public_ca"))
-        cert_src = None if use_public_ca else resolve_workspace_cert(str((params.get("auth") or {}).get("sap_ca_cert_file") or "sap_icm_cert.pem"))
+        cert_src = None if (use_public_ca or cert_pem_override) else resolve_workspace_cert(str((params.get("auth") or {}).get("sap_ca_cert_file") or "sap_icm_cert.pem"))
         if use_public_ca:
             (certs_dir / "README.txt").write_text(
                 "Configured for Public Trusted CA (use_public_ca=true). Container uses system CA store with strict TLSv1.2 CERT_REQUIRED verification.\n",
                 encoding="utf-8",
             )
             generated_files.append("certs/README.txt")
+        elif cert_pem_override:
+            inspect_public_cert_pem(cert_pem_override)
+            (certs_dir / "sap_icm_cert.crt").write_text(cert_pem_override.strip() + "\n", encoding="utf-8")
+            generated_files.append("certs/sap_icm_cert.crt")
         elif cert_src is not None:
             inspect_public_cert_pem(cert_src.read_text(encoding="utf-8"))
             shutil.copy2(cert_src, certs_dir / "sap_icm_cert.crt")
@@ -946,18 +1071,23 @@ def scaffold_from_params(params: dict[str, Any], target_dir: pathlib.Path | None
             generated_files.append("certs/README.txt")
         generated_files.extend(["Dockerfile", ".dockerignore", "entrypoint.sh", "metering_reverse_proxy.py", "requirements.txt", "hints.json"])
 
-    # 5. ADK Agent Engine files (Options 1, 2, 3 when Pattern B)
+    # 5. ADK Agent Engine files (Options 1, 2, 3, 5 when Pattern B)
     if fd_cfg["frontdoor_pattern"] == "adk_agent_engine":
         adk_dir = SKILLS_ROOT / "sap-gemini-enterprise-frontdoor" / "examples" / "adk_sap_delegated_agent"
         shutil.copy2(adk_dir / "agent.py", target_dir / "agent.py")
         shutil.copy2(adk_dir / "deploy_to_agent_engine.py", target_dir / "deploy_to_agent_engine.py")
         generated_files.extend(["agent.py", "deploy_to_agent_engine.py"])
 
-    # 6. deploy_commands.sh
+    # 6. deploy_commands.sh + teardown_commands.sh
     deploy_sh = target_dir / "deploy_commands.sh"
     deploy_sh.write_text(render_deploy_commands(params, dir_name), encoding="utf-8")
     deploy_sh.chmod(deploy_sh.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP)
     generated_files.append("deploy_commands.sh")
+
+    teardown_sh = target_dir / "teardown_commands.sh"
+    teardown_sh.write_text(render_teardown_commands(params, dir_name), encoding="utf-8")
+    teardown_sh.chmod(teardown_sh.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP)
+    generated_files.append("teardown_commands.sh")
 
     return {
         "target_dir": str(target_dir),
@@ -989,8 +1119,11 @@ def validate_scaffold(target_dir: pathlib.Path, params: dict[str, Any]) -> dict[
             "detail": f"Compiled {len(py_files)} Python module(s) cleanly." if proc.returncode == 0 else (proc.stderr or proc.stdout).strip(),
         })
 
-    # Check 2: Bash syntax on deploy_commands.sh & entrypoint.sh
-    sh_files = [p for p in [target_dir / "deploy_commands.sh", target_dir / "entrypoint.sh"] if p.exists()]
+    # Check 2: Bash syntax on deploy_commands.sh, teardown_commands.sh & entrypoint.sh
+    sh_files = [
+        p for p in [target_dir / "deploy_commands.sh", target_dir / "teardown_commands.sh", target_dir / "entrypoint.sh"]
+        if p.exists()
+    ]
     sh_ok = True
     sh_err = []
     for shf in sh_files:
@@ -1005,7 +1138,7 @@ def validate_scaffold(target_dir: pathlib.Path, params: dict[str, Any]) -> dict[
     })
 
     # Check 3: BYO-MCP Static Security + Autonomy Modes + Zero-JWT-Leak ASGI smoke tests
-    if opt in ("nobtp", "btp_pp"):
+    if opt in BYO_MCP_OPTIONS:
         env = os.environ.copy()
         first_slug = re.sub(r"[^a-zA-Z0-9_]", "_", str(apis[0].get("slug") or "odata")) if apis else "odata"
         env["UPSTREAM_MCP_ROUTES"] = f"{first_slug}=http://127.0.0.1:3001/mcp"
