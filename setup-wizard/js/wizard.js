@@ -35,6 +35,23 @@ function cloneUseCaseApis(uc) {
   }));
 }
 
+let ephemeralByokKey = '';
+
+const DISCOVERY_EXAMPLE_PROMPTS = [
+  {
+    label: 'AR Credit Holds & Overdue DSO',
+    text: 'Triage customer credit blocks on sales orders, overdue AR invoices, customer billing disputes, and open credit memo requests across company codes.'
+  },
+  {
+    label: 'Subcontracting PO Shortages',
+    text: 'Identify contract manufacturer subcontracting purchase orders at risk from BOM component shortages and special stock O gaps across plants.'
+  },
+  {
+    label: 'Inbound ASN & Cycle Counts',
+    text: 'Track late supplier inbound deliveries (ASNs), receiving dock goods receipts, and physical inventory cycle count variances by plant.'
+  }
+];
+
 function createInitialState() {
   const defaultUc = INDUSTRY_USE_CASES[0];
   return {
@@ -43,6 +60,11 @@ function createInitialState() {
     useCaseId: defaultUc.id,
     customUseCaseName: defaultUc.name,
     customIndustry: defaultUc.industry,
+    customProblemDesc: '',
+    isDiscoveringApis: false,
+    discoveryResult: null,
+    discoveryError: '',
+    importDiscoveryJsonText: '',
     sapEdition: 'SAP S/4HANA',
     apis: cloneUseCaseApis(defaultUc),
     allApisEnabled: false,
@@ -130,7 +152,15 @@ let state = createInitialState();
 
 function saveDraftToLocal() {
   try {
-    const toSave = { ...state, lastRunResult: null, isRunningAction: false, isBuildingBundle: false, uploadedCertPem: '' };
+    const toSave = {
+      ...state,
+      lastRunResult: null,
+      isRunningAction: false,
+      isBuildingBundle: false,
+      isDiscoveringApis: false,
+      discoveryError: '',
+      uploadedCertPem: ''
+    };
     if (SECRET_LEAK_RE.test(JSON.stringify(toSave))) return;
     localStorage.setItem(DRAFT_STORAGE_KEY, JSON.stringify(toSave));
   } catch {
@@ -156,6 +186,8 @@ function loadDraftFromLocal() {
       lastRunResult: null,
       isRunningAction: false,
       isBuildingBundle: false,
+      isDiscoveringApis: false,
+      discoveryError: '',
       uploadedCertPem: ''
     };
   } catch {
@@ -337,15 +369,24 @@ function buildInstallParams() {
     verbs: state.autonomy.mode === 'read_only' ? ['read'] : a.verbs
   }));
 
+  const disc = state.useCaseId === 'custom_sap_usecase' ? state.discoveryResult : null;
+  const effectiveUseCaseId =
+    state.useCaseId === 'custom_sap_usecase' && disc && disc.suggested_slug
+      ? disc.suggested_slug
+      : state.useCaseId;
+
   return {
     schema_version: '1.0',
     use_case: {
-      id: state.useCaseId,
+      id: effectiveUseCaseId,
       industry: state.customIndustry || uc.industry,
       name: state.customUseCaseName || uc.name,
       sap_edition: state.sapEdition,
-      ecc_equivalent: uc.ecc_equivalent,
-      customizing_notes: uc.customizing_notes,
+      ecc_equivalent: (disc && disc.ecc_equivalent) || uc.ecc_equivalent,
+      customizing_notes:
+        disc && Array.isArray(disc.customizing_notes) && disc.customizing_notes.length
+          ? disc.customizing_notes
+          : uc.customizing_notes,
       future_plugins: uc.future_plugins
     },
     apis: selectedApis,
@@ -770,26 +811,127 @@ function renderStep1() {
           <input type="checkbox" data-toggle-api="${idx}" ${a.selected ? 'checked' : ''} style="width:16px;height:16px;accent-color:var(--md-sys-color-primary);cursor:pointer">
         </td>
         <td><strong><code>${esc(a.slug)}</code></strong></td>
-        <td><code>${esc(a.service_name)}</code><div class="field-hint">${esc(a.entities || '')}</div></td>
+        <td>
+          <code>${esc(a.service_name)}</code>
+          <div class="field-hint">${esc(a.entities || '')}</div>
+          ${a.reason ? `<div class="api-reason">↳ ${esc(a.reason)}</div>` : ''}
+        </td>
         <td><code>${esc(a.odata_path)}</code></td>
         <td><code>${esc(a.oauth_scope)}</code></td>
         <td>
-          ${
-            a.isCustom
-              ? `<button type="button" class="btn btn-outlined btn-sm" data-remove-api="${idx}">Remove</button>`
-              : `<span class="pill-tag">Catalog</span>`
-          }
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+            ${
+              a.discovered
+                ? `<span class="pill-tag green">Skill 0</span><button type="button" class="btn btn-outlined btn-sm" data-remove-api="${idx}">Remove</button>`
+                : a.isCustom
+                ? `<button type="button" class="btn btn-outlined btn-sm" data-remove-api="${idx}">Remove</button>`
+                : `<span class="pill-tag">Catalog</span>`
+            }
+          </div>
         </td>
       </tr>`
     )
     .join('');
+
+  const disc = state.useCaseId === 'custom_sap_usecase' ? state.discoveryResult : null;
+  const sourceLabels = {
+    offline_skill_catalog: 'sap-usecase-api-advisor (Offline Skill Catalog · $0 / 0 IAM)',
+    cloud_shell_vertex_ai: 'sap-usecase-api-advisor (Imported from Your Cloud Shell Vertex AI)',
+    byok_gemini_skill: 'sap-usecase-api-advisor (Ephemeral BYO Gemini Key)'
+  };
+  const customDiscoveryHtml =
+    state.useCaseId === 'custom_sap_usecase'
+      ? `<div class="discovery-panel">
+           <div class="discovery-header">
+             <div class="discovery-title">
+               <span class="material-symbols-outlined">auto_awesome</span>
+               Skill 0 Auto-Discovery (<code>sap-usecase-api-advisor</code>)
+             </div>
+             <span class="pill-tag green">0 Server IAM · $0 Cost</span>
+           </div>
+           <div class="field">
+             <label for="input-custom-uc-desc">Describe Your SAP Business Problem (Plain English, T-Codes, or Modules)</label>
+             <textarea id="input-custom-uc-desc" rows="3" placeholder="e.g. Triage customer credit holds on sales orders, overdue AR invoices, and blocked billing documents across company codes...">${esc(state.customProblemDesc)}</textarea>
+           </div>
+           <div class="prompt-chips">
+             <span class="field-hint" style="margin-right:2px">Try example:</span>
+             ${DISCOVERY_EXAMPLE_PROMPTS.map(
+               (ex, i) => `<button type="button" class="prompt-chip" data-example-prompt="${i}">${esc(ex.label)}</button>`
+             ).join('')}
+           </div>
+           <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+             <button type="button" id="btn-discover-apis-offline" class="btn btn-primary btn-sm" ${state.isDiscoveringApis ? 'disabled' : ''}>
+               <span class="material-symbols-outlined" style="font-size:17px">auto_awesome</span>
+               ${state.isDiscoveringApis ? 'Discovering SAP APIs…' : 'Discover SAP APIs Automatically'}
+             </button>
+             <span class="field-hint">Auto-fills the SAP OData table below, <code>ZAPI_*</code> scopes, <code>PFCG</code> objects &amp; <code>SAP_BASIS_HANDOFF.md</code>.</span>
+           </div>
+           ${
+             state.discoveryError
+               ? `<div class="info-banner red"><span class="material-symbols-outlined">error</span><div>${esc(state.discoveryError)}</div></div>`
+               : ''
+           }
+           ${
+             disc
+               ? `<div class="info-banner ${disc.low_confidence ? 'amber' : 'green'}">
+                    <span class="material-symbols-outlined">${disc.low_confidence ? 'info' : 'verified'}</span>
+                    <div>
+                      <strong>Populated ${disc.count} SAP OData APIs</strong> via <code>${esc(sourceLabels[disc.source] || disc.source)}</code>
+                      ${disc.matched_domains && disc.matched_domains.length ? ` · Modules: <strong>${esc(disc.matched_domains.join(', '))}</strong>` : ''}
+                      <div class="field-hint" style="margin-top:3px">Review, uncheck, or add custom <code>Z*</code> services in the table right below.</div>
+                    </div>
+                  </div>`
+               : ''
+           }
+           <details class="doc-drawer" style="margin-top:2px">
+             <summary>
+               <span class="material-symbols-outlined">psychology</span>
+               <span>Deep AI Discovery (Optional — Niche SAP Modules Using Your Own Credentials)</span>
+               <span class="doc-badge">Zero Server Liability</span>
+             </summary>
+             <div style="padding:10px 14px 14px">
+               <div class="field-hint">Because this public Setup Studio runs on a <strong>0-privilege Service Account</strong>, server-side LLM billing is disabled. For niche SAP modules (e.g. Treasury, IS-U, EWM, or custom ABAP), run Skill 0 with <strong>your own</strong> credentials:</div>
+               <div class="discovery-subgrid">
+                 <div class="discovery-subcard">
+                   <div style="font-weight:700;font-size:12.5px">Option A — Run in Your Cloud Shell (Vertex AI)</div>
+                   <div class="field-hint">Executes <code>gemini-2.5-flash</code> inside your own GCP project using your <code>gcloud</code> token, then paste the JSON output here:</div>
+                   <div style="display:flex;gap:8px;flex-wrap:wrap">
+                     <button type="button" id="btn-copy-cloudshell-discover" class="btn btn-outlined btn-sm">
+                       <span class="material-symbols-outlined" style="font-size:15px">content_copy</span>Copy Cloud Shell Command
+                     </button>
+                   </div>
+                   <textarea id="input-import-discovery-json" rows="3" class="mono" placeholder='Paste JSON output from Cloud Shell here ({"apis": [...]})'>${esc(state.importDiscoveryJsonText)}</textarea>
+                   <button type="button" id="btn-import-discovery-json" class="btn btn-tonal btn-sm" ${state.isDiscoveringApis ? 'disabled' : ''}>
+                     <span class="material-symbols-outlined" style="font-size:15px">download_done</span>Apply Cloud Shell JSON to Table
+                   </button>
+                 </div>
+                 <div class="discovery-subcard">
+                   <div style="font-weight:700;font-size:12.5px">Option B — Ephemeral BYO Gemini API Key</div>
+                   <div class="field-hint">Key stays strictly in browser RAM for this request only — never saved to <code>localStorage</code>, disk, or server logs.</div>
+                   <div class="field">
+                     <label for="input-byok-gemini-key">Your Gemini API Key (Google AI Studio)</label>
+                     <input type="password" id="input-byok-gemini-key" class="mono" autocomplete="off" placeholder="AIza..." value="${esc(ephemeralByokKey)}">
+                   </div>
+                   <button type="button" id="btn-discover-apis-byok" class="btn btn-outlined btn-sm" ${state.isDiscoveringApis ? 'disabled' : ''}>
+                     <span class="material-symbols-outlined" style="font-size:15px">key</span>Discover with My Gemini Key
+                   </button>
+                 </div>
+               </div>
+             </div>
+           </details>
+           <div class="grid-2" style="margin-top:4px">
+             <div class="field"><label>Custom Use-Case Name</label><input type="text" id="input-custom-uc-name" value="${esc(state.customUseCaseName)}"></div>
+             <div class="field"><label>Industry / Domain</label><input type="text" id="input-custom-uc-industry" value="${esc(state.customIndustry)}"></div>
+           </div>
+         </div>`
+      : '';
 
   return `
     <div class="hero-header">
       <div>
         <div class="hero-kicker">Step 1 of 5 · Skill 0 (sap-usecase-api-advisor)</div>
         <h2 class="hero-title">Define Your Business Use Case &amp; Recommended SAP APIs</h2>
-        <p class="hero-desc">Choose an industry blueprint (or define a custom Z* SAP use case). We map it to exact SAP S/4HANA or ECC OData services and generate your SAP Basis Handoff Checklist immediately.</p>
+        <p class="hero-desc">Choose an industry blueprint—or pick <strong>Custom SAP Use Case</strong> to auto-discover SAP S/4HANA or ECC OData APIs from a plain-English problem description.</p>
       </div>
       <div class="segmented-group" role="group" aria-label="SAP Edition">
         <button type="button" class="segmented-btn ${state.sapEdition === 'SAP S/4HANA' ? 'active' : ''}" data-edition="SAP S/4HANA">SAP S/4HANA</button>
@@ -805,19 +947,12 @@ function renderStep1() {
         <span class="pill-tag green">SAP Core · Modular Plug-In Ready</span>
       </div>
       <div class="grid-2">${cards}</div>
-      ${
-        state.useCaseId === 'custom_sap_usecase'
-          ? `<div class="grid-2" style="margin-top:4px">
-               <div class="field"><label>Custom Use-Case Name</label><input type="text" id="input-custom-uc-name" value="${esc(state.customUseCaseName)}"></div>
-               <div class="field"><label>Industry / Domain</label><input type="text" id="input-custom-uc-industry" value="${esc(state.customIndustry)}"></div>
-             </div>`
-          : ''
-      }
+      ${customDiscoveryHtml}
       ${
         state.sapEdition === 'SAP ECC 6.0'
           ? `<div class="info-banner amber">
                <span class="material-symbols-outlined">info</span>
-               <div><strong>SAP ECC 6.0 Guidance:</strong> ${esc(uc.ecc_equivalent)}</div>
+               <div><strong>SAP ECC 6.0 Guidance:</strong> ${esc((disc && disc.ecc_equivalent) || uc.ecc_equivalent)}</div>
              </div>`
           : ''
       }
@@ -2246,6 +2381,8 @@ function attachStageEvents() {
       state.useCaseId = uc.id;
       state.customUseCaseName = uc.name;
       state.customIndustry = uc.industry;
+      state.discoveryResult = null;
+      state.discoveryError = '';
       state.apis = cloneUseCaseApis(uc);
       state.allApisEnabled = false;
       const slug = uc.id.replace(/_/g, '-');
@@ -2257,10 +2394,153 @@ function attachStageEvents() {
     });
   });
 
+  const applyDiscoveredResult = (res) => {
+    state.apis = (res.apis || []).map((a) => ({
+      slug: a.slug,
+      service_name: a.service_name,
+      odata_path: a.odata_path,
+      oauth_scope: a.oauth_scope,
+      pfcg_objects: a.pfcg_objects || 'S_SERVICE, S_SCOPE',
+      entities: a.entities || 'Standard OData Entity Sets',
+      reason: a.reason || '',
+      selected: true,
+      enabled_in_sap: false,
+      verbs: ['read'],
+      isCustom: false,
+      discovered: true
+    }));
+    if (res.suggested_name) state.customUseCaseName = res.suggested_name;
+    if (res.suggested_industry) state.customIndustry = res.suggested_industry;
+    const rawSlug = (res.suggested_slug || 'custom_sap').replace(/_/g, '-').slice(0, 28);
+    const envSuffix = state.gcp.environment && state.gcp.environment !== 'dev' ? `-${state.gcp.environment}` : '';
+    state.gcp.cloud_run_service = `sap-${rawSlug}${envSuffix}-mcp`;
+    state.gcp.agent_display_name = `SAP ${(res.suggested_name || 'Custom').split('&')[0].trim().slice(0, 42)} Specialist`;
+    state.gcp.ge_authorization_id = `sap-${rawSlug.slice(0, 24)}-oauth`;
+    state.allApisEnabled = false;
+    state.auth.oauth_scopes_override = '';
+    state.lastRunResult = null;
+    state.discoveryError = '';
+    state.discoveryResult = {
+      source: res.source || 'offline_skill_catalog',
+      low_confidence: Boolean(res.low_confidence),
+      matched_domains: res.matched_domains || [],
+      customizing_notes: res.customizing_notes || [],
+      ecc_equivalent: res.ecc_equivalent || '',
+      suggested_slug: res.suggested_slug || 'custom_sap',
+      cloud_shell_discovery_command: res.cloud_shell_discovery_command || '',
+      count: state.apis.length
+    };
+    showToast(`Discovered ${state.apis.length} SAP OData APIs via sap-usecase-api-advisor`);
+    render();
+  };
+
+  const runApiDiscovery = async (mode) => {
+    if (mode === 'offline' || mode === 'byok') {
+      if (!(state.customProblemDesc || '').trim() && !(state.customUseCaseName || '').trim()) {
+        state.discoveryError = 'Describe your SAP business problem first (or click one of the example chips above).';
+        render();
+        return;
+      }
+    }
+    if (mode === 'byok' && !ephemeralByokKey.trim()) {
+      state.discoveryError = 'Enter your ephemeral Gemini API key in Option B, or use Offline Catalog Discovery above.';
+      render();
+      return;
+    }
+    if (mode === 'import_json' && !(state.importDiscoveryJsonText || '').trim()) {
+      state.discoveryError = 'Paste the JSON output from Cloud Shell first.';
+      render();
+      return;
+    }
+    state.isDiscoveringApis = true;
+    state.discoveryError = '';
+    render();
+    try {
+      const payload = {
+        mode,
+        description: state.customProblemDesc || state.customUseCaseName || '',
+        sap_edition: state.sapEdition,
+        industry: state.customIndustry === 'Custom' ? '' : state.customIndustry,
+        use_case_name: state.customUseCaseName === 'Custom SAP Use Case (Standard or Z* APIs)' ? '' : state.customUseCaseName
+      };
+      if (mode === 'byok') payload.byok_api_key = ephemeralByokKey.trim();
+      if (mode === 'import_json') payload.payload = state.importDiscoveryJsonText.trim();
+      const resp = await fetch('/api/discover-apis', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      const data = await resp.json();
+      if (!resp.ok || !data.ok) {
+        throw new Error(data.error || `Discovery failed (HTTP ${resp.status})`);
+      }
+      state.isDiscoveringApis = false;
+      applyDiscoveredResult(data);
+    } catch (err) {
+      state.isDiscoveringApis = false;
+      state.discoveryError = err.message || 'API discovery failed.';
+      render();
+    }
+  };
+
+  const customDesc = document.getElementById('input-custom-uc-desc');
+  if (customDesc) customDesc.addEventListener('input', (e) => { state.customProblemDesc = e.target.value; });
   const customName = document.getElementById('input-custom-uc-name');
   if (customName) customName.addEventListener('input', (e) => { state.customUseCaseName = e.target.value; });
   const customInd = document.getElementById('input-custom-uc-industry');
   if (customInd) customInd.addEventListener('input', (e) => { state.customIndustry = e.target.value; });
+  const importJsonEl = document.getElementById('input-import-discovery-json');
+  if (importJsonEl) importJsonEl.addEventListener('input', (e) => { state.importDiscoveryJsonText = e.target.value; });
+  const byokEl = document.getElementById('input-byok-gemini-key');
+  if (byokEl) byokEl.addEventListener('input', (e) => { ephemeralByokKey = e.target.value; });
+
+  stage.querySelectorAll('[data-example-prompt]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const ex = DISCOVERY_EXAMPLE_PROMPTS[Number(btn.dataset.examplePrompt)];
+      if (!ex) return;
+      state.customProblemDesc = ex.text;
+      state.customUseCaseName = ex.label;
+      state.customIndustry = 'Custom';
+      runApiDiscovery('offline');
+    });
+  });
+
+  const btnDiscOffline = document.getElementById('btn-discover-apis-offline');
+  if (btnDiscOffline) btnDiscOffline.addEventListener('click', () => runApiDiscovery('offline'));
+
+  const btnDiscByok = document.getElementById('btn-discover-apis-byok');
+  if (btnDiscByok) btnDiscByok.addEventListener('click', () => runApiDiscovery('byok'));
+
+  const btnImportJson = document.getElementById('btn-import-discovery-json');
+  if (btnImportJson) btnImportJson.addEventListener('click', () => runApiDiscovery('import_json'));
+
+  const btnCopyCs = document.getElementById('btn-copy-cloudshell-discover');
+  if (btnCopyCs) {
+    btnCopyCs.addEventListener('click', async () => {
+      let cmd = state.discoveryResult && state.discoveryResult.cloud_shell_discovery_command;
+      if (!cmd) {
+        const desc = (state.customProblemDesc || state.customUseCaseName || 'Custom SAP business scenario').replace(/'/g, "'\"'\"'");
+        cmd =
+          '# Runs in YOUR Cloud Shell using YOUR Vertex AI credentials (0 server liability)\n' +
+          'export PROJECT_ID="$(gcloud config get-value project)"\n' +
+          `export SAP_EDITION='${state.sapEdition}'\n` +
+          `export USE_CASE_DESC='${desc}'\n` +
+          "python3 - <<'PY'\n" +
+          "import json, os, subprocess, urllib.request\n" +
+          "proj = os.environ['PROJECT_ID']\n" +
+          "tok = subprocess.check_output(['gcloud', 'auth', 'print-access-token'], text=True).strip()\n" +
+          "prompt = f\"You are sap-usecase-api-advisor. Recommend 2 to 5 standard SAP OData v2/v4 APIs for {os.environ['SAP_EDITION']}. Business scenario: {os.environ['USE_CASE_DESC']}. Return ONLY strict JSON with keys: suggested_name, suggested_industry, ecc_equivalent, customizing_notes (list), apis (list of objects with slug, service_name, odata_path, oauth_scope, pfcg_objects, entities, reason).\"\n" +
+          "url = f'https://us-central1-aiplatform.googleapis.com/v1/projects/{proj}/locations/us-central1/publishers/google/models/gemini-2.5-flash:generateContent'\n" +
+          "body = json.dumps({'contents':[{'role':'user','parts':[{'text':prompt}]}],'generationConfig':{'responseMimeType':'application/json','temperature':0.1,'maxOutputTokens':2048}}).encode()\n" +
+          "req = urllib.request.Request(url, data=body, headers={'Authorization':f'Bearer {tok}','Content-Type':'application/json'})\n" +
+          "with urllib.request.urlopen(req, timeout=30) as r:\n" +
+          "  out = json.loads(r.read().decode())\n" +
+          "print(out['candidates'][0]['content']['parts'][0]['text'])\n" +
+          "PY";
+      }
+      await copyText(cmd, 'Cloud Shell Vertex AI Discovery command');
+    });
+  }
 
   stage.querySelectorAll('[data-toggle-api]').forEach((chk) => {
     chk.addEventListener('change', (e) => {
@@ -2916,6 +3196,7 @@ document.getElementById('registry-backdrop')?.addEventListener('click', (e) => {
 
 document.getElementById('btn-reset-wizard').addEventListener('click', () => {
   try { localStorage.removeItem(DRAFT_STORAGE_KEY); } catch {}
+  ephemeralByokKey = '';
   state = createInitialState();
   showToast('Reset setup wizard draft to defaults');
   render();

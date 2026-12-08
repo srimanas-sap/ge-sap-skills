@@ -1173,6 +1173,77 @@ input.input-error {
   gap: 12px;
 }
 
+/* ── Skill 0 Custom Use-Case API Discovery Panel ────────────────────────── */
+.discovery-panel {
+  margin-top: 8px;
+  padding: 16px 18px;
+  border-radius: var(--radius-md);
+  border: 1.5px solid var(--md-ref-palette-blue90);
+  background: linear-gradient(180deg, var(--md-ref-palette-blue98), var(--md-sys-color-surface));
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.discovery-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.discovery-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--md-ref-palette-blue10);
+}
+.prompt-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+.prompt-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 10px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--md-ref-palette-blue90);
+  background: var(--md-sys-color-surface);
+  color: var(--md-sys-color-primary);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all var(--transition-fast);
+}
+.prompt-chip:hover {
+  background: var(--md-sys-color-primary-container);
+  border-color: var(--md-sys-color-primary);
+}
+.discovery-subgrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  margin-top: 8px;
+}
+.discovery-subcard {
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: var(--radius-sm);
+  background: var(--md-sys-color-surface);
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.api-reason {
+  font-size: 11.5px;
+  color: var(--md-sys-color-primary);
+  margin-top: 2px;
+}
+
 @media (max-width: 960px) {
   .app-shell { grid-template-columns: 1fr; }
   .stepper-rail {
@@ -1181,6 +1252,6 @@ input.input-error {
     border-right: none;
     border-bottom: 1px solid var(--md-sys-color-outline-variant);
   }
-  .grid-2, .grid-3, .team-checklist-grid, .launch-steps, .doc-body, .registry-meta-grid { grid-template-columns: 1fr; }
+  .grid-2, .grid-3, .team-checklist-grid, .launch-steps, .doc-body, .registry-meta-grid, .discovery-subgrid { grid-template-columns: 1fr; }
   .wizard-stage { padding: 20px 16px 40px; }
 }

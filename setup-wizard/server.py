@@ -42,6 +42,11 @@ import urllib.request
 import webbrowser
 from typing import Any
 
+from api_advisor_engine import (
+    discover_apis_byok,
+    discover_apis_offline,
+    normalize_discovered_payload,
+)
 from apply_install_params import (
     REPO_ROOT,
     WIZARD_CERTS_DIR,
@@ -61,8 +66,10 @@ REGISTRY_GCS_OBJECT = os.environ.get("WIZARD_REGISTRY_GCS_OBJECT", "agent_regist
 REGISTRY_LOCAL_FILE = os.environ.get("WIZARD_REGISTRY_FILE", "").strip()
 
 RATE_LIMIT_MAX_POSTS = int(os.environ.get("WIZARD_RATE_LIMIT_PER_MIN", "30"))
+DISCOVER_RATE_LIMIT_PER_MIN = int(os.environ.get("WIZARD_DISCOVER_RATE_LIMIT_PER_MIN", "12"))
 _RATE_LOCK = threading.Lock()
 _RATE_BUCKETS: dict[str, collections.deque[float]] = collections.defaultdict(collections.deque)
+_DISCOVER_BUCKETS: dict[str, collections.deque[float]] = collections.defaultdict(collections.deque)
 _REGISTRY_LOCK = threading.Lock()
 
 _BUNDLE_SKIP_NAMES = {"__pycache__", ".DS_Store", ".venv", ".venv-adk"}
@@ -87,13 +94,13 @@ def _registry_mode() -> str:
     return "browser_local"
 
 
-def _check_rate_limit(client_ip: str) -> bool:
+def _check_rate_limit(client_ip: str, *, buckets: dict[str, collections.deque[float]] = _RATE_BUCKETS, limit: int = RATE_LIMIT_MAX_POSTS) -> bool:
     now = time.monotonic()
     with _RATE_LOCK:
-        dq = _RATE_BUCKETS[client_ip]
+        dq = buckets[client_ip]
         while dq and now - dq[0] > 60.0:
             dq.popleft()
-        if len(dq) >= RATE_LIMIT_MAX_POSTS:
+        if len(dq) >= limit:
             return False
         dq.append(now)
         return True
@@ -412,6 +419,7 @@ class WizardRequestHandler(http.server.SimpleHTTPRequestHandler):
                 "hosted_stateless": HOSTED_STATELESS,
                 "readonly_hosting": HOSTED_STATELESS,
                 "registry_mode": _registry_mode(),
+                "api_discovery": "skill0_zero_iam",
                 "service": "ge-sap-setup-wizard",
             })
             return
@@ -468,6 +476,7 @@ class WizardRequestHandler(http.server.SimpleHTTPRequestHandler):
     def do_POST(self) -> None:
         clean_path = self.path.split("?")[0]
         allowed_post = {
+            "/api/discover-apis",
             "/api/inspect-cert",
             "/api/validate-ephemeral",
             "/api/build-bundle",
@@ -489,6 +498,54 @@ class WizardRequestHandler(http.server.SimpleHTTPRequestHandler):
             body = self._read_json_body()
 
             # ── Stateless Endpoints (work identically on Public Cloud Run & Localhost) ──
+            if clean_path == "/api/discover-apis":
+                if not _check_rate_limit(
+                    self._client_ip(),
+                    buckets=_DISCOVER_BUCKETS,
+                    limit=DISCOVER_RATE_LIMIT_PER_MIN,
+                ):
+                    self._send_json(
+                        {"ok": False, "error": "Discovery rate limit exceeded. Wait 60 seconds and retry."},
+                        status=429,
+                    )
+                    return
+                mode = str(body.get("mode") or "offline").strip().lower()
+                description = str(body.get("description") or "")
+                sap_edition = str(body.get("sap_edition") or "SAP S/4HANA").strip()
+                industry = str(body.get("industry") or "").strip()
+                use_case_name = str(body.get("use_case_name") or "").strip()
+
+                if mode == "import_json":
+                    raw_payload = body.get("payload")
+                    if isinstance(raw_payload, str):
+                        raw_payload = json.loads(raw_payload)
+                    if not isinstance(raw_payload, dict):
+                        raise ValueError("Paste a valid JSON object returned by Cloud Shell Vertex AI Discovery.")
+                    res = normalize_discovered_payload(
+                        raw_payload,
+                        description=description,
+                        sap_edition=sap_edition,
+                        source="cloud_shell_vertex_ai",
+                    )
+                elif mode == "byok":
+                    byok_key = str(body.get("byok_api_key") or "")
+                    res = discover_apis_byok(
+                        description,
+                        byok_key,
+                        sap_edition=sap_edition,
+                        industry=industry,
+                        use_case_name=use_case_name,
+                    )
+                else:
+                    res = discover_apis_offline(
+                        description,
+                        sap_edition=sap_edition,
+                        industry=industry,
+                        use_case_name=use_case_name,
+                    )
+                self._send_json(res)
+                return
+
             if clean_path == "/api/inspect-cert":
                 raw_name = str(body.get("filename") or "sap_icm_cert.pem")
                 pem_content = str(body.get("content") or "")
