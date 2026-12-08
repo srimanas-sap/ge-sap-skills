@@ -77,20 +77,20 @@ function createInitialState() {
     frontdoorPattern: 'adk_agent_engine',
     oauthEdgeQuickHost: '',
     btpQuickSubdomain: '',
-    btpQuickRegion: 'us10',
+    btpQuickRegion: '',
     certMeta: null,
     certError: '',
     uploadedCertPem: '',
     auth: {
       sap_base_url: '',
-      sap_client: '100',
+      sap_client: '',
       sap_vhost: '',
       use_public_ca: false,
       sap_ca_cert_file: '',
       sap_metadata_user: '',
-      sap_metadata_password_gsm_secret: 'sap-metadata-password',
+      sap_metadata_password_gsm_secret: '',
       oauth_client_id: '',
-      oauth_client_secret_gsm_name: 'sap-oauth-client-secret',
+      oauth_client_secret_gsm_name: '',
       oauth_client_secret_gsm_version: 'latest',
       oauth_authorize_url: '',
       oauth_token_url: '',
@@ -99,9 +99,9 @@ function createInitialState() {
       oauth_scopes_override: '',
       btp_dest_token_url: '',
       btp_dest_api_url: '',
-      btp_destination_name: 'S4HANA_PP',
+      btp_destination_name: '',
       btp_dest_client_id: '',
-      btp_dest_client_secret_gsm_name: 'sap-btp-dest-secret',
+      btp_dest_client_secret_gsm_name: '',
       scc_location_id: '',
       btp_mcp_server_urls: '',
       joule_agent_card_url: ''
@@ -1399,25 +1399,42 @@ function renderStep4() {
         </div>
         ${isSbx && secretCmdStrips ? `<div style="display:flex;flex-direction:column;gap:6px"><div class="field-hint" style="font-weight:600">Create missing Secret Manager entry via CLI (never paste passwords in UI):</div>${secretCmdStrips}</div>` : ''}
       </section>`;
-  } else if (opt.id === 'btp_pp') {
+  }
+
+  // BTP Subaccount Quick-Fill strip (placed at top of 4A for btp_pp so users fill strictly top-to-bottom)
+  const btpQuickStrip = `<div class="quick-builder-strip">
+           <div class="field">
+             <label>Quick-Fill BTP Subaccount URLs · Subdomain</label>
+             <input type="text" id="input-btp-subdomain" class="mono" value="${esc(state.btpQuickSubdomain)}" placeholder="e.g. my-subaccount">
+           </div>
+           <div class="field" style="max-width:160px">
+             <label>BTP Region</label>
+             <input type="text" id="input-btp-region" class="mono" value="${esc(state.btpQuickRegion)}" placeholder="us30 / us10 / eu10">
+           </div>
+           <button type="button" id="btn-build-btp-urls" class="btn btn-tonal btn-sm">Build BTP &amp; XSUAA URLs</button>
+         </div>`;
+
+  if (opt.id === 'btp_pp') {
     card4A = `
       <section class="m3-card">
         <div class="m3-card-header">
           <div class="m3-card-title"><span class="step-sub-badge">4A</span>SAP BTP Destination Service &amp; SAP API Endpoint</div>
           <span class="pill-tag blue">OAuth2UserTokenExchange / SAMLBearer</span>
         </div>
+        ${btpQuickStrip}
         <div class="grid-3">
           <div class="field">
-            <label>SAP API Base URL (API Mgmt / SCC)<span class="req-star">*</span></label>
+            <label>SAP API Base URL (BTP Destination "URL" field)<span class="req-star">*</span></label>
             <input type="url" class="mono" data-bind="auth.sap_base_url" value="${esc(state.auth.sap_base_url)}" placeholder="https://<tenant>.apimanagement.us30.hana.ondemand.com">
+            <span class="field-hint">Copy the exact <strong>URL</strong> from your BTP Destination (e.g. SAP API Management). Cloud Run sends OData calls here using the exchanged BTP token.</span>
           </div>
           <div class="field">
             <label>SAP Client<span class="req-star">*</span></label>
-            <input type="text" class="mono" data-bind="auth.sap_client" value="${esc(state.auth.sap_client)}" placeholder="100">
+            <input type="text" class="mono" data-bind="auth.sap_client" value="${esc(state.auth.sap_client)}" placeholder="e.g. 100">
           </div>
           <div class="field">
             <label>BTP Destination Name<span class="req-star">*</span></label>
-            <input type="text" class="mono" data-bind="auth.btp_destination_name" value="${esc(state.auth.btp_destination_name)}" placeholder="S4HANA_PP">
+            <input type="text" class="mono" data-bind="auth.btp_destination_name" value="${esc(state.auth.btp_destination_name)}" placeholder="e.g. S4HANA_PP">
           </div>
           <div class="field">
             <label>BTP Destination API URL<span class="req-star">*</span></label>
@@ -1433,15 +1450,15 @@ function renderStep4() {
           </div>
           <div class="field">
             <label>BTP Destination Secret (GSM Name)<span class="req-star">*</span> ${gsmStatusBadge(state.auth.btp_dest_client_secret_gsm_name)}</label>
-            <input type="text" class="mono" list="dl-gsm-secrets" data-bind="auth.btp_dest_client_secret_gsm_name" value="${esc(state.auth.btp_dest_client_secret_gsm_name)}" placeholder="sap-btp-dest-secret">
+            <input type="text" class="mono" list="dl-gsm-secrets" data-bind="auth.btp_dest_client_secret_gsm_name" value="${esc(state.auth.btp_dest_client_secret_gsm_name)}" placeholder="e.g. sap-btp-dest-secret">
           </div>
           <div class="field">
             <label>Startup $metadata User (/nSU01)</label>
-            <input type="text" class="mono" data-bind="auth.sap_metadata_user" value="${esc(state.auth.sap_metadata_user)}" placeholder="SAP_META_RO">
+            <input type="text" class="mono" data-bind="auth.sap_metadata_user" value="${esc(state.auth.sap_metadata_user)}" placeholder="e.g. SAP_META_RO">
           </div>
           <div class="field">
             <label>Startup $metadata Password (GSM Name)<span class="req-star">*</span> ${gsmStatusBadge(state.auth.sap_metadata_password_gsm_secret)}</label>
-            <input type="text" class="mono" list="dl-gsm-secrets" data-bind="auth.sap_metadata_password_gsm_secret" value="${esc(state.auth.sap_metadata_password_gsm_secret)}" placeholder="sap-metadata-password">
+            <input type="text" class="mono" list="dl-gsm-secrets" data-bind="auth.sap_metadata_password_gsm_secret" value="${esc(state.auth.sap_metadata_password_gsm_secret)}" placeholder="e.g. sap-metadata-password">
           </div>
         </div>
         <label class="checkbox-banner ${state.auth.use_public_ca ? 'checked' : ''}" style="padding:10px 14px">
@@ -1465,7 +1482,7 @@ function renderStep4() {
           <span class="field-hint">ADK sets <code>SAP_MCP_SKIP_CLOUD_RUN_IAM=true</code> and forwards the user's delegated XSUAA/IAS OAuth Bearer token directly to SAP BTP.</span>
         </div>
       </section>`;
-  } else {
+  } else if (opt.id === 'joule_a2a') {
     card4A = `
       <section class="m3-card">
         <div class="m3-card-header">
@@ -1480,7 +1497,7 @@ function renderStep4() {
       </section>`;
   }
 
-  // OAuth Quick Builder strip
+  // OAuth Quick Builder strip in 4B (skipped for btp_pp since it already sits at the top of 4A!)
   const oauthQuickBuilder =
     opt.id === 'nobtp'
       ? `<div class="quick-builder-strip">
@@ -1490,17 +1507,9 @@ function renderStep4() {
            </div>
            <button type="button" id="btn-build-oauth-urls" class="btn btn-tonal btn-sm">Build Authorize &amp; Token URLs</button>
          </div>`
-      : `<div class="quick-builder-strip">
-           <div class="field">
-             <label>Quick-Fill BTP XSUAA URLs · Subdomain</label>
-             <input type="text" id="input-btp-subdomain" class="mono" value="${esc(state.btpQuickSubdomain)}" placeholder="e.g. acme-prod">
-           </div>
-           <div class="field" style="max-width:160px">
-             <label>BTP Region</label>
-             <input type="text" id="input-btp-region" class="mono" value="${esc(state.btpQuickRegion)}" placeholder="us30 / us10 / eu10">
-           </div>
-           <button type="button" id="btn-build-btp-urls" class="btn btn-tonal btn-sm">Build XSUAA URLs</button>
-         </div>`;
+      : opt.id === 'btp_pp'
+      ? ''
+      : btpQuickStrip;
 
   return `
     ${renderDatalists()}
