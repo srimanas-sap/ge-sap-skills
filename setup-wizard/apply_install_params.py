@@ -128,6 +128,24 @@ def reject_plaintext_secrets(params: dict[str, Any]) -> None:
             )
 
 
+def validate_metadata_xml(xml_text: str) -> None:
+    """Validate an exported SAP OData $metadata EDMX schema XML (schema-only, zero secrets)."""
+    raw = (xml_text or "").strip()
+    if not raw:
+        raise ValueError("Empty OData $metadata XML.")
+    if len(raw) > 3_000_000:
+        raise ValueError("OData $metadata XML exceeds 3 MB limit.")
+    for pat in SECRET_VALUE_PATTERNS:
+        if pat.search(raw):
+            raise ValueError("Secret/credential pattern detected inside uploaded $metadata XML.")
+    low = raw[:2000].lower()
+    if "<edmx:edmx" not in low and "<edmx" not in low and "<schema" not in low:
+        raise ValueError(
+            "Uploaded file does not look like an SAP OData $metadata EDMX XML "
+            "(expected <edmx:Edmx> or <Schema> root element)."
+        )
+
+
 def _selected_apis(params: dict[str, Any]) -> list[dict[str, Any]]:
     apis = [a for a in (params.get("apis") or []) if a.get("selected", True)]
     if not apis and params.get("integration_option") in BYO_MCP_OPTIONS:
@@ -135,11 +153,12 @@ def _selected_apis(params: dict[str, Any]) -> list[dict[str, Any]]:
     return apis
 
 
-def _build_odata_services_map(apis: list[dict[str, Any]]) -> str:
+def _build_odata_services_map(apis: list[dict[str, Any]], *, opt: str = "nobtp") -> str:
     pairs = []
     for api in apis:
         slug = re.sub(r"[^a-zA-Z0-9_]", "_", str(api.get("slug") or "odata")).strip("_") or "odata"
-        path = str(api.get("odata_path") or "").strip()
+        override = str(api.get("apim_path_override") or "").strip() if opt == "btp_pp" else ""
+        path = override or str(api.get("odata_path") or "").strip()
         if path and not path.startswith("/"):
             path = "/" + path
         if path and not path.endswith("/"):
@@ -300,7 +319,12 @@ def render_basis_handoff(params: dict[str, Any]) -> str:
 """
 
 
-def render_cloud_platform_handoff(params: dict[str, Any], target_dir_name: str) -> str:
+def render_cloud_platform_handoff(
+    params: dict[str, Any],
+    target_dir_name: str,
+    *,
+    has_bundled_metadata: bool = False,
+) -> str:
     uc = params.get("use_case") or {}
     opt = params.get("integration_option", "nobtp")
     gcp = params.get("gcp") or {}
@@ -321,12 +345,20 @@ def render_cloud_platform_handoff(params: dict[str, Any], target_dir_name: str) 
     runtime_sa_name = f"{sanitize_slug(cr_svc, 'sap-mcp')[:24]}-sa"
     runtime_sa = f"{runtime_sa_name}@{proj}.iam.gserviceaccount.com"
 
+    btp_needs_meta_secret = (
+        opt == "btp_pp"
+        and not has_bundled_metadata
+        and not str(auth.get("btp_metadata_destination_name") or "").strip()
+        and bool(str(auth.get("sap_metadata_password_gsm_secret") or "").strip() or str(auth.get("sap_metadata_user") or "").strip())
+    )
+    needs_meta_secret = opt in ("nobtp", "basic_sbx") or btp_needs_meta_secret
+
     required_secrets: list[tuple[str, str]] = []
     if opt != "basic_sbx":
         required_secrets.append(
             ("OAuth 2.0 Client Secret (SAP SOAUTH2 or BTP XSUAA)", auth.get("oauth_client_secret_gsm_name") or "sap-oauth-client-secret")
         )
-    if opt in BYO_MCP_OPTIONS:
+    if needs_meta_secret:
         lbl = (
             "SAP Sandbox PoC Technical User Password (Basic Auth — Non-Prod)"
             if opt == "basic_sbx"
@@ -488,7 +520,104 @@ def build_frontdoor_config(params: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def render_deploy_commands(params: dict[str, Any], target_dir_name: str) -> str:
+def render_troubleshooting_guide(params: dict[str, Any], target_dir_name: str) -> str:
+    opt = params.get("integration_option", "nobtp")
+    gcp = params.get("gcp") or {}
+    auth = params.get("auth") or {}
+    metering = params.get("metering") or {}
+
+    proj = gcp.get("project_id") or "<PROJECT_ID>"
+    region = gcp.get("region") or "us-central1"
+    cr_svc = gcp.get("cloud_run_service") or sanitize_slug(target_dir_name.replace("-sandbox", ""), "sap-odata-mcp")
+    bq_ds = metering.get("bq_dataset") or "sap_mcp_governance"
+    engine_id = gcp.get("gemini_enterprise_engine_id") or "<GE_ENGINE_ID>"
+    dest_name = auth.get("btp_destination_name") or "<BTP_DESTINATION_NAME>"
+    sap_client = auth.get("sap_client") or "100"
+
+    return f"""# Troubleshooting & Diagnostics Runbook — `{target_dir_name}`
+
+**Project**: `{proj}` | **Region**: `{region}` | **Integration Option**: `{opt}`  
+**Cloud Run BYO-MCP**: `{cr_svc}` | **Gemini Enterprise App**: `{engine_id}` | **BigQuery Dataset**: `{bq_ds}`
+
+> **Built on Open, Inspectable Components**: Powered by the [Antigravity GE ↔ SAP 4-Skill Pack](https://github.com/srimanas-sap/ge-sap-skills) and the unmodified MIT open-source [`oisee/odata_mcp_go`](https://github.com/oisee/odata_mcp_go) binary. Every runtime error stays **Zero-JWT-Leak** (all tokens/cookies are automatically redacted).
+
+---
+
+## 1. First Command to Run Whenever an Agent Call Fails
+
+Surface the exact redacted HTTP status code and SAP/APIM response body (`[egress]`) plus telemetry decisions:
+
+```bash
+gcloud logging read \\
+  'resource.type="cloud_run_revision" AND resource.labels.service_name="{cr_svc}" AND (textPayload:"[egress]" OR jsonPayload.event_type="sap_byomcp_telemetry" OR severity>=ERROR)' \\
+  --project={proj} --limit=25 \\
+  --format="value(timestamp,severity,textPayload,jsonPayload)"
+```
+
+If using Vertex AI Agent Engine (ADK), check Reasoning Engine logs too (grab the ID from `frontdoor_config.json`):
+
+```bash
+RE_ID="$(python3 -c 'import json; print(json.load(open("frontdoor_config.json")).get("reasoning_engine_id",""))')"
+gcloud logging read \\
+  "resource.type=\\"aiplatform.googleapis.com/ReasoningEngine\\" AND resource.labels.reasoning_engine_id=\\"${{RE_ID}}\\"" \\
+  --project={proj} --limit=20 --format="value(timestamp,severity,textPayload,jsonPayload.message)"
+```
+
+---
+
+## 2. Common Error Lookup & Exact Fixes
+
+| Symptom / Log Signature | Root Cause | Exact Fix |
+| :--- | :--- | :--- |
+| **`[egress] ... -> HTTP 401`** with **`Anmeldung fehlgeschlagen`** / **`Logon failed`** (`text/html`) | Request **reached SAP S/4HANA ABAP ICF**, but logon failed due to: **(1)** your SAP `SU01` user email doesn't match the BTP/IAS email propagated by Cloud Connector (`CERTRULE`), or **(2)** `SAP_CLIENT` (`{sap_client}`) does not match the target SAP client. | 1. Verify your `SU01` email in SAP S/4HANA matches the exact BTP/IAS email you signed in with.<br>2. If BTP Destination already injects `sap-client`, clear `SAP_CLIENT`:<br>`gcloud run services update {cr_svc} --project={proj} --region={region} --update-env-vars="SAP_CLIENT="` |
+| **`502 SAP_UPSTREAM_ERROR`** or `odata-mcp` **`Error encoding response: ... MarshalJSON`** | SAP Gateway / APIM returned an HTTP `>=400` or non-JSON body. Upstream `odata-mcp` drops malformed error frames, so the proxy synthesizes a safe `502`. | Run the `[egress]` log command in Section 1 to see the exact HTTP code (`401`/`403`/`404`/`500`/`503`) and redacted SAP error body. |
+| **`HTTP 401`** with `SAP upstream auth resolution (btp_pp) failed` | BTP Destination Service (`{dest_name}`) rejected the token exchange — usually because Secret Manager still holds a placeholder value instead of the real BTP `clientsecret`, or the XSUAA service key lacks Destination scope. | Add the real `clientsecret` as a new Secret Manager version (`printf '%s' 'REAL_SECRET' \\| gcloud secrets versions add <SECRET_NAME> --project={proj} --data-file=-`), then redeploy (`bash deploy_commands.sh --stage mcp`). |
+| **`HTTP 404 ApplicationNotFound`** on SAP API Management (`*.apimanagement.*.hana.ondemand.com`) | SAP API Management routes services under a short Proxy Base Path (e.g. `/API_SALES_ORDER_SRV/`) instead of `/sap/opu/odata/sap/...`. | Set the **Outbound OData Path** in Setup Studio Step 4A (or update `ODATA_SERVICES_MAP` in `deploy_commands.sh`) and re-run `bash deploy_commands.sh --stage mcp`. |
+| **`HTTP 401` on Startup `$metadata` Warmup** (`btp_pp` / OPProxy) | SAP API Management / OPProxy rejects Basic Auth even on `/$metadata`. | Export the OData `$metadata` XML (schema only, 0 business data) into `metadata/<slug>.xml` (or upload it in Step 4A) and re-run `bash deploy_commands.sh --stage mcp`. |
+| **`HTTP 504 SAP_UPSTREAM_TIMEOUT`** on first cold `POST` (`Create Sales Order / PO / Invoice`) | First-time cold ABAP `VA01`/`ME21N`/`MIRO` compilation can exceed `30s`, even though SAP may still commit the document. | **Query SAP first before retrying** to avoid duplicate documents. Subsequent warm `POST` calls complete in ~2–5 seconds. |
+| **OAuth Popup Fails (`redirect_uri_mismatch` / `invalid_client`)** | `https://vertexaisearch.cloud.google.com/oauth-redirect` is not allowlisted in `/nSOAUTH2` or BTP `xs-security.json`, or the GSM OAuth secret is wrong. | Allowlist `https://vertexaisearch.cloud.google.com/oauth-redirect`, verify the GSM secret version, and re-run `bash deploy_commands.sh --stage frontdoor`. |
+| **`403 Forbidden` invoking Cloud Run** from Agent Engine | Missing `roles/run.invoker` for Agent Engine SA on private Cloud Run (`--no-allow-unauthenticated`). | Re-run `bash deploy_commands.sh --stage mcp` to rebind `roles/run.invoker`. |
+| **Cloud Shell `No space left on device`** during `pip install` | Cloud Shell `$HOME` has a 5 GB quota. | `deploy_commands.sh` automatically creates the ADK venv in `/tmp/ge-sap-venv-adk` with `--no-cache-dir`. Clear old local caches with `rm -rf ~/.cache/pip`. |
+
+---
+
+## 3. Verify BigQuery SAP Digital Access & Audit Metering
+
+> **Note**: The Cloud Logging sink uses **partitioned tables**, so query `run_googleapis_com_stdout` directly (**no `_*` suffix**).
+
+```bash
+bq query --use_legacy_sql=false --project_id={proj} '
+SELECT
+  timestamp,
+  jsonPayload.service_slug,
+  jsonPayload.crud_verb,
+  jsonPayload.digital_access_category,
+  jsonPayload.billable_items,
+  jsonPayload.policy_decision,
+  jsonPayload.status_code,
+  jsonPayload.latency_ms,
+  jsonPayload.caller_hash
+FROM `{proj}.{bq_ds}.run_googleapis_com_stdout`
+WHERE jsonPayload.event_type = "sap_byomcp_telemetry"
+  AND resource.labels.service_name = "{cr_svc}"
+ORDER BY timestamp DESC
+LIMIT 20'
+```
+
+Executive Digital Access monthly rollup view:
+```bash
+bq query --use_legacy_sql=false --project_id={proj} \\
+  'SELECT * FROM `{proj}.{bq_ds}.v_monthly_sap_digital_access_audit` LIMIT 25'
+```
+"""
+
+
+def render_deploy_commands(
+    params: dict[str, Any],
+    target_dir_name: str,
+    *,
+    has_bundled_metadata: bool = False,
+) -> str:
     opt = params.get("integration_option", "nobtp")
     gcp = params.get("gcp") or {}
     auth = params.get("auth") or {}
@@ -507,8 +636,9 @@ def render_deploy_commands(params: dict[str, Any], target_dir_name: str) -> str:
     raw_bucket = (gcp.get("staging_bucket") or f"gs://{proj}-adk-staging").strip()
     staging_bucket = raw_bucket if raw_bucket.startswith("gs://") else f"gs://{raw_bucket}"
     autonomy_mode = autonomy.get("mode", "read_only")
-    max_amt = str(autonomy.get("autonomous_max_amount", 5000))
-    odata_map = _build_odata_services_map(apis)
+    max_amt_raw = autonomy.get("autonomous_max_amount")
+    max_amt = str(max_amt_raw if max_amt_raw not in (None, "") else 5000)
+    odata_map = _build_odata_services_map(apis, opt=opt)
     perms_map = _build_permissions_map(apis, autonomy_mode)
 
     fd_pattern = "joule_a2a" if opt == "joule_a2a" else (gcp.get("frontdoor_pattern") or "adk_agent_engine")
@@ -516,12 +646,22 @@ def render_deploy_commands(params: dict[str, Any], target_dir_name: str) -> str:
     runtime_sa = f"{runtime_sa_name}@{proj}.iam.gserviceaccount.com"
     agent_sa_short = agent_sa.split("@", 1)[0] if "@" in agent_sa else "agent-engine-sa"
 
+    btp_meta_dest = str(auth.get("btp_metadata_destination_name") or "").strip()
+    explicit_meta_secret = str(auth.get("sap_metadata_password_gsm_secret") or "").strip()
+    btp_needs_meta_secret = (
+        opt == "btp_pp"
+        and not has_bundled_metadata
+        and not btp_meta_dest
+        and bool(explicit_meta_secret or str(auth.get("sap_metadata_user") or "").strip())
+    )
+    needs_meta_secret = opt in ("nobtp", "basic_sbx") or btp_needs_meta_secret
+
     required_secrets: list[str] = []
     mounted_secrets: list[str] = []
     if opt != "basic_sbx":
         required_secrets.append(auth.get("oauth_client_secret_gsm_name") or "sap-oauth-client-secret")
-    if opt in BYO_MCP_OPTIONS:
-        meta_sec = auth.get("sap_metadata_password_gsm_secret") or "sap-metadata-password"
+    if needs_meta_secret:
+        meta_sec = explicit_meta_secret or "sap-metadata-password"
         required_secrets.append(meta_sec)
         mounted_secrets.append(meta_sec)
     if opt == "btp_pp":
@@ -697,11 +837,13 @@ def render_deploy_commands(params: dict[str, Any], target_dir_name: str) -> str:
             f"READ_ONLY_MODE={'true' if autonomy_mode == 'read_only' else 'false'}",
             f"AUTONOMOUS_MAX_AMOUNT={max_amt}",
             f"SAP_BASE_URL={auth.get('sap_base_url') or 'https://<SAP_HOST>:<PORT>'}",
-            f"SAP_CLIENT={auth.get('sap_client') or '100'}",
             f"ODATA_SERVICES_MAP={odata_map}",
             f"MAX_CONCURRENT_SAP_CALLS={gcp.get('max_concurrent_sap_calls', 10)}",
             f"ODATA_MAX_ITEMS={gcp.get('odata_max_items', 50)}",
         ]
+        sap_client_val = str(auth.get("sap_client") or "").strip()
+        if sap_client_val or opt in ("nobtp", "basic_sbx"):
+            env_pairs.append(f"SAP_CLIENT={sap_client_val or '100'}")
         if auth.get("sap_vhost"):
             env_pairs.append(f"SAP_VHOST={auth['sap_vhost']}")
         if auth.get("sap_metadata_user"):
@@ -717,11 +859,15 @@ def render_deploy_commands(params: dict[str, Any], target_dir_name: str) -> str:
                 f"BTP_DESTINATION_NAME={auth.get('btp_destination_name') or 'S4HANA_PP'}",
                 f"BTP_DEST_CLIENT_ID={auth.get('btp_dest_client_id') or '<BTP_DEST_CLIENT_ID>'}",
             ])
+            if btp_meta_dest:
+                env_pairs.append(f"BTP_METADATA_DESTINATION_NAME={btp_meta_dest}")
 
-        meta_secret_name = auth.get("sap_metadata_password_gsm_secret") or "sap-metadata-password"
-        secret_pairs = [f"SAP_METADATA_PASSWORD={meta_secret_name}:latest"]
-        if opt == "basic_sbx":
-            secret_pairs.append(f"SAP_BASIC_PASSWORD={meta_secret_name}:latest")
+        secret_pairs: list[str] = []
+        if needs_meta_secret:
+            meta_secret_name = explicit_meta_secret or "sap-metadata-password"
+            secret_pairs.append(f"SAP_METADATA_PASSWORD={meta_secret_name}:latest")
+            if opt == "basic_sbx":
+                secret_pairs.append(f"SAP_BASIC_PASSWORD={meta_secret_name}:latest")
         if opt == "btp_pp":
             secret_pairs.append(
                 f"BTP_DEST_CLIENT_SECRET={auth.get('btp_dest_client_secret_gsm_name') or 'sap-btp-dest-secret'}:latest"
@@ -985,6 +1131,7 @@ def scaffold_from_params(
     *,
     allow_outside_repo: bool = False,
     cert_pem_override: str | None = None,
+    metadata_xml_overrides: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     reject_plaintext_secrets(params)
 
@@ -1012,19 +1159,20 @@ def scaffold_from_params(
 
     target_dir.mkdir(parents=True, exist_ok=True)
     generated_files: list[str] = []
+    has_bundled_metadata = False
 
     # 1. Canonical install_params.json
     (target_dir / "install_params.json").write_text(json.dumps(params, indent=2) + "\n", encoding="utf-8")
     generated_files.append("install_params.json")
 
-    # 2. SAP_BASIS_HANDOFF.md + CLOUD_PLATFORM_HANDOFF.md (team-separated handoffs)
+    # 2. SAP_BASIS_HANDOFF.md + TROUBLESHOOTING.md
     handoff_md = render_basis_handoff(params)
     (target_dir / "SAP_BASIS_HANDOFF.md").write_text(handoff_md, encoding="utf-8")
     generated_files.append("SAP_BASIS_HANDOFF.md")
 
-    cloud_handoff_md = render_cloud_platform_handoff(params, dir_name)
-    (target_dir / "CLOUD_PLATFORM_HANDOFF.md").write_text(cloud_handoff_md, encoding="utf-8")
-    generated_files.append("CLOUD_PLATFORM_HANDOFF.md")
+    troubleshooting_md = render_troubleshooting_guide(params, dir_name)
+    (target_dir / "TROUBLESHOOTING.md").write_text(troubleshooting_md, encoding="utf-8")
+    generated_files.append("TROUBLESHOOTING.md")
 
     # 3. frontdoor_config.json
     fd_cfg = build_frontdoor_config(params)
@@ -1042,7 +1190,7 @@ def scaffold_from_params(
         (target_dir / "requirements.txt").write_text("httpx>=0.27.0,<1.0.0\nstarlette>=0.37.0\nuvicorn>=0.30.0\n", encoding="utf-8")
         (target_dir / "hints.json").write_text(json.dumps(build_tailored_hints(params), indent=2) + "\n", encoding="utf-8")
         (target_dir / ".dockerignore").write_text(
-            ".venv*\n__pycache__/\n*.pyc\n*.tar.gz\nVALIDATION_REPORT.md\n*_HANDOFF.md\ndeploy_commands.sh\nteardown_commands.sh\ninstall_params.json\n",
+            ".venv*\n__pycache__/\n*.pyc\n*.tar.gz\nVALIDATION_REPORT.md\nTROUBLESHOOTING.md\n*_HANDOFF.md\ndeploy_commands.sh\nteardown_commands.sh\ninstall_params.json\n",
             encoding="utf-8",
         )
         certs_dir = target_dir / "certs"
@@ -1075,7 +1223,24 @@ def scaffold_from_params(
             "Optional: for OAuth-only SAP BTP API Management / OPProxy endpoints that reject technical Basic Auth on /$metadata, place exported OData schema XML here as <slug>.xml (schema only, zero business data).\n",
             encoding="utf-8",
         )
+        for raw_slug, xml_content in (metadata_xml_overrides or {}).items():
+            if not xml_content or not str(xml_content).strip():
+                continue
+            validate_metadata_xml(str(xml_content))
+            clean_slug = re.sub(r"[^a-zA-Z0-9_]", "_", str(raw_slug)).strip("_")
+            if not clean_slug:
+                continue
+            (meta_dir / f"{clean_slug}.xml").write_text(str(xml_content).strip() + "\n", encoding="utf-8")
+            generated_files.append(f"metadata/{clean_slug}.xml")
+            has_bundled_metadata = True
+        if any(meta_dir.glob("*.xml")):
+            has_bundled_metadata = True
         generated_files.extend(["Dockerfile", ".dockerignore", "entrypoint.sh", "metering_reverse_proxy.py", "requirements.txt", "hints.json", "metadata/README.txt"])
+
+    # CLOUD_PLATFORM_HANDOFF.md (after metadata check so secret list accurately omits unused sap-metadata-password)
+    cloud_handoff_md = render_cloud_platform_handoff(params, dir_name, has_bundled_metadata=has_bundled_metadata)
+    (target_dir / "CLOUD_PLATFORM_HANDOFF.md").write_text(cloud_handoff_md, encoding="utf-8")
+    generated_files.append("CLOUD_PLATFORM_HANDOFF.md")
 
     # 5. ADK Agent Engine files (Options 1, 2, 3, 5 when Pattern B)
     if fd_cfg["frontdoor_pattern"] == "adk_agent_engine":
@@ -1086,7 +1251,10 @@ def scaffold_from_params(
 
     # 6. deploy_commands.sh + teardown_commands.sh
     deploy_sh = target_dir / "deploy_commands.sh"
-    deploy_sh.write_text(render_deploy_commands(params, dir_name), encoding="utf-8")
+    deploy_sh.write_text(
+        render_deploy_commands(params, dir_name, has_bundled_metadata=has_bundled_metadata),
+        encoding="utf-8",
+    )
     deploy_sh.chmod(deploy_sh.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP)
     generated_files.append("deploy_commands.sh")
 

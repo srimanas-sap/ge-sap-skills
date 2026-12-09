@@ -172,41 +172,40 @@ export const STEP_DOCS = {
     ]
   },
   4: {
-    title: 'Guide: Where to Find Endpoints, Export /nSTRUST Public Certs & Store Secrets Safely',
+    title: 'Guide: Where to Find Endpoints, Export /nSTRUST Public Certs, BTP OPProxy XML & Secrets Safely',
     sections: [
       {
-        heading: 'SAP TLS Certificate (/nSTRUST) & SAP_VHOST Rule',
+        heading: 'SAP TLS (/nSTRUST) & BTP API Management / OPProxy',
         bullets: [
-          'In SAP GUI run /nSTRUST → SSL Server Standard → double-click Own Certificate → Export Certificate (Base64 .pem/.crt). Export ONLY the public certificate — private keys are rejected.',
-          'If SAP Base URL uses a private IP (e.g., https://10.x.x.x:44300), enter the certificate CN/SAN hostname in SAP_VHOST so strict TLS SNI verification passes.',
-          'If SAP uses a commercial CA (DigiCert/GlobalSign/Let\'s Encrypt), check "Commercial Public Trusted CA" instead.'
+          'For No-BTP / Basic SBX: run /nSTRUST → SSL Server Standard → Export Certificate (Base64 .pem/.crt — public cert only, private keys are rejected) and enter its CN/SAN in SAP_VHOST if SAP Base URL uses a private IP.',
+          'For SAP BTP Principal Propagation (btp_pp): check "Public Trusted CA" for *.hana.ondemand.com, override Outbound API Management Proxy Path if your proxy uses a short alias (e.g. /API_SALES_ORDER_SRV/), and optionally upload an exported OData $metadata .xml to skip technical Basic Auth on OPProxy.'
         ]
       },
       {
         heading: 'Zero Plaintext Secrets & Blank Day-0 GCP Projects',
         bullets: [
-          'Never paste raw passwords or client secrets here — enter only Google Secret Manager secret names (e.g., sap-oauth-client-secret) and create them via the copyable CLI strip.',
-          'On a blank Day-0 GCP project, you only need to type your GCP Project ID and Gemini Enterprise App ID — deploy_commands.sh auto-enables APIs and creates Service Accounts, IAM, and GCS buckets.'
+          'Never paste raw passwords or client secrets here — enter only Google Secret Manager secret names (e.g. sap-oauth-client-secret) and replace <PASTE_REAL_SECRET> when running the CLI command.',
+          'Every text box starts cleanly blank with grey e.g. examples. Optional boilerplate fields (BigQuery dataset, Logging sink, GCS bucket, Agent Engine SA, Gemini model) auto-apply standard conventions if left blank.'
         ]
       }
     ]
   },
   5: {
-    title: 'Guide: Multi-Team Separation of Duties, Google Cloud Shell & Safe Rollback',
+    title: 'Guide: Multi-Team Separation of Duties, Google Cloud Shell, Troubleshooting & Safe Rollback',
     sections: [
       {
         heading: 'Working Across Separate SAP, Cloud Platform & AI Teams',
         bullets: [
           'Hand SAP_BASIS_HANDOFF.md to SAP Basis/Security and CLOUD_PLATFORM_HANDOFF.md to your Cloud Platform/IAM team.',
           'Toggle "Multi-Team Modular Stages" in the Cloud Shell panel to run --stage bootstrap, --stage mcp, --stage agent, and --stage frontdoor independently.',
-          'Every Cloud Shell bundle also includes teardown_commands.sh (--confirm required) for clean sandbox rollback without deleting BigQuery audit history or Secret Manager secrets.'
+          'Every Cloud Shell bundle also includes TROUBLESHOOTING.md (tailored gcloud [egress] & BigQuery run_googleapis_com_stdout queries) and teardown_commands.sh (--confirm required) for safe rollback.'
         ]
       },
       {
-        heading: 'Recording Agents for Org-Wide Consistency',
+        heading: 'Recording Agents & Instant Error Lookup',
         bullets: [
-          'Click "Record Deployment in Registry" after deploying so your team sees the use case marked on Step 1 and gets automatic naming-collision warnings on Step 4C.',
-          'Use the top-bar Registry drawer to export/import agent_registry.json across teammates or clone dev → qa → prod.'
+          'Click "Troubleshooting" in the top bar anytime for copyable diagnostic commands covering SAP 401 Anmeldung fehlgeschlagen, 502 SAP_UPSTREAM_ERROR, APIM 404, 504 cold POST timeouts, and OAuth redirect checks.',
+          'Click "Record Deployment in Registry" after deploying so your team sees the use case marked on Step 1 and gets automatic naming-collision warnings on Step 4C.'
         ]
       }
     ]

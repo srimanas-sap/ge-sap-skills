@@ -169,7 +169,11 @@ def build_cloudshell_bundle_bytes(dir_rel: str) -> tuple[str, bytes]:
     return f"{clean_rel}-cloudshell-bundle.tar.gz", _pack_tar_gz(skills_dir, target_dir, clean_rel)
 
 
-def build_ephemeral_bundle_bytes(params: dict[str, Any], cert_pem: str | None = None) -> tuple[str, bytes]:
+def build_ephemeral_bundle_bytes(
+    params: dict[str, Any],
+    cert_pem: str | None = None,
+    metadata_xml_files: dict[str, str] | None = None,
+) -> tuple[str, bytes]:
     """Statelessly scaffold in an ephemeral temp dir, pack POSIX .tar.gz in memory, and wipe disk immediately."""
     skills_dir = (REPO_ROOT / ".agents" / "skills").resolve()
     if not skills_dir.is_dir():
@@ -183,12 +187,22 @@ def build_ephemeral_bundle_bytes(params: dict[str, Any], cert_pem: str | None = 
 
     with tempfile.TemporaryDirectory(prefix="ge-sap-bundle-") as tmp_root:
         target_dir = pathlib.Path(tmp_root) / dir_name
-        scaffold_from_params(params, target_dir=target_dir, allow_outside_repo=True, cert_pem_override=cert_pem)
+        scaffold_from_params(
+            params,
+            target_dir=target_dir,
+            allow_outside_repo=True,
+            cert_pem_override=cert_pem,
+            metadata_xml_overrides=metadata_xml_files,
+        )
         raw_bytes = _pack_tar_gz(skills_dir, target_dir, dir_name)
     return f"{dir_name}-cloudshell-bundle.tar.gz", raw_bytes
 
 
-def validate_ephemeral_params(params: dict[str, Any], cert_pem: str | None = None) -> dict[str, Any]:
+def validate_ephemeral_params(
+    params: dict[str, Any],
+    cert_pem: str | None = None,
+    metadata_xml_files: dict[str, str] | None = None,
+) -> dict[str, Any]:
     """Statelessly scaffold & run full local validation in an ephemeral temp dir (zero server disk retention)."""
     uc_slug = sanitize_slug(
         (params.get("use_case") or {}).get("id") or (params.get("use_case") or {}).get("name") or "sap-usecase"
@@ -198,7 +212,13 @@ def validate_ephemeral_params(params: dict[str, Any], cert_pem: str | None = Non
 
     with tempfile.TemporaryDirectory(prefix="ge-sap-val-") as tmp_root:
         target_dir = pathlib.Path(tmp_root) / dir_name
-        sc = scaffold_from_params(params, target_dir=target_dir, allow_outside_repo=True, cert_pem_override=cert_pem)
+        sc = scaffold_from_params(
+            params,
+            target_dir=target_dir,
+            allow_outside_repo=True,
+            cert_pem_override=cert_pem,
+            metadata_xml_overrides=metadata_xml_files,
+        )
         val = validate_scaffold(target_dir, params)
     # Strip host temp path from API response
     sc_clean = {k: v for k, v in sc.items() if k != "target_dir"}
@@ -443,19 +463,25 @@ class WizardRequestHandler(http.server.SimpleHTTPRequestHandler):
 
     def _read_json_body(self) -> dict[str, Any]:
         length = int(self.headers.get("Content-Length", "0"))
-        if length <= 0 or length > 2_000_000:
-            raise ValueError("Invalid or oversized JSON payload.")
+        if length <= 0 or length > 6_000_000:
+            raise ValueError("Invalid or oversized JSON payload (max 6 MB).")
         raw = self.rfile.read(length).decode("utf-8")
         data = json.loads(raw)
         if not isinstance(data, dict):
             raise ValueError("JSON body must be an object.")
         return data
 
-    def _extract_params_and_cert(self, body: dict[str, Any]) -> tuple[dict[str, Any], str | None]:
+    def _extract_params_and_assets(
+        self, body: dict[str, Any]
+    ) -> tuple[dict[str, Any], str | None, dict[str, str] | None]:
         if isinstance(body.get("params"), dict):
             cert_raw = body.get("cert_pem")
-            return body["params"], (str(cert_raw).strip() if cert_raw else None)
-        return body, None
+            raw_meta = body.get("metadata_xml_files")
+            meta_map: dict[str, str] | None = None
+            if isinstance(raw_meta, dict):
+                meta_map = {str(k): str(v) for k, v in raw_meta.items() if k and v}
+            return body["params"], (str(cert_raw).strip() if cert_raw else None), meta_map
+        return body, None, None
 
     def do_GET(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
@@ -739,13 +765,15 @@ class WizardRequestHandler(http.server.SimpleHTTPRequestHandler):
                 return
 
             if clean_path == "/api/validate-ephemeral":
-                params, cert_pem = self._extract_params_and_cert(body)
-                self._send_json(validate_ephemeral_params(params, cert_pem=cert_pem))
+                params, cert_pem, meta_xml = self._extract_params_and_assets(body)
+                self._send_json(validate_ephemeral_params(params, cert_pem=cert_pem, metadata_xml_files=meta_xml))
                 return
 
             if clean_path == "/api/build-bundle":
-                params, cert_pem = self._extract_params_and_cert(body)
-                bundle_name, raw_bytes = build_ephemeral_bundle_bytes(params, cert_pem=cert_pem)
+                params, cert_pem, meta_xml = self._extract_params_and_assets(body)
+                bundle_name, raw_bytes = build_ephemeral_bundle_bytes(
+                    params, cert_pem=cert_pem, metadata_xml_files=meta_xml
+                )
                 self.send_response(200)
                 self.send_header("Content-Type", "application/gzip")
                 self.send_header("Content-Disposition", f'attachment; filename="{bundle_name}"')
@@ -799,19 +827,19 @@ class WizardRequestHandler(http.server.SimpleHTTPRequestHandler):
                 return
 
             if clean_path == "/api/scaffold":
-                params, cert_pem = self._extract_params_and_cert(body)
-                res = scaffold_from_params(params, cert_pem_override=cert_pem)
+                params, cert_pem, meta_xml = self._extract_params_and_assets(body)
+                res = scaffold_from_params(params, cert_pem_override=cert_pem, metadata_xml_overrides=meta_xml)
                 self._send_json({"ok": True, "scaffold": res})
                 return
             if clean_path == "/api/scaffold-and-validate":
-                params, cert_pem = self._extract_params_and_cert(body)
-                res = scaffold_from_params(params, cert_pem_override=cert_pem)
+                params, cert_pem, meta_xml = self._extract_params_and_assets(body)
+                res = scaffold_from_params(params, cert_pem_override=cert_pem, metadata_xml_overrides=meta_xml)
                 val = validate_scaffold(pathlib.Path(res["target_dir"]), params)
                 self._send_json({"ok": val["overall_pass"], "scaffold": res, "validation": val})
                 return
             if clean_path == "/api/validate":
-                params, cert_pem = self._extract_params_and_cert(body)
-                res = scaffold_from_params(params, cert_pem_override=cert_pem)
+                params, cert_pem, meta_xml = self._extract_params_and_assets(body)
+                res = scaffold_from_params(params, cert_pem_override=cert_pem, metadata_xml_overrides=meta_xml)
                 val = validate_scaffold(pathlib.Path(res["target_dir"]), params)
                 self._send_json({"ok": val["overall_pass"], "validation": val})
                 return

@@ -19,10 +19,19 @@
         <span class="g-yellow"></span>
         <span class="g-green"></span>
       </div>
-      <h1 class="brand-title">
-        <span>GE ↔ SAP Setup Studio</span>
-        <span class="brand-subtitle">Parameter-Driven Installer</span>
-      </h1>
+      <div class="brand-stack">
+        <h1 class="brand-title">
+          <span>GE ↔ SAP Setup Studio</span>
+          <span class="brand-subtitle">Parameter-Driven Installer</span>
+        </h1>
+        <div class="brand-attribution">
+          <span>Powered by</span>
+          <a href="https://github.com/srimanas-sap/ge-sap-skills" target="_blank" rel="noopener noreferrer" title="Inspect the open 4-skill Antigravity pack powering this installer">Antigravity GE↔SAP Skills</a>
+          <span aria-hidden="true">·</span>
+          <span>Built on open-source</span>
+          <a href="https://github.com/oisee/odata_mcp_go" target="_blank" rel="noopener noreferrer" title="Unmodified MIT-licensed SAP OData MCP Server">MIT oisee/odata_mcp_go</a>
+        </div>
+      </div>
     </div>
 
     <div class="top-bar-actions">
@@ -38,6 +47,10 @@
         <span class="material-symbols-outlined" style="font-size:15px">shield_lock</span>
         <span id="chip-autonomy-label">read_only</span>
       </span>
+      <button type="button" id="btn-open-troubleshooting" class="m3-assist-chip" title="Open error lookup & copyable gcloud / BigQuery diagnostic commands">
+        <span class="material-symbols-outlined" style="font-size:16px">troubleshoot</span>
+        <span>Troubleshooting</span>
+      </button>
       <button type="button" id="btn-open-registry" class="m3-assist-chip" title="View recorded SAP agents, prevent naming collisions & export/import registry">
         <span class="material-symbols-outlined" style="font-size:16px">inventory_2</span>
         <span id="registry-btn-label">Registry (0)</span>
@@ -98,6 +111,10 @@
 
   <div id="registry-backdrop" class="registry-backdrop" hidden>
     <aside id="registry-drawer" class="registry-drawer" role="dialog" aria-modal="true" aria-label="Agent Deployment Registry"></aside>
+  </div>
+
+  <div id="troubleshooting-backdrop" class="registry-backdrop" hidden>
+    <aside id="troubleshooting-drawer" class="registry-drawer troubleshooting-drawer" role="dialog" aria-modal="true" aria-label="Troubleshooting and Diagnostics"></aside>
   </div>
 
   <div id="toast" class="toast" role="status" aria-live="polite"></div>

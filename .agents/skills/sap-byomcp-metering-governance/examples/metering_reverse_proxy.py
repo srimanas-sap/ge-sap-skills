@@ -100,9 +100,9 @@ SAP_CA_CERT_PATH = os.environ.get("SAP_CA_CERT_PATH", "/app/certs/sap_icm_cert.c
 TELEMETRY_EVENT_TYPE = os.environ.get("TELEMETRY_EVENT_TYPE", "sap_byomcp_telemetry").strip()
 
 BTP_DEST_TIMEOUT_S = float(os.environ.get("BTP_DEST_TIMEOUT_S", "20.0"))
-MCP_UPSTREAM_TIMEOUT_S = float(os.environ.get("MCP_UPSTREAM_TIMEOUT_S", "30.0"))
+MCP_UPSTREAM_TIMEOUT_S = float(os.environ.get("MCP_UPSTREAM_TIMEOUT_S", "90.0"))
 SAP_CONNECT_TIMEOUT_S = float(os.environ.get("SAP_CONNECT_TIMEOUT_S", "8.0"))
-SAP_READ_TIMEOUT_S = float(os.environ.get("SAP_READ_TIMEOUT_S", "30.0"))
+SAP_READ_TIMEOUT_S = float(os.environ.get("SAP_READ_TIMEOUT_S", "65.0"))
 SAP_SCHEMA_TIMEOUT_S = float(os.environ.get("SAP_SCHEMA_TIMEOUT_S", "120.0"))
 SAP_WARMUP_TIMEOUT_S = float(os.environ.get("SAP_WARMUP_TIMEOUT_S", "180.0"))
 LOOPBACK_ALLOWED_HOSTS = tuple(
@@ -139,6 +139,22 @@ def redact(text: Any) -> str:
     for pat, repl in _REDACT_PATTERNS:
         out = pat.sub(repl, out)
     return out
+
+
+_HTML_STYLE_SCRIPT_RE = re.compile(r"(?is)<(style|script)\b[^>]*>.*?</\1>")
+_HTML_TAG_RE = re.compile(r"(?s)<[^>]+>")
+
+
+def _format_egress_error_preview(body: bytes, content_type: str, limit: int = 240) -> str:
+    """Return a concise, redacted preview for HTTP >=400 or non-JSON SAP/APIM responses."""
+    raw = body[:16384].decode("utf-8", errors="replace")
+    if "html" in (content_type or "").lower() or raw.lstrip().lower().startswith(("<html", "<!doctype")):
+        cleaned = _HTML_STYLE_SCRIPT_RE.sub(" ", raw)
+        cleaned = _HTML_TAG_RE.sub(" ", cleaned)
+    else:
+        cleaned = raw
+    collapsed = re.sub(r"\s+", " ", cleaned).strip()
+    return redact(collapsed[:limit])
 
 
 class ZeroLeakFilter(logging.Filter):
@@ -639,14 +655,58 @@ async def proxy_mcp(request: Request) -> Response:
         fwd_headers["Mcp-Session-Id"] = request.headers["mcp-session-id"]
 
     t0 = time.perf_counter()
-    async with ICM_SEMAPHORE:
-        async with httpx.AsyncClient(follow_redirects=False, timeout=MCP_UPSTREAM_TIMEOUT_S) as client:
-            resp = await client.request(
-                method=request.method,
-                url=upstream_url,
-                headers=fwd_headers,
-                content=raw_body,
+    try:
+        async with ICM_SEMAPHORE:
+            async with httpx.AsyncClient(follow_redirects=False, timeout=MCP_UPSTREAM_TIMEOUT_S) as client:
+                resp = await client.request(
+                    method=request.method,
+                    url=upstream_url,
+                    headers=fwd_headers,
+                    content=raw_body,
+                )
+    except (httpx.TimeoutException, httpx.RequestError) as exc:
+        latency_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+        is_timeout = isinstance(exc, httpx.TimeoutException)
+        err_status = 504 if is_timeout else 502
+        err_decision = "SAP_UPSTREAM_TIMEOUT" if is_timeout else "SAP_UPSTREAM_UNREACHABLE"
+        logging.getLogger("uvicorn.error").warning(
+            "Upstream MCP %s on /mcp/%s (%s): %s",
+            err_decision,
+            slug,
+            crud_verb,
+            redact(f"{type(exc).__name__}: {exc}"),
+        )
+        if is_timeout and is_mutating:
+            err_msg = (
+                "SAP ERP did not respond before the upstream timeout; the write/create may have already "
+                "committed in SAP. Query SAP to verify whether the document was created before retrying "
+                "so duplicate ERP documents are not created."
             )
+        elif is_timeout:
+            err_msg = "SAP ERP upstream request timed out. Narrow your OData $filter/$top query or retry."
+        else:
+            err_msg = "Upstream SAP MCP worker or Gateway connection error."
+        synthesized = {
+            "jsonrpc": "2.0",
+            "id": rpc_json.get("id", 0),
+            "error": {"code": -32603, "message": err_msg},
+        }
+        err_bytes = json.dumps(synthesized).encode("utf-8")
+        _emit_structured_telemetry({
+            "caller_hash": caller_ref,
+            "service_slug": slug,
+            "mcp_method": mcp_method,
+            "tool_name": tool_name,
+            "crud_verb": crud_verb,
+            "digital_access_category": da_category,
+            "billable_items": 0,
+            "status_code": err_status,
+            "latency_ms": latency_ms,
+            "response_bytes": len(err_bytes),
+            "estimated_llm_tokens": round(len(err_bytes) / 4),
+            "policy_decision": err_decision,
+        })
+        return Response(content=err_bytes, status_code=200, headers={"content-type": "application/json"})
 
     latency_ms = round((time.perf_counter() - t0) * 1000.0, 1)
     resp_content = resp.content
@@ -872,6 +932,15 @@ async def _loopback_sap_egress(request: Request) -> Response:
 
     if status == 200 and is_schema_introspection and clean_path.endswith("/$metadata") and body:
         _METADATA_CACHE[clean_path] = (body, safe_headers)
+    if not is_schema_introspection:
+        ct = safe_headers.get("content-type", "")
+        preview = ""
+        if status >= 400 or "json" not in ct.lower():
+            preview = f" body={_format_egress_error_preview(body, ct)}"
+        sys.stderr.write(
+            f"[egress] {request.method} /{clean_path} -> HTTP {status} ct={ct} bytes={len(body)}{preview}\n"
+        )
+        sys.stderr.flush()
     out_resp = Response(content=body, status_code=status, headers=safe_headers)
     for cookie_hdr in set_cookies:
         out_resp.headers.append("set-cookie", cookie_hdr)
