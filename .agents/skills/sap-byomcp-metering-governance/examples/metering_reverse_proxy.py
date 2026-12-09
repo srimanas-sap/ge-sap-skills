@@ -115,6 +115,23 @@ SAP_ODATA_ROOT_PREFIXES = tuple(
     for p in os.environ.get("SAP_ODATA_ROOT_PREFIXES", "sap/opu/odata,sap/opu/odata4").split(",")
     if p.strip()
 )
+BTP_METADATA_DESTINATION_NAME = os.environ.get("BTP_METADATA_DESTINATION_NAME", "").strip()
+SAP_METADATA_DIR = os.environ.get("SAP_METADATA_DIR", "/app/metadata").strip()
+
+
+def _parse_configured_service_paths() -> dict[str, str]:
+    raw = os.environ.get("ODATA_SERVICES_MAP", "").strip()
+    out: dict[str, str] = {}
+    for item in raw.split(","):
+        if "=" in item:
+            slug, path = item.split("=", 1)
+            clean_p = path.strip().strip("/")
+            if slug.strip() and clean_p:
+                out[clean_p] = slug.strip()
+    return out
+
+
+CONFIGURED_SERVICE_PATHS = _parse_configured_service_paths()
 
 
 def redact(text: Any) -> str:
@@ -260,6 +277,64 @@ async def _resolve_sap_auth_header(incoming_auth_hdr: str) -> tuple[str, dict[st
             if hdr_name and hdr_name.lower() != "authorization":
                 extra[hdr_name] = str(prop_v)
     return resolved_auth, extra
+
+
+async def _resolve_btp_metadata_auth_header() -> tuple[str, dict[str, str]] | None:
+    """Optional technical BTP Destination auth for startup $metadata warmup (no user JWT)."""
+    if not BTP_METADATA_DESTINATION_NAME:
+        return None
+    dest_token_url = os.environ.get("BTP_DEST_TOKEN_URL", "").strip()
+    dest_api_url = os.environ.get("BTP_DEST_API_URL", "").strip().rstrip("/")
+    dest_client_id = os.environ.get("BTP_DEST_CLIENT_ID", "").strip()
+    dest_client_secret = os.environ.get("BTP_DEST_CLIENT_SECRET", "").strip()
+    if not (dest_token_url and dest_api_url and dest_client_id and dest_client_secret):
+        return None
+
+    async with httpx.AsyncClient(follow_redirects=False, timeout=BTP_DEST_TIMEOUT_S) as client:
+        tok_resp = await client.post(
+            dest_token_url,
+            auth=httpx.BasicAuth(dest_client_id, dest_client_secret),
+            data={"grant_type": "client_credentials"},
+        )
+        tok_resp.raise_for_status()
+        dest_svc_token = tok_resp.json()["access_token"]
+        dest_resp = await client.get(
+            f"{dest_api_url}/destination-configuration/v1/destinations/{BTP_METADATA_DESTINATION_NAME}",
+            headers={"Authorization": f"Bearer {dest_svc_token}"},
+        )
+        dest_resp.raise_for_status()
+        dest_payload = dest_resp.json()
+
+    auth_tokens = dest_payload.get("authTokens") or []
+    if not auth_tokens:
+        return None
+    tok0 = auth_tokens[0]
+    hdr_obj = tok0.get("http_header") or {}
+    val = str(hdr_obj.get("value") or "").strip()
+    if not val and tok0.get("value"):
+        val = f"{str(tok0.get('type') or 'Bearer').strip()} {str(tok0['value']).strip()}"
+    if not val:
+        return None
+    return val, {}
+
+
+def _load_bundled_metadata_xml(clean_path: str) -> bytes | None:
+    """Optionally load pre-exported static OData $metadata XML (schema-only, 0 business data)."""
+    if not clean_path.endswith("/$metadata") or not SAP_METADATA_DIR:
+        return None
+    svc_root = clean_path[: -len("/$metadata")].strip("/")
+    slug = CONFIGURED_SERVICE_PATHS.get(svc_root)
+    candidates = []
+    if slug:
+        candidates.append(os.path.join(SAP_METADATA_DIR, f"{slug}.xml"))
+    last_seg = svc_root.rsplit("/", 1)[-1]
+    if last_seg:
+        candidates.append(os.path.join(SAP_METADATA_DIR, f"{last_seg}.xml"))
+    for fp in candidates:
+        if os.path.isfile(fp):
+            with open(fp, "rb") as fh:
+                return fh.read()
+    return None
 
 
 def _hash_caller(auth_hdr: str) -> str:
@@ -655,9 +730,17 @@ async def _fetch_sap_upstream(
     if caller_auth:
         headers["Authorization"] = caller_auth
     elif is_schema_introspection:
-        req_auth = _load_startup_metadata_auth()
-        if req_auth is None:
-            return 503, b'{"error":"Startup $metadata credentials not configured."}', {"content-type": "application/json"}, []
+        bundled = _load_bundled_metadata_xml(sap_path.strip("/"))
+        if bundled:
+            return 200, bundled, {"content-type": "application/xml; charset=utf-8"}, []
+        btp_meta = await _resolve_btp_metadata_auth_header()
+        if btp_meta:
+            headers["Authorization"] = btp_meta[0]
+            headers.update(btp_meta[1])
+        else:
+            req_auth = _load_startup_metadata_auth()
+            if req_auth is None:
+                return 503, b'{"error":"Startup $metadata credentials not configured."}', {"content-type": "application/json"}, []
     else:
         return (
             401,
@@ -753,7 +836,7 @@ async def _loopback_sap_egress(request: Request) -> Response:
         cached_body, cached_hdrs = _METADATA_CACHE[clean_path]
         return Response(content=cached_body, status_code=200, headers=cached_hdrs)
 
-    is_service_doc = any(
+    is_service_doc = clean_path in CONFIGURED_SERVICE_PATHS or any(
         clean_path.startswith(pfx) and "/" not in clean_path[len(pfx):].strip("/")
         for pfx in SAP_ODATA_ROOT_PREFIXES
     )

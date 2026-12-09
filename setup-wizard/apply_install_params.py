@@ -1069,7 +1069,13 @@ def scaffold_from_params(
                 encoding="utf-8",
             )
             generated_files.append("certs/README.txt")
-        generated_files.extend(["Dockerfile", ".dockerignore", "entrypoint.sh", "metering_reverse_proxy.py", "requirements.txt", "hints.json"])
+        meta_dir = target_dir / "metadata"
+        meta_dir.mkdir(exist_ok=True)
+        (meta_dir / "README.txt").write_text(
+            "Optional: for OAuth-only SAP BTP API Management / OPProxy endpoints that reject technical Basic Auth on /$metadata, place exported OData schema XML here as <slug>.xml (schema only, zero business data).\n",
+            encoding="utf-8",
+        )
+        generated_files.extend(["Dockerfile", ".dockerignore", "entrypoint.sh", "metering_reverse_proxy.py", "requirements.txt", "hints.json", "metadata/README.txt"])
 
     # 5. ADK Agent Engine files (Options 1, 2, 3, 5 when Pattern B)
     if fd_cfg["frontdoor_pattern"] == "adk_agent_engine":

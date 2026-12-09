@@ -31,6 +31,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY hints.json /app/hints.json
+COPY metadata/ /app/metadata/
 COPY metering_reverse_proxy.py /app/metering_reverse_proxy.py
 COPY entrypoint.sh /app/entrypoint.sh
 RUN chmod +x /app/entrypoint.sh && chown -R mcpuser:mcpuser /app
