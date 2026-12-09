@@ -1463,6 +1463,30 @@ function renderStep4() {
             <input type="text" class="mono" list="dl-gsm-secrets" data-bind="auth.sap_metadata_password_gsm_secret" value="${esc(state.auth.sap_metadata_password_gsm_secret)}" placeholder="e.g. sap-metadata-password">
           </div>
         </div>
+        <div style="margin-top:4px;padding:12px 14px;border-radius:12px;border:1px solid var(--md-sys-color-outline-variant);background:var(--md-sys-color-surface-container-low);display:flex;flex-direction:column;gap:8px">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+            <strong style="font-size:12.5px">Outbound OData Path(s) on This Host (SAP API Management Proxy Alias)</strong>
+            <span class="pill-tag blue">Step 1 selects SAP Service · Override Path Here if Using APIM</span>
+          </div>
+          <div class="field-hint">Keep <code>/sap/opu/odata/sap/...</code> for pass-through proxies, or replace with your SAP Integration Suite API Proxy Base Path (e.g. <code>/MS_DEMOS_API_SALES_ORDER_SRV/</code>).</div>
+          ${getSelectedApis()
+            .map((a) => {
+              const idx = state.apis.indexOf(a);
+              const base = (state.auth.sap_base_url || 'https://<tenant>.apimanagement.<region>.hana.ondemand.com').replace(/\/+$/, '');
+              const p = a.odata_path.startsWith('/') ? a.odata_path : `/${a.odata_path}`;
+              return `
+                <div class="grid-2" style="align-items:center;gap:10px">
+                  <div class="field">
+                    <label><code>${esc(a.slug)}</code> · ${esc(a.service_name)}</label>
+                    <input type="text" class="mono" data-edit-api-path="${idx}" value="${esc(a.odata_path)}" placeholder="/MS_DEMOS_${esc(a.service_name)}/">
+                  </div>
+                  <div class="field-hint" style="word-break:break-all">
+                    Live Target URL:<br><code data-live-url-preview="${idx}">${esc(base + p)}</code>
+                  </div>
+                </div>`;
+            })
+            .join('')}
+        </div>
         <label class="checkbox-banner ${state.auth.use_public_ca ? 'checked' : ''}" style="padding:10px 14px">
           <input type="checkbox" id="chk-use-public-ca" ${state.auth.use_public_ca ? 'checked' : ''}>
           <div style="font-size:12.5px">
@@ -2762,6 +2786,22 @@ function attachStageEvents() {
     btnGcpDiscover.addEventListener('click', () => runGcpAutoDiscover());
   }
 
+  stage.querySelectorAll('[data-edit-api-path]').forEach((input) => {
+    input.addEventListener('input', (e) => {
+      const idx = Number(input.dataset.editApiPath);
+      if (!state.apis[idx]) return;
+      let val = e.target.value.trim();
+      if (val && !val.startsWith('/')) val = `/${val}`;
+      state.apis[idx].odata_path = val;
+      const preview = stage.querySelector(`[data-live-url-preview="${idx}"]`);
+      if (preview) {
+        const base = (state.auth.sap_base_url || 'https://<tenant>.apimanagement.<region>.hana.ondemand.com').replace(/\/+$/, '');
+        preview.textContent = base + val;
+      }
+      saveDraftToLocal();
+    });
+  });
+
   // Step 4 field bindings
   stage.querySelectorAll('[data-bind]').forEach((input) => {
     const evt = input.tagName === 'SELECT' ? 'change' : 'input';
@@ -2770,6 +2810,13 @@ function attachStageEvents() {
       const prevVal = state[section][key];
       const nextVal = e.target.value.trim();
       state[section][key] = nextVal;
+      if (section === 'auth' && key === 'sap_base_url') {
+        const base = (nextVal || 'https://<tenant>.apimanagement.<region>.hana.ondemand.com').replace(/\/+$/, '');
+        stage.querySelectorAll('[data-live-url-preview]').forEach((el) => {
+          const apiObj = state.apis[Number(el.dataset.liveUrlPreview)];
+          if (apiObj) el.textContent = base + (apiObj.odata_path.startsWith('/') ? apiObj.odata_path : `/${apiObj.odata_path}`);
+        });
+      }
 
       // Day-0 blank-project ergonomics: auto-suggest bucket & Agent Engine SA from Project ID
       if (section === 'gcp' && key === 'project_id' && nextVal) {
