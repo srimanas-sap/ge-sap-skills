@@ -792,30 +792,22 @@ function detectMissingLiveFields(params) {
 }
 
 function updateTopBarAndRail() {
-  const hostedChip = document.getElementById('chip-hosting-mode');
-  if (hostedChip) hostedChip.style.display = serverCapabilities.hosted_stateless ? 'inline-flex' : 'none';
+  const statelessItem = document.getElementById('guardrail-stateless');
+  if (statelessItem) statelessItem.style.display = serverCapabilities.hosted_stateless ? 'flex' : 'none';
   const regLabel = document.getElementById('registry-btn-label');
   if (regLabel) regLabel.textContent = `Registry (${registryEntries.length})`;
-
-  const execChip = document.getElementById('chip-exec-mode');
-  const execLabel = document.getElementById('chip-exec-label');
-  if (state.allApisEnabled) {
-    execChip.className = 'status-chip live';
-    execChip.querySelector('.material-symbols-outlined').textContent = 'rocket_launch';
-    execLabel.textContent = 'Live Deploy Ready';
-  } else {
-    execChip.className = 'status-chip dryrun';
-    execChip.querySelector('.material-symbols-outlined').textContent = 'science';
-    execLabel.textContent = 'Offline Dry-Run';
-  }
-
-  document.getElementById('chip-autonomy-label').textContent = state.autonomy.mode;
 
   const opt = getCurrentIntegration();
   const selectedCount = getSelectedApis().length;
   const enabledCount = getSelectedApis().filter((a) => a.enabled_in_sap).length;
   const params = buildInstallParams();
   const missingCount = detectMissingLiveFields(params).length;
+
+  const step4Meta = state.gcp.project_id
+    ? `${state.gcp.project_id} (${missingCount ? `${missingCount} left` : 'ready'})`
+    : serverCapabilities.hosted_stateless
+    ? `${missingCount} required fields`
+    : 'Enter SAP & GCP params';
 
   const steps = [
     {
@@ -839,13 +831,17 @@ function updateTopBarAndRail() {
     {
       num: 4,
       title: 'Endpoints & GCP Params',
-      meta: state.gcp.project_id ? `${state.gcp.project_id} (${missingCount} missing)` : 'Click Auto-Detect or fill',
+      meta: step4Meta,
       done: state.step > 4 && detectSecurityWarnings(params).length === 0 && missingCount === 0
     },
     {
       num: 5,
-      title: 'Review, Scaffold & Validate',
-      meta: state.lastRunResult?.validation?.overall_pass ? 'Local Checks Passed' : 'Generate & Test',
+      title: 'Review, Validate & Deploy',
+      meta: state.lastRunResult?.validation?.overall_pass
+        ? 'Checks Passed · Ready'
+        : serverCapabilities.hosted_stateless
+        ? 'Download Cloud Shell Bundle'
+        : 'Validate & Launch',
       done: Boolean(state.lastRunResult?.validation?.overall_pass)
     }
   ];
@@ -1032,13 +1028,24 @@ function renderStep1() {
   return `
     <div class="hero-header">
       <div>
-        <div class="hero-kicker">Step 1 of 5 · Skill 0 (sap-usecase-api-advisor)</div>
+        <div class="hero-kicker">Step 1 of 5 · Use Case &amp; SAP APIs</div>
         <h2 class="hero-title">Define Your Business Use Case &amp; Recommended SAP APIs</h2>
-        <p class="hero-desc">Choose an industry blueprint—or pick <strong>Custom SAP Use Case</strong> to auto-discover SAP S/4HANA or ECC OData APIs from a plain-English problem description.</p>
+        <p class="hero-desc">Choose an industry blueprint—or click <strong>Custom Use Case</strong> to auto-discover SAP S/4HANA or ECC OData APIs from a plain-English problem description.</p>
+        <div class="how-it-works-strip" aria-label="How it works">
+          <span><strong>How it works:</strong></span>
+          <span class="how-step-pill"><b>1</b> Pick or discover SAP APIs</span>
+          <span aria-hidden="true">→</span>
+          <span class="how-step-pill"><b>2</b> Configure Auth &amp; GCP</span>
+          <span aria-hidden="true">→</span>
+          <span class="how-step-pill"><b>3</b> Download &amp; run in Cloud Shell</span>
+        </div>
       </div>
-      <div class="segmented-group" role="group" aria-label="SAP Edition">
-        <button type="button" class="segmented-btn ${state.sapEdition === 'SAP S/4HANA' ? 'active' : ''}" data-edition="SAP S/4HANA">SAP S/4HANA</button>
-        <button type="button" class="segmented-btn ${state.sapEdition === 'SAP ECC 6.0' ? 'active' : ''}" data-edition="SAP ECC 6.0">SAP ECC 6.0</button>
+      <div class="edition-wrap">
+        <div class="segmented-group" role="group" aria-label="SAP Edition" title="Tailors SAP Basis Handoff and Custom Discovery for S/4HANA OData APIs vs. ECC 6.0 /nSEGW BAPI wrappers">
+          <button type="button" class="segmented-btn ${state.sapEdition === 'SAP S/4HANA' ? 'active' : ''}" data-edition="SAP S/4HANA">SAP S/4HANA</button>
+          <button type="button" class="segmented-btn ${state.sapEdition === 'SAP ECC 6.0' ? 'active' : ''}" data-edition="SAP ECC 6.0">SAP ECC 6.0</button>
+        </div>
+        <div class="edition-caption">Tailors Basis Handoff &amp; Discovery (S/4HANA OData vs. ECC <code>/nSEGW</code> BAPIs)</div>
       </div>
     </div>
 
@@ -1047,7 +1054,10 @@ function renderStep1() {
     <section class="m3-card">
       <div class="m3-card-header">
         <div class="m3-card-title"><span class="material-symbols-outlined">category</span>Industry Use-Case Blueprints</div>
-        <span class="pill-tag green">SAP Core · Modular Plug-In Ready</span>
+        <button type="button" id="btn-jump-custom-uc" class="btn btn-tonal btn-sm">
+          <span class="material-symbols-outlined" style="font-size:16px">auto_awesome</span>
+          <span>+ Custom Use Case (Auto-Discover APIs)</span>
+        </button>
       </div>
       <div class="grid-2">${cards}</div>
       ${customDiscoveryHtml}
@@ -2589,6 +2599,31 @@ function attachStageEvents() {
     });
   });
 
+  const btnJumpCustom = document.getElementById('btn-jump-custom-uc');
+  if (btnJumpCustom) {
+    btnJumpCustom.addEventListener('click', () => {
+      const uc = INDUSTRY_USE_CASES.find((u) => u.id === 'custom_sap_usecase');
+      if (!uc) return;
+      state.useCaseId = uc.id;
+      state.customUseCaseName = '';
+      state.customIndustry = '';
+      state.discoveryResult = null;
+      state.discoveryError = '';
+      state.apis = cloneUseCaseApis(uc);
+      state.allApisEnabled = false;
+      state.auth.oauth_scopes_override = '';
+      state.lastRunResult = null;
+      render();
+      setTimeout(() => {
+        const descEl = document.getElementById('input-custom-uc-desc');
+        if (descEl) {
+          descEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          descEl.focus();
+        }
+      }, 40);
+    });
+  }
+
   const applyDiscoveredResult = (res) => {
     state.apis = (res.apis || []).map((a) => ({
       slug: a.slug,
@@ -3631,6 +3666,7 @@ document.getElementById('registry-backdrop')?.addEventListener('click', (e) => {
 });
 
 document.getElementById('btn-reset-wizard').addEventListener('click', () => {
+  if (!window.confirm('Reset all Setup Studio inputs back to blank defaults?')) return;
   try { localStorage.removeItem(DRAFT_STORAGE_KEY); } catch {}
   ephemeralByokKey = '';
   uploadedMetadataXmls = {};
@@ -3678,7 +3714,7 @@ async function bootstrap() {
           const chipUser = document.getElementById('chip-user-auth');
           const emailSpan = document.getElementById('chip-user-email');
           const signOutBtn = document.getElementById('btn-sign-out');
-          if (me.email && chipUser && emailSpan) {
+          if (me.mode !== 'passcode' && me.email && me.email.includes('@') && chipUser && emailSpan) {
             emailSpan.textContent = me.email;
             chipUser.style.display = 'inline-flex';
           }

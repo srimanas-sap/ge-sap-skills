@@ -410,12 +410,11 @@ class AuthGate:
   :root {{ --blue:#1a73e8; --ink:#202124; --sub:#5f6368; --bg:#f8f9fa; --border:#dadce0; --err-bg:#fce8e6; --err:#c5221f; }}
   * {{ box-sizing:border-box; }}
   body {{ margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center; background:var(--bg); font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif; color:var(--ink); padding:24px; }}
-  .card {{ width:100%; max-width:440px; background:#fff; border:1px solid var(--border); border-radius:20px; padding:32px 28px; box-shadow:0 4px 20px rgba(32,33,36,0.06); }}
-  .dots {{ display:flex; gap:6px; margin-bottom:14px; }}
-  .dots span {{ width:10px; height:10px; border-radius:50%; display:inline-block; }}
-  .d1 {{ background:#4285f4; }} .d2 {{ background:#ea4335; }} .d3 {{ background:#fbbc04; }} .d4 {{ background:#34a853; }}
-  .pill {{ display:inline-block; font-size:11px; font-weight:700; letter-spacing:.04em; text-transform:uppercase; color:#174ea6; background:#e8f0fe; padding:4px 10px; border-radius:999px; margin-bottom:10px; }}
+  .card {{ width:100%; max-width:450px; background:#fff; border:1px solid var(--border); border-radius:20px; padding:32px 28px; box-shadow:0 4px 20px rgba(32,33,36,0.06); }}
+  .brand-mark {{ width:36px; height:36px; border-radius:10px; background:linear-gradient(135deg,#1a73e8 0%,#0d652d 100%); color:#fff; display:inline-flex; align-items:center; justify-content:center; font-weight:700; font-size:15px; margin-bottom:14px; letter-spacing:-.02em; }}
+  .pill {{ display:inline-block; font-size:11px; font-weight:700; letter-spacing:.04em; text-transform:uppercase; color:#174ea6; background:#e8f0fe; padding:4px 10px; border-radius:999px; margin-bottom:10px; margin-left:8px; vertical-align:top; margin-top:6px; }}
   h1 {{ margin:0 0 8px; font-size:21px; line-height:1.25; }}
+  h1 sup {{ color:var(--blue); font-size:14px; }}
   p {{ margin:0 0 20px; font-size:13.5px; color:var(--sub); line-height:1.5; }}
   .banner {{ border-radius:12px; padding:12px 14px; font-size:13px; margin-bottom:18px; line-height:1.45; }}
   .banner.err {{ background:var(--err-bg); color:var(--err); border:1px solid #f6aea9; }}
@@ -428,18 +427,22 @@ class AuthGate:
   .btn-primary {{ padding:11px 16px; border-radius:999px; border:none; background:var(--blue); color:#fff; font-size:14px; font-weight:600; cursor:pointer; }}
   .btn-primary:hover {{ background:#1765cc; }}
   .meta {{ margin-top:16px; font-size:12px; color:var(--sub); text-align:center; }}
-  .foot {{ margin-top:20px; padding-top:14px; border-top:1px solid #eee; font-size:11.5px; color:var(--sub); line-height:1.45; }}
+  .foot {{ margin-top:20px; padding-top:14px; border-top:1px solid #eee; font-size:11.5px; color:var(--sub); line-height:1.5; }}
+  .foot a {{ color:var(--blue); text-decoration:none; font-weight:600; }}
+  .foot a:hover {{ text-decoration:underline; }}
 </style>
 </head>
 <body>
   <main class="card">
-    <div class="dots" aria-hidden="true"><span class="d1"></span><span class="d2"></span><span class="d3"></span><span class="d4"></span></div>
-    <div class="pill">Controlled Pilot Access</div>
-    <h1>GE ↔ SAP Setup Studio</h1>
+    <div><span class="brand-mark" aria-hidden="true">SAP</span><span class="pill">Controlled Pilot Access</span></div>
+    <h1>GE ↔ SAP Setup Studio<sup>*</sup></h1>
     <p>Sign in to configure SAP OData APIs, Day-1 governance guardrails, and Cloud Shell deployment bundles for Google Cloud Gemini Enterprise.</p>
     {err_block}
     {action_html}
-    <div class="foot">100% stateless hosted mode · Zero customer data or SAP certificates persisted on server · Zero-privilege runtime Service Account.</div>
+    <div class="foot">
+      100% stateless hosted mode · Zero customer data or SAP certificates persisted on server.<br>
+      <strong>* Community Open-Source Accelerator — Not an Official Google Product or Service.</strong> Built on <a href="https://github.com/srimanas-sap/ge-sap-skills" target="_blank" rel="noopener noreferrer">Antigravity GE↔SAP Skills</a> &amp; MIT <a href="https://github.com/oisee/odata_mcp_go" target="_blank" rel="noopener noreferrer">oisee/odata_mcp_go</a>. Provided "AS IS" without warranty or Google Cloud SLA.
+    </div>
   </main>
 </body>
 </html>"""

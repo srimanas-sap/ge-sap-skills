@@ -13,16 +13,13 @@
 <body>
   <header class="m3-top-app-bar">
     <div class="m3-brand">
-      <div class="google-dots" aria-hidden="true">
-        <span class="g-blue"></span>
-        <span class="g-red"></span>
-        <span class="g-yellow"></span>
-        <span class="g-green"></span>
+      <div class="studio-brand-badge" aria-hidden="true">
+        <span class="material-symbols-outlined">hub</span>
       </div>
       <div class="brand-stack">
         <h1 class="brand-title">
-          <span>GE ↔ SAP Setup Studio</span>
-          <span class="brand-subtitle">Parameter-Driven Installer</span>
+          <span>GE ↔ SAP Setup Studio<a href="#oss-disclaimer" class="oss-asterisk" title="Community Open-Source Accelerator — Not an Official Google Product or Service">*</a></span>
+          <span class="brand-subtitle">Open-Source Installer</span>
         </h1>
         <div class="brand-attribution">
           <span>Powered by</span>
@@ -35,18 +32,6 @@
     </div>
 
     <div class="top-bar-actions">
-      <span id="chip-hosting-mode" class="status-chip hosted" style="display:none" title="Zero customer parameters or certificates are stored server-side">
-        <span class="material-symbols-outlined" style="font-size:15px">cloud_done</span>
-        <span>Stateless Hosted</span>
-      </span>
-      <span id="chip-exec-mode" class="status-chip dryrun">
-        <span class="material-symbols-outlined" style="font-size:15px">science</span>
-        <span id="chip-exec-label">Offline Dry-Run</span>
-      </span>
-      <span id="chip-autonomy" class="status-chip autonomy">
-        <span class="material-symbols-outlined" style="font-size:15px">shield_lock</span>
-        <span id="chip-autonomy-label">read_only</span>
-      </span>
       <button type="button" id="btn-open-troubleshooting" class="m3-assist-chip" title="Open error lookup & copyable gcloud / BigQuery diagnostic commands">
         <span class="material-symbols-outlined" style="font-size:16px">troubleshoot</span>
         <span>Troubleshooting</span>
@@ -60,11 +45,11 @@
         <span>Import JSON</span>
         <input id="import-params-input" type="file" accept="application/json,.json" hidden>
       </label>
-      <button type="button" id="btn-reset-wizard" class="m3-assist-chip" title="Reset wizard draft to defaults">
+      <button type="button" id="btn-reset-wizard" class="m3-assist-chip" title="Reset wizard draft to blank defaults">
         <span class="material-symbols-outlined" style="font-size:16px">restart_alt</span>
         <span>Reset</span>
       </button>
-      <span id="chip-user-auth" class="status-chip hosted" style="display:none" title="Authenticated pilot session">
+      <span id="chip-user-auth" class="status-chip hosted" style="display:none" title="Authenticated session">
         <span class="material-symbols-outlined" style="font-size:15px">verified_user</span>
         <span id="chip-user-email"></span>
       </span>
@@ -87,6 +72,10 @@
           <span class="material-symbols-outlined" style="font-size:16px;color:var(--md-sys-color-primary)">verified_user</span>
           Enforced Guardrails
         </h3>
+        <div id="guardrail-stateless" class="guardrail-item" style="display:none">
+          <span class="material-symbols-outlined">check_circle</span>
+          <span>Stateless · Zero Server Storage</span>
+        </div>
         <div class="guardrail-item">
           <span class="material-symbols-outlined">check_circle</span>
           <span>Zero Plaintext Secrets (GSM Only)</span>
@@ -108,6 +97,15 @@
 
     <main id="wizard-stage" class="wizard-stage" tabindex="-1"></main>
   </div>
+
+  <footer id="oss-disclaimer" class="oss-footer" role="contentinfo">
+    <span class="material-symbols-outlined" style="font-size:16px;flex-shrink:0">info</span>
+    <div>
+      <strong>* Community Open-Source Accelerator — Not an Official Google Product or Service.</strong>
+      Built on the open-source <a href="https://github.com/srimanas-sap/ge-sap-skills" target="_blank" rel="noopener noreferrer">Antigravity GE↔SAP Skills</a> pack and MIT-licensed <a href="https://github.com/oisee/odata_mcp_go" target="_blank" rel="noopener noreferrer"><code>oisee/odata_mcp_go</code></a>.
+      Provided <strong>"AS IS"</strong> without warranty, SLA, or Google Cloud Support coverage. Customers are responsible for reviewing generated configurations, IAM bindings, SAP Basis/PFCG roles, and SAP licensing prior to production use.
+    </div>
+  </footer>
 
   <div id="registry-backdrop" class="registry-backdrop" hidden>
     <aside id="registry-drawer" class="registry-drawer" role="dialog" aria-modal="true" aria-label="Agent Deployment Registry"></aside>

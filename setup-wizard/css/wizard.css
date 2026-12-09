@@ -121,6 +121,98 @@ body {
   padding: 8px 10px;
 }
 
+.studio-brand-badge {
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  background: linear-gradient(135deg, #1a73e8 0%, #0d652d 100%);
+  color: #fff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  box-shadow: 0 2px 6px rgba(26, 115, 232, 0.22);
+}
+
+.studio-brand-badge .material-symbols-outlined {
+  font-size: 20px;
+}
+
+.oss-asterisk {
+  color: var(--md-sys-color-primary);
+  font-weight: 700;
+  font-size: 14px;
+  vertical-align: super;
+  margin-left: 2px;
+  text-decoration: none;
+}
+
+.oss-asterisk:hover {
+  text-decoration: underline;
+}
+
+.oss-footer {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 12px 24px;
+  background: var(--md-sys-color-surface);
+  border-top: 1px solid var(--md-sys-color-outline-variant);
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--md-sys-color-on-surface-variant);
+}
+
+.oss-footer a {
+  color: var(--md-sys-color-primary);
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.oss-footer a:hover {
+  text-decoration: underline;
+}
+
+.how-it-works-strip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 8px;
+  font-size: 12px;
+  color: var(--md-sys-color-on-surface-variant);
+}
+
+.how-step-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: var(--radius-pill);
+  background: var(--md-sys-color-surface-container);
+  color: var(--md-sys-color-on-surface);
+  font-weight: 500;
+}
+
+.how-step-pill b {
+  color: var(--md-sys-color-primary);
+}
+
+.edition-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.edition-caption {
+  font-size: 11px;
+  color: var(--md-sys-color-on-surface-variant);
+  text-align: right;
+  max-width: 245px;
+}
+
 .google-dots {
   display: grid;
   grid-template-columns: 1fr 1fr;
