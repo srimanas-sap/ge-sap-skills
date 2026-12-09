@@ -803,9 +803,10 @@ function renderStep1() {
       </button>`;
   }).join('');
 
-  const apiRows = state.apis
-    .map(
-      (a, idx) => `
+  const apiRows = state.apis.length
+    ? state.apis
+        .map(
+          (a, idx) => `
       <tr>
         <td style="width:36px">
           <input type="checkbox" data-toggle-api="${idx}" ${a.selected ? 'checked' : ''} style="width:16px;height:16px;accent-color:var(--md-sys-color-primary);cursor:pointer">
@@ -830,8 +831,9 @@ function renderStep1() {
           </div>
         </td>
       </tr>`
-    )
-    .join('');
+        )
+        .join('')
+    : `<tr><td colspan="6" style="text-align:center;padding:18px;color:var(--md-sys-color-on-surface-variant)">No SAP OData services added yet — describe your scenario above and click <strong>Discover SAP APIs Automatically</strong>, or add a service manually below.</td></tr>`;
 
   const disc = state.useCaseId === 'custom_sap_usecase' ? state.discoveryResult : null;
   const sourceLabels = {
@@ -920,8 +922,8 @@ function renderStep1() {
              </div>
            </details>
            <div class="grid-2" style="margin-top:4px">
-             <div class="field"><label>Custom Use-Case Name</label><input type="text" id="input-custom-uc-name" value="${esc(state.customUseCaseName)}"></div>
-             <div class="field"><label>Industry / Domain</label><input type="text" id="input-custom-uc-industry" value="${esc(state.customIndustry)}"></div>
+             <div class="field"><label>Custom Use-Case Name</label><input type="text" id="input-custom-uc-name" value="${esc(state.customUseCaseName)}" placeholder="e.g. Sales Order BTP Specialist (auto-filled by Discovery)"></div>
+             <div class="field"><label>Industry / Domain</label><input type="text" id="input-custom-uc-industry" value="${esc(state.customIndustry)}" placeholder="e.g. Order-to-Cash / Finance (auto-filled by Discovery)"></div>
            </div>
          </div>`
       : '';
@@ -2395,15 +2397,16 @@ function attachStageEvents() {
       const uc = INDUSTRY_USE_CASES.find((u) => u.id === btn.dataset.selectUc);
       if (!uc) return;
       state.useCaseId = uc.id;
-      state.customUseCaseName = uc.name;
-      state.customIndustry = uc.industry;
+      const isCustomUc = uc.id === 'custom_sap_usecase';
+      state.customUseCaseName = isCustomUc ? '' : uc.name;
+      state.customIndustry = isCustomUc ? '' : uc.industry;
       state.discoveryResult = null;
       state.discoveryError = '';
       state.apis = cloneUseCaseApis(uc);
       state.allApisEnabled = false;
       const slug = uc.id.replace(/_/g, '-');
-      state.gcp.cloud_run_service = `sap-${slug.slice(0, 32)}-mcp`;
-      state.gcp.agent_display_name = `SAP ${uc.name.split('&')[0].trim()} Specialist`;
+      state.gcp.cloud_run_service = isCustomUc ? '' : `sap-${slug.slice(0, 32)}-mcp`;
+      state.gcp.agent_display_name = isCustomUc ? '' : `SAP ${uc.name.split('&')[0].trim()} Specialist`;
       state.auth.oauth_scopes_override = '';
       state.lastRunResult = null;
       render();

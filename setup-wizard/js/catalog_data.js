@@ -644,16 +644,6 @@ export const INDUSTRY_USE_CASES = [
     future_plugins: [
       'Attach additional non-SAP MCPs, legacy DBs, or GCS Data Stores in Release 2+'
     ],
-    apis: [
-      {
-        slug: 'custom_odata',
-        service_name: 'Z_CUSTOM_BUSINESS_SRV',
-        odata_path: '/sap/opu/odata/sap/Z_CUSTOM_BUSINESS_SRV/',
-        oauth_scope: 'ZZ_CUSTOM_BUSINESS_SRV_0001',
-        pfcg_objects: 'S_SERVICE, S_SCOPE',
-        entities: 'Custom Z* Entity Sets',
-        default_verbs: ['read']
-      }
-    ]
+    apis: []
   }
 ];
