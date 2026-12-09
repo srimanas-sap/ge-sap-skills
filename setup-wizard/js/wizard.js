@@ -142,6 +142,7 @@ function createInitialState() {
       sharing_scope: 'ALL_USERS',
       reasoning_engine_id: ''
     },
+    enterpriseHardeningOpen: false,
     metering: {
       bq_dataset: '',
       bq_location: '',
@@ -2018,66 +2019,74 @@ function renderStep4() {
                  </div>
                </div>
 
-               <details style="margin-top:14px;padding:12px 14px;border-radius:12px;border:1px solid var(--md-sys-color-outline-variant);background:var(--md-sys-color-surface-container-low)" ${state.gcp.enterprise_gateway === 'apigee_mcp' || state.gcp.model_armor_template ? 'open' : ''}>
-                 <summary style="cursor:pointer;font-size:12.5px;font-weight:700;display:flex;align-items:center;gap:8px">
-                   <span class="material-symbols-outlined" style="font-size:17px">admin_panel_settings</span>
-                   Enterprise Production Hardening (Optional: Max Instances, Google Cloud Model Armor, Apigee MCP Proxy · Terraform IaC Always Included)
+               <details id="details-enterprise-hardening" class="doc-drawer" style="margin-top:14px" ${state.enterpriseHardeningOpen || state.gcp.enterprise_gateway === 'apigee_mcp' || state.gcp.model_armor_template ? 'open' : ''}>
+                 <summary>
+                   <span class="doc-summary-left">
+                     <span class="material-symbols-outlined" style="font-size:18px">admin_panel_settings</span>
+                     <span>Enterprise Production Hardening <span style="font-weight:400;color:var(--md-sys-color-on-surface-variant)">(Optional: Max Instances, Google Cloud Model Armor, Apigee MCP Proxy)</span></span>
+                   </span>
+                   <span style="display:inline-flex;align-items:center;gap:8px;flex-shrink:0">
+                     <span class="pill-tag blue">Terraform IaC Included</span>
+                     <span class="material-symbols-outlined doc-chevron" aria-hidden="true">expand_more</span>
+                   </span>
                  </summary>
-                 <div class="grid-3" style="margin-top:12px">
-                   <div class="field">
-                     <label>Cloud Run Max Instances (Fleet ICM Cap)</label>
-                     <input type="number" min="1" max="50" class="mono" data-bind="gcp.cloud_run_max_instances" value="${esc(state.gcp.cloud_run_max_instances)}">
-                     <span class="field-hint">Caps fleet-wide SAP ICM concurrency (<code>${Number(state.gcp.cloud_run_max_instances || 5) * Number(state.gcp.max_concurrent_sap_calls || 10)}</code> max in-flight SAP calls).</span>
+                 <div style="padding:14px 16px 16px;border-top:1px solid var(--md-sys-color-outline-variant)">
+                   <div class="grid-3">
+                     <div class="field">
+                       <label>Cloud Run Max Instances (Fleet ICM Cap)</label>
+                       <input type="number" min="1" max="50" class="mono" data-bind="gcp.cloud_run_max_instances" value="${esc(state.gcp.cloud_run_max_instances)}">
+                       <span class="field-hint">Caps fleet-wide SAP ICM concurrency (<code>${Number(state.gcp.cloud_run_max_instances || 5) * Number(state.gcp.max_concurrent_sap_calls || 10)}</code> max in-flight SAP calls).</span>
+                     </div>
+                     <div class="field">
+                       <label>Enterprise API Gateway Layer</label>
+                       <select data-bind="gcp.enterprise_gateway" data-rerender="true">
+                         <option value="direct_cloud_run" ${state.gcp.enterprise_gateway !== 'apigee_mcp' ? 'selected' : ''}>Direct Private Cloud Run (IAM)</option>
+                         <option value="apigee_mcp" ${state.gcp.enterprise_gateway === 'apigee_mcp' ? 'selected' : ''}>Fronted by Apigee MCP Proxy Bundle</option>
+                       </select>
+                       <span class="field-hint">Exports an importable <code>apigee-proxy/</code> XML bundle &amp; <code>APIGEE_HANDOFF.md</code>.</span>
+                     </div>
+                     <div class="field">
+                       <label>Model Armor Screening Scope</label>
+                       <select data-bind="gcp.model_armor_scope">
+                         <option value="mutations" ${state.gcp.model_armor_scope !== 'all' ? 'selected' : ''}>Mutations Only (Zero Read Latency)</option>
+                         <option value="all" ${state.gcp.model_armor_scope === 'all' ? 'selected' : ''}>All MCP Tool Calls (Reads + Writes)</option>
+                       </select>
+                       <span class="field-hint">Layer-2 ML prompt-injection &amp; PII filter when template is set.</span>
+                     </div>
                    </div>
-                   <div class="field">
-                     <label>Enterprise API Gateway Layer</label>
-                     <select data-bind="gcp.enterprise_gateway" data-rerender="true">
-                       <option value="direct_cloud_run" ${state.gcp.enterprise_gateway !== 'apigee_mcp' ? 'selected' : ''}>Direct Private Cloud Run (IAM)</option>
-                       <option value="apigee_mcp" ${state.gcp.enterprise_gateway === 'apigee_mcp' ? 'selected' : ''}>Fronted by Apigee MCP Proxy Bundle</option>
-                     </select>
-                     <span class="field-hint">Exports an importable <code>apigee-proxy/</code> XML bundle &amp; <code>APIGEE_HANDOFF.md</code>.</span>
+                   <div class="grid-2" style="margin-top:10px">
+                     <div class="field">
+                       <label>Google Cloud Model Armor Template Resource Name (Optional)</label>
+                       <input type="text" class="mono" data-bind="gcp.model_armor_template" value="${esc(state.gcp.model_armor_template)}" placeholder="projects/my-proj/locations/us-central1/templates/sap-guard">
+                       <span class="field-hint">Auto-enables <code>modelarmor.googleapis.com</code> &amp; grants <code>roles/modelarmor.user</code> to Runtime SA.</span>
+                     </div>
+                     <div class="field" style="justify-content:center">
+                       <label class="checkbox-banner ${state.gcp.model_armor_fail_closed ? 'checked' : ''}" style="padding:10px 12px;margin-top:14px">
+                         <input type="checkbox" data-bind-bool="gcp.model_armor_fail_closed" ${state.gcp.model_armor_fail_closed ? 'checked' : ''}>
+                         <div style="font-size:12px">
+                           <strong>Model Armor Fail-Closed (Recommended for Prod)</strong>
+                           <div class="field-hint">Block tool calls with <code>403</code> if Model Armor API is unreachable.</div>
+                         </div>
+                       </label>
+                     </div>
                    </div>
-                   <div class="field">
-                     <label>Model Armor Screening Scope</label>
-                     <select data-bind="gcp.model_armor_scope">
-                       <option value="mutations" ${state.gcp.model_armor_scope !== 'all' ? 'selected' : ''}>Mutations Only (Zero Read Latency)</option>
-                       <option value="all" ${state.gcp.model_armor_scope === 'all' ? 'selected' : ''}>All MCP Tool Calls (Reads + Writes)</option>
-                     </select>
-                     <span class="field-hint">Layer-2 ML prompt-injection &amp; PII filter when template is set.</span>
-                   </div>
+                   ${
+                     state.gcp.enterprise_gateway === 'apigee_mcp'
+                       ? `<div class="grid-2" style="margin-top:10px;padding-top:10px;border-top:1px dashed var(--md-sys-color-outline-variant)">
+                            <div class="field">
+                              <label>Apigee Host Base URL<span class="req-star">*</span></label>
+                              <input type="url" class="mono" data-bind="gcp.apigee_base_url" value="${esc(state.gcp.apigee_base_url)}" placeholder="https://api.company.com">
+                              <span class="field-hint">Apigee environment group HTTPS hostname (replaces raw <code>*.run.app</code> in ADK/GE config).</span>
+                            </div>
+                            <div class="field">
+                              <label>Apigee Proxy Base Path</label>
+                              <input type="text" class="mono" data-bind="gcp.apigee_proxy_basepath" value="${esc(state.gcp.apigee_proxy_basepath)}" placeholder="/sap-mcp">
+                              <span class="field-hint">BasePath mounted in <code>apigee-proxy/apiproxy/proxies/default.xml</code>.</span>
+                            </div>
+                          </div>`
+                       : ''
+                   }
                  </div>
-                 <div class="grid-2" style="margin-top:10px">
-                   <div class="field">
-                     <label>Google Cloud Model Armor Template Resource Name (Optional)</label>
-                     <input type="text" class="mono" data-bind="gcp.model_armor_template" value="${esc(state.gcp.model_armor_template)}" placeholder="projects/my-proj/locations/us-central1/templates/sap-guard">
-                     <span class="field-hint">Auto-enables <code>modelarmor.googleapis.com</code> &amp; grants <code>roles/modelarmor.user</code> to Runtime SA.</span>
-                   </div>
-                   <div class="field" style="justify-content:center">
-                     <label class="checkbox-banner ${state.gcp.model_armor_fail_closed ? 'checked' : ''}" style="padding:10px 12px;margin-top:14px">
-                       <input type="checkbox" data-bind-bool="gcp.model_armor_fail_closed" ${state.gcp.model_armor_fail_closed ? 'checked' : ''}>
-                       <div style="font-size:12px">
-                         <strong>Model Armor Fail-Closed (Recommended for Prod)</strong>
-                         <div class="field-hint">Block tool calls with <code>403</code> if Model Armor API is unreachable.</div>
-                       </div>
-                     </label>
-                   </div>
-                 </div>
-                 ${
-                   state.gcp.enterprise_gateway === 'apigee_mcp'
-                     ? `<div class="grid-2" style="margin-top:10px;padding-top:10px;border-top:1px dashed var(--md-sys-color-outline-variant)">
-                          <div class="field">
-                            <label>Apigee Host Base URL<span class="req-star">*</span></label>
-                            <input type="url" class="mono" data-bind="gcp.apigee_base_url" value="${esc(state.gcp.apigee_base_url)}" placeholder="https://api.company.com">
-                            <span class="field-hint">Apigee environment group HTTPS hostname (replaces raw <code>*.run.app</code> in ADK/GE config).</span>
-                          </div>
-                          <div class="field">
-                            <label>Apigee Proxy Base Path</label>
-                            <input type="text" class="mono" data-bind="gcp.apigee_proxy_basepath" value="${esc(state.gcp.apigee_proxy_basepath)}" placeholder="/sap-mcp">
-                            <span class="field-hint">BasePath mounted in <code>apigee-proxy/apiproxy/proxies/default.xml</code>.</span>
-                          </div>
-                        </div>`
-                     : ''
-                 }
                </details>
              </div>`
           : ''
@@ -3212,6 +3221,13 @@ function attachStageEvents() {
       state[section][key] = e.target.checked;
     });
   });
+
+  const detHardening = document.getElementById('details-enterprise-hardening');
+  if (detHardening) {
+    detHardening.addEventListener('toggle', () => {
+      state.enterpriseHardeningOpen = detHardening.open;
+    });
+  }
 
   const btnCopyRedirect = document.getElementById('btn-copy-redirect');
   if (btnCopyRedirect) btnCopyRedirect.addEventListener('click', () => copyText(REDIRECT_URI, 'Copied Redirect URI'));
