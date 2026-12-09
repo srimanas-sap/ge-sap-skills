@@ -31,6 +31,10 @@ if [[ "${AUTONOMY_MODE}" == "read_only" ]]; then
   export READ_ONLY_MODE="true"
 else
   export READ_ONLY_MODE="false"
+  if [[ -z "${HITL_SIGNING_SECRET:-}" && "${ALLOW_EPHEMERAL_HITL_KEY:-false}" != "true" ]]; then
+    echo "[fatal] HITL_SIGNING_SECRET (via Google Secret Manager) is required when AUTONOMY_MODE=${AUTONOMY_MODE} for multi-instance Cloud Run safety." >&2
+    exit 1
+  fi
 fi
 
 ODATA_SERVICES_MAP="${ODATA_SERVICES_MAP:?ODATA_SERVICES_MAP is required (e.g. odata=/sap/opu/odata/sap/API_SALES_ORDER_SRV/)}"
@@ -164,5 +168,6 @@ for entry in "${ENTRIES[@]}"; do
 done
 
 export UPSTREAM_MCP_ROUTES="${WORKER_ROUTES}"
+export SAP_EGRESS_HEALTH_URL="http://${SAP_EGRESS_HOST}:${SAP_EGRESS_PORT}/_internal_ready"
 echo "[init] Starting Zero-JWT-Leak Autonomy & Metering Front Proxy on ${LISTEN_HOST}:${LISTEN_PORT} (autonomy=${AUTONOMY_MODE})..."
 exec uvicorn metering_reverse_proxy:app --host "${LISTEN_HOST}" --port "${LISTEN_PORT}" --no-access-log

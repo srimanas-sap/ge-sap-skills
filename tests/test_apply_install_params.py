@@ -1,0 +1,187 @@
+"""Offline end-to-end tests for apply_install_params.py & enterprise_generators.py."""
+
+from __future__ import annotations
+
+import json
+import pathlib
+import sys
+import xml.etree.ElementTree as ET
+
+import pytest
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+WIZARD_DIR = REPO_ROOT / "setup-wizard"
+if str(WIZARD_DIR) not in sys.path:
+    sys.path.insert(0, str(WIZARD_DIR))
+
+import apply_install_params as aip  # noqa: E402
+
+
+def _base_params(opt: str = "nobtp", **overrides) -> dict:
+    params = {
+        "schema_version": "1.0",
+        "use_case": {
+            "id": "retail_otif_backorder",
+            "industry": "Retail & Supply Chain",
+            "name": "OTIF Backorder & ATP Triage",
+            "sap_edition": "SAP ECC 6.0" if opt == "app_integration_rfc" else "SAP S/4HANA",
+            "ecc_equivalent": "Wrap BAPI_SALESORDER_GETLIST, BAPI_SALESORDER_SIMULATE, and BAPI_MATERIAL_AVAILABILITY via /nSEGW.",
+            "customizing_notes": ["Verify VKORG and WERKS org restrictions."],
+        },
+        "apis": [
+            {
+                "slug": "sales_order",
+                "service_name": "API_SALES_ORDER_SRV",
+                "odata_path": "/sap/opu/odata/sap/API_SALES_ORDER_SRV/",
+                "oauth_scope": "ZAPI_SALES_ORDER_SRV_0001",
+                "pfcg_objects": "V_VBAK_VKO, V_VBAK_AAT",
+                "verbs": ["read", "create"],
+                "selected": True,
+                "enabled_in_sap": True,
+            }
+        ],
+        "all_apis_enabled": True,
+        "autonomy": {
+            "mode": "read_only",
+            "autonomous_max_amount": 5000,
+            "hitl_signing_secret_gsm_name": "",
+        },
+        "integration_option": opt,
+        "auth": {
+            "sap_base_url": "https://s4h.corp.internal:44300",
+            "sap_client": "100",
+            "use_public_ca": True,
+            "sap_metadata_user": "SAP_META_RO",
+            "sap_metadata_password_gsm_secret": "sap-metadata-password",
+            "oauth_client_id": "GE_SAP_OAUTH_CLIENT",
+            "oauth_client_secret_gsm_name": "sap-oauth-client-secret",
+            "oauth_authorize_url": "https://sap-oauth.corp.com/sap/bc/sec/oauth2/authorize",
+            "oauth_token_url": "https://sap-oauth.corp.com/sap/bc/sec/oauth2/token",
+            "btp_dest_token_url": "https://sub.authentication.us30.hana.ondemand.com/oauth/token",
+            "btp_dest_api_url": "https://destination-configuration.cfapps.us30.hana.ondemand.com",
+            "btp_destination_name": "S4HANA_PP",
+            "btp_dest_client_id": "sb-dest-cid",
+            "btp_dest_client_secret_gsm_name": "sap-btp-dest-secret",
+            "btp_mcp_server_urls": "https://sap-mcp.cfapps.us30.hana.ondemand.com/mcp",
+            "joule_agent_card_url": "https://joule.btp.corp.com/.well-known/agent.json",
+            "connection_name": "sap-ecc-rfc-conn",
+            "connection_location": "us-central1",
+            "ecc_bapi_actions": "BAPI_SALESORDER_GETLIST,BAPI_MATERIAL_AVAILABILITY",
+            "sap_snc_enabled": True,
+        },
+        "gcp": {
+            "project_id": "demo-sap-proj",
+            "region": "us-central1",
+            "ge_location": "global",
+            "gemini_enterprise_engine_id": "ge-sap-app",
+            "ge_authorization_id": "sap-oauth-auth",
+            "cloud_run_service": "sap-otif-mcp",
+            "cloud_run_max_instances": 6,
+            "vpc_network": "sap-vpc",
+            "agent_display_name": "SAP OTIF Specialist",
+            "frontdoor_pattern": "adk_agent_engine",
+        },
+        "metering": {
+            "bq_dataset": "sap_mcp_governance",
+            "bq_location": "US",
+            "sink_name": "sap-byomcp-telemetry-sink",
+        },
+    }
+    for k, v in overrides.items():
+        if isinstance(v, dict) and isinstance(params.get(k), dict):
+            params[k].update(v)
+        else:
+            params[k] = v
+    return params
+
+
+@pytest.mark.parametrize("opt", ["nobtp", "btp_pp", "sap_mcp_btp", "joule_a2a", "basic_sbx", "app_integration_rfc"])
+def test_scaffold_and_validate_all_options(tmp_path: pathlib.Path, opt: str):
+    target = tmp_path / f"test-{opt}-sandbox"
+    params = _base_params(opt)
+    res = aip.scaffold_from_params(params, target_dir=target, allow_outside_repo=True)
+    val = aip.validate_scaffold(target, params)
+
+    assert val["overall_pass"] is True, json.dumps(val, indent=2)
+    assert (target / "install_params.json").is_file()
+    assert (target / "SAP_BASIS_HANDOFF.md").is_file()
+    assert (target / "CLOUD_PLATFORM_HANDOFF.md").is_file()
+    assert (target / "deploy_commands.sh").is_file()
+    assert (target / "terraform" / "versions.tf").is_file()
+    assert (target / "terraform" / "main.tf").is_file()
+    assert (target / "terraform" / "variables.tf").is_file()
+    assert (target / "terraform" / "outputs.tf").is_file()
+
+    if opt in aip.BYO_MCP_OPTIONS:
+        dockerfile = (target / "Dockerfile").read_text(encoding="utf-8")
+        assert "176ee05f8abc21ad9d29307b1c14538c3e4bdc6e" in dockerfile
+        assert "--branch main" not in dockerfile
+        assert (target / "terraform" / "cloudrun.tf").is_file()
+        assert (target / "terraform" / "monitoring_bq.tf").is_file()
+    else:
+        assert not (target / "Dockerfile").exists()
+
+    if opt == "app_integration_rfc":
+        assert (target / "ECC_RFC_BAPI_HANDOFF.md").is_file()
+        agent_src = (target / "agent.py").read_text(encoding="utf-8")
+        assert "ApplicationIntegrationToolset" in agent_src
+        iam_tf = (target / "terraform" / "iam.tf").read_text(encoding="utf-8")
+        assert "roles/connectors.invoker" in iam_tf
+        assert res["frontdoor_config"]["connection_name"] == "sap-ecc-rfc-conn"
+
+
+def test_enterprise_hardening_apigee_model_armor_and_hitl(tmp_path: pathlib.Path):
+    target = tmp_path / "enterprise-hardened-sandbox"
+    params = _base_params(
+        "nobtp",
+        autonomy={"mode": "hitl_crud", "autonomous_max_amount": 2500, "hitl_signing_secret_gsm_name": ""},
+        gcp={
+            "cloud_run_max_instances": 4,
+            "model_armor_template": "projects/demo-sap-proj/locations/us-central1/templates/sap-guard",
+            "model_armor_scope": "all",
+            "model_armor_fail_closed": True,
+            "enterprise_gateway": "apigee_mcp",
+            "apigee_base_url": "https://api.enterprise.example.com",
+            "apigee_proxy_basepath": "/sap-mcp",
+        },
+    )
+    res = aip.scaffold_from_params(params, target_dir=target, allow_outside_repo=True)
+    val = aip.validate_scaffold(target, params)
+    assert val["overall_pass"] is True, json.dumps(val, indent=2)
+
+    deploy_sh = (target / "deploy_commands.sh").read_text(encoding="utf-8")
+    assert "--max-instances=4" in deploy_sh
+    assert "MODEL_ARMOR_TEMPLATE=projects/demo-sap-proj/locations/us-central1/templates/sap-guard" in deploy_sh
+    assert "MODEL_ARMOR_FAIL_CLOSED=true" in deploy_sh
+    assert "roles/modelarmor.user" in deploy_sh
+    assert "sap-hitl-hmac-secret" in deploy_sh
+    assert 'SAP_MCP_SKIP_CLOUD_RUN_IAM="true"' in deploy_sh
+
+    # Apigee routing preserved in frontdoor_config.json & valid XML policies generated
+    assert res["frontdoor_config"]["mcp_cloud_run_url"] == "https://api.enterprise.example.com/sap-mcp"
+    assert (target / "APIGEE_HANDOFF.md").is_file()
+    xml_files = list((target / "apigee-proxy").rglob("*.xml"))
+    assert len(xml_files) >= 6
+    for xf in xml_files:
+        ET.fromstring(xf.read_text(encoding="utf-8"))
+
+    # Terraform includes Model Armor IAM and Apigee invoker
+    iam_tf = (target / "terraform" / "iam.tf").read_text(encoding="utf-8")
+    cr_tf = (target / "terraform" / "cloudrun.tf").read_text(encoding="utf-8")
+    assert "roles/modelarmor.user" in iam_tf
+    assert "apigee_invoker" in cr_tf
+    assert "HITL_SIGNING_SECRET" in cr_tf
+
+
+def test_reject_plaintext_secrets():
+    bad_jwt = _base_params("nobtp", auth={"oauth_client_id": "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.sig"})
+    with pytest.raises(ValueError, match="Plaintext credential"):
+        aip.reject_plaintext_secrets(bad_jwt)
+
+    bad_gsm = _base_params("nobtp", auth={"oauth_client_secret_gsm_name": "my secret with spaces!"})
+    with pytest.raises(ValueError, match="Google Secret Manager secret name"):
+        aip.reject_plaintext_secrets(bad_gsm)
+
+    bad_key = _base_params("nobtp", auth={"sap_vhost": "-----BEGIN PRIVATE KEY-----abc"})
+    with pytest.raises(ValueError, match="Plaintext credential"):
+        aip.reject_plaintext_secrets(bad_key)

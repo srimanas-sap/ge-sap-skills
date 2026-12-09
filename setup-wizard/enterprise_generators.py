@@ -1,0 +1,987 @@
+#!/usr/bin/env python3
+"""
+enterprise_generators.py
+Modular generators for enterprise production artifacts emitted by Setup Studio:
+  1. Terraform IaC module (`terraform/*.tf` + `terraform.tfvars.example`)
+  2. Importable Apigee MCP Proxy XML bundle (`apigee-proxy/`) + `APIGEE_HANDOFF.md`
+  3. SAP ECC 6.0 RFC/BAPI Handoff (`ECC_RFC_BAPI_HANDOFF.md`) with 3-path matrix & sapjco3/S_RFC/SNC guide
+"""
+
+from __future__ import annotations
+
+import json
+import pathlib
+import re
+from typing import Any
+from xml.sax.saxutils import escape as xml_escape
+
+BYO_MCP_OPTIONS = ("nobtp", "btp_pp", "basic_sbx")
+
+
+def _hcl_str(val: Any) -> str:
+    return json.dumps(str(val if val is not None else ""))
+
+
+def _hcl_str_list(items: list[str]) -> str:
+    if not items:
+        return "[]"
+    inner = ",\n    ".join(_hcl_str(x) for x in items)
+    return f"[\n    {inner},\n  ]"
+
+
+def _sanitize_id(raw: str, fallback: str = "sap-mcp") -> str:
+    cleaned = re.sub(r"[^a-z0-9-]+", "-", (raw or "").strip().lower()).strip("-")
+    return cleaned or fallback
+
+
+def extract_ecc_bapi_actions(params: dict[str, Any]) -> list[str]:
+    """Resolve explicit or catalog-derived SAP ECC RFC/BAPI function module names."""
+    auth = params.get("auth") or {}
+    raw_actions = auth.get("ecc_bapi_actions")
+    found: list[str] = []
+    if isinstance(raw_actions, list):
+        for item in raw_actions:
+            s = str(item or "").strip()
+            if s and s not in found:
+                found.append(s)
+    elif isinstance(raw_actions, str) and raw_actions.strip():
+        for part in re.split(r"[,;\n]+", raw_actions):
+            s = part.strip()
+            if s and s not in found:
+                found.append(s)
+
+    if found:
+        return found
+
+    # Extract BAPI_*/CSAP_*/RFC_* identifiers from selected APIs or use_case.ecc_equivalent
+    bapi_re = re.compile(r"\b(?:BAPI|CSAP|RFC|Z_?BAPI|Z_?RFC)[A-Z0-9_]{3,}\b")
+    for api in params.get("apis") or []:
+        if not isinstance(api, dict):
+            continue
+        for key in ("ecc_bapi", "notes", "name"):
+            for m in bapi_re.findall(str(api.get(key) or "").upper()):
+                if m not in found:
+                    found.append(m)
+    uc_ecc = str((params.get("use_case") or {}).get("ecc_equivalent") or "").upper()
+    for m in bapi_re.findall(uc_ecc):
+        if m not in found:
+            found.append(m)
+
+    return found or ["BAPI_SALESORDER_GETLIST", "BAPI_SALESORDER_GETSTATUS", "BAPI_MATERIAL_AVAILABILITY"]
+
+
+def generate_terraform_module(
+    target_dir: pathlib.Path,
+    params: dict[str, Any],
+    *,
+    odata_services_map: str,
+    permissions_map: str,
+    required_secrets: list[str],
+    mounted_secrets: list[str],
+    apis_to_enable: list[str],
+    has_bundled_metadata: bool = False,
+) -> list[str]:
+    """Emit a terraform validate-clean `terraform/` directory inside `target_dir`."""
+    tf_dir = target_dir / "terraform"
+    tf_dir.mkdir(parents=True, exist_ok=True)
+
+    opt = str(params.get("integration_option") or "nobtp").strip().lower()
+    gcp = params.get("gcp") or {}
+    auth = params.get("auth") or {}
+    autonomy = params.get("autonomy") or {}
+    metering = params.get("metering") or {}
+
+    proj = gcp.get("project_id") or "your-gcp-project-id"
+    region = gcp.get("region") or "us-central1"
+    ge_loc = gcp.get("ge_location") or "global"
+    engine_id = gcp.get("gemini_enterprise_engine_id") or "your-ge-engine-id"
+    cr_svc = _sanitize_id(gcp.get("cloud_run_service") or target_dir.name.replace("-sandbox", ""), "sap-odata-mcp")
+    vpc = gcp.get("vpc_network") or ""
+    subnet = gcp.get("vpc_subnet") or ""
+    agent_sa_email = gcp.get("agent_engine_sa") or f"agent-engine-sa@{proj}.iam.gserviceaccount.com"
+    agent_sa_id = _sanitize_id(agent_sa_email.split("@", 1)[0], "agent-engine-sa")[:28]
+    runtime_sa_id = f"{cr_svc[:24]}-sa"
+    raw_bucket = (gcp.get("staging_bucket") or f"{proj}-adk-staging").strip()
+    staging_bucket_name = raw_bucket[5:] if raw_bucket.startswith("gs://") else raw_bucket
+
+    autonomy_mode = str(autonomy.get("mode") or "read_only").strip().lower()
+    max_amt = str(autonomy.get("autonomous_max_amount") if autonomy.get("autonomous_max_amount") not in (None, "") else 5000)
+    max_instances = max(1, min(50, int(gcp.get("cloud_run_max_instances") or 5)))
+    max_concurrent = max(1, min(50, int(gcp.get("max_concurrent_sap_calls") or 10)))
+    odata_max_items = max(1, min(500, int(gcp.get("odata_max_items") or 50)))
+
+    model_armor_tpl = str(gcp.get("model_armor_template") or "").strip()
+    model_armor_scope = str(gcp.get("model_armor_scope") or "mutations").strip().lower() or "mutations"
+    model_armor_fail_closed = bool(gcp.get("model_armor_fail_closed"))
+    enterprise_gateway = str(gcp.get("enterprise_gateway") or "direct_cloud_run").strip().lower()
+    fd_pattern = "joule_a2a" if opt == "joule_a2a" else (gcp.get("frontdoor_pattern") or "adk_agent_engine")
+
+    bq_dataset = str(metering.get("bq_dataset") or "sap_mcp_governance").strip()
+    bq_location = str(metering.get("bq_location") or "US").strip()
+    sink_name = _sanitize_id(metering.get("sink_name") or "sap-byomcp-telemetry-sink", "sap-byomcp-telemetry-sink")
+    dashboard_title = str(metering.get("dashboard_display_name") or "SAP BYO-MCP Governance, Latency & Digital Access Cockpit")
+
+    dedup_apis = list(dict.fromkeys(apis_to_enable))
+    dedup_secrets = list(dict.fromkeys(s for s in required_secrets if s))
+    dedup_mounted = list(dict.fromkeys(s for s in mounted_secrets if s))
+
+    files: dict[str, str] = {}
+
+    # 1. versions.tf
+    files["versions.tf"] = """terraform {
+  required_version = ">= 1.6.0"
+
+  required_providers {
+    google = {
+      source  = "hashicorp/google"
+      version = ">= 6.0.0"
+    }
+  }
+}
+
+provider "google" {
+  project = var.project_id
+  region  = var.region
+}
+"""
+
+    # 2. variables.tf
+    var_blocks = [
+        """variable "project_id" {
+  description = "Target customer Google Cloud project ID."
+  type        = string
+}""",
+        """variable "region" {
+  description = "Primary Google Cloud region for Cloud Run, Artifact Registry, and Vertex AI Agent Engine."
+  type        = string
+  default     = "us-central1"
+}""",
+        """variable "ge_location" {
+  description = "Gemini Enterprise (Discovery Engine) location (e.g., global, us, eu)."
+  type        = string
+  default     = "global"
+}""",
+        """variable "gemini_enterprise_engine_id" {
+  description = "Existing Gemini Enterprise (Discovery Engine) App / Engine ID."
+  type        = string
+}""",
+        """variable "autonomy_mode" {
+  description = "SAP write governance tier: read_only, hitl_crud, or autonomous_crud."
+  type        = string
+  default     = "read_only"
+
+  validation {
+    condition     = contains(["read_only", "hitl_crud", "autonomous_crud"], var.autonomy_mode)
+    error_message = "autonomy_mode must be read_only, hitl_crud, or autonomous_crud."
+  }
+}""",
+        """variable "autonomous_max_amount" {
+  description = "Monetary ceiling for autonomous_crud before escalating to HITL."
+  type        = string
+  default     = "5000"
+}""",
+        """variable "staging_bucket_name" {
+  description = "GCS bucket name for Vertex AI Agent Engine staging (and sapjco3 for ECC RFC)."
+  type        = string
+}""",
+    ]
+    if opt in BYO_MCP_OPTIONS:
+        var_blocks.extend([
+            """variable "cloud_run_service_name" {
+  description = "Private Cloud Run BYO-MCP service name."
+  type        = string
+}""",
+            """variable "container_image" {
+  description = "Built BYO-MCP container image URI in Artifact Registry (e.g., us-central1-docker.pkg.dev/PROJECT/REPO/IMAGE:TAG)."
+  type        = string
+}""",
+            """variable "cloud_run_max_instances" {
+  description = "Upper bound on Cloud Run instances (caps fleet-wide SAP ICM concurrency = max_instances * max_concurrent_sap_calls)."
+  type        = number
+  default     = 5
+}""",
+            """variable "max_concurrent_sap_calls" {
+  description = "Per-instance SAP ICM concurrency semaphore."
+  type        = number
+  default     = 10
+}""",
+            """variable "sap_base_url" {
+  description = "SAP OData HTTPS base URL (S/4HANA ICM, Web Dispatcher, or BTP API Management)."
+  type        = string
+}""",
+            """variable "vpc_network" {
+  description = "Optional VPC network name for Direct VPC Egress (required for Direct No-BTP private SAP)."
+  type        = string
+  default     = ""
+}""",
+            """variable "vpc_subnet" {
+  description = "Optional VPC subnet name for Direct VPC Egress."
+  type        = string
+  default     = ""
+}""",
+            """variable "model_armor_template" {
+  description = "Optional Google Cloud Model Armor template resource name (projects/P/locations/L/templates/T)."
+  type        = string
+  default     = ""
+}""",
+            """variable "model_armor_scope" {
+  description = "Model Armor screening scope: mutations (default) or all."
+  type        = string
+  default     = "mutations"
+}""",
+            """variable "model_armor_fail_closed" {
+  description = "If true, block tool calls when Model Armor is unreachable."
+  type        = bool
+  default     = false
+}""",
+            """variable "bq_dataset_id" {
+  description = "BigQuery dataset for SAP Digital Access & FinOps telemetry."
+  type        = string
+  default     = "sap_mcp_governance"
+}""",
+            """variable "bq_location" {
+  description = "BigQuery dataset location (e.g., US, EU)."
+  type        = string
+  default     = "US"
+}""",
+            """variable "apigee_runtime_sa_email" {
+  description = "Optional Apigee runtime service account email granted roles/run.invoker when enterprise_gateway=apigee_mcp."
+  type        = string
+  default     = ""
+}""",
+        ])
+    elif opt == "app_integration_rfc":
+        var_blocks.extend([
+            """variable "connection_name" {
+  description = "Google Cloud Integration Connectors SAP ERP connection name."
+  type        = string
+  default     = "sap-ecc-rfc-conn"
+}""",
+            """variable "connection_location" {
+  description = "Google Cloud Integration Connectors location."
+  type        = string
+  default     = "us-central1"
+}""",
+        ])
+
+    files["variables.tf"] = "\n\n".join(var_blocks) + "\n"
+
+    # 3. terraform.tfvars.example (zero plaintext secrets)
+    tfvars_lines = [
+        f"# Generated from {target_dir.name}/install_params.json ({opt} | autonomy={autonomy_mode})",
+        "# Copy to terraform.tfvars and review before running `terraform plan` / `terraform apply`.",
+        "# Zero plaintext secrets are stored here — populate Secret Manager secret versions out-of-band.",
+        "",
+        f"project_id                  = {_hcl_str(proj)}",
+        f"region                      = {_hcl_str(region)}",
+        f"ge_location                 = {_hcl_str(ge_loc)}",
+        f"gemini_enterprise_engine_id = {_hcl_str(engine_id)}",
+        f"autonomy_mode               = {_hcl_str(autonomy_mode)}",
+        f"autonomous_max_amount       = {_hcl_str(max_amt)}",
+        f"staging_bucket_name         = {_hcl_str(staging_bucket_name)}",
+    ]
+    if opt in BYO_MCP_OPTIONS:
+        tfvars_lines.extend([
+            f"cloud_run_service_name      = {_hcl_str(cr_svc)}",
+            f"container_image             = {_hcl_str(f'{region}-docker.pkg.dev/{proj}/sap-byomcp/{cr_svc}:v1.6.0')}",
+            f"cloud_run_max_instances     = {max_instances}",
+            f"max_concurrent_sap_calls    = {max_concurrent}",
+            f"sap_base_url                = {_hcl_str(auth.get('sap_base_url') or 'https://<SAP_HOST>:<PORT>')}",
+            f"vpc_network                 = {_hcl_str('' if vpc.startswith('<') else vpc)}",
+            f"vpc_subnet                  = {_hcl_str(subnet)}",
+            f"model_armor_template        = {_hcl_str(model_armor_tpl)}",
+            f"model_armor_scope           = {_hcl_str(model_armor_scope)}",
+            f"model_armor_fail_closed     = {'true' if model_armor_fail_closed else 'false'}",
+            f"bq_dataset_id               = {_hcl_str(bq_dataset)}",
+            f"bq_location                 = {_hcl_str(bq_location)}",
+            'apigee_runtime_sa_email     = ""',
+        ])
+    elif opt == "app_integration_rfc":
+        tfvars_lines.extend([
+            f"connection_name             = {_hcl_str(auth.get('connection_name') or 'sap-ecc-rfc-conn')}",
+            f"connection_location         = {_hcl_str(auth.get('connection_location') or region)}",
+        ])
+    files["terraform.tfvars.example"] = "\n".join(tfvars_lines) + "\n"
+
+    # 4. main.tf (APIs, Secrets shells, Artifact Registry, GCS staging bucket)
+    main_parts = [
+        """data "google_project" "current" {
+  project_id = var.project_id
+}
+
+locals {
+  required_apis = toset("""
+        + _hcl_str_list(dedup_apis)
+        + """
+  )
+  secret_names = toset("""
+        + _hcl_str_list(dedup_secrets)
+        + """
+  )
+  discovery_engine_sa = "service-${data.google_project.current.number}@gcp-sa-discoveryengine.iam.gserviceaccount.com"
+}
+
+resource "google_project_service" "enabled_apis" {
+  for_each           = local.required_apis
+  project            = var.project_id
+  service            = each.value
+  disable_on_destroy = false
+}
+
+# Secret Manager containers only (populate secret versions out-of-band; zero plaintext secrets in Terraform state)
+resource "google_secret_manager_secret" "sap_secrets" {
+  for_each  = local.secret_names
+  project   = var.project_id
+  secret_id = each.value
+
+  replication {
+    auto {}
+  }
+
+  depends_on = [google_project_service.enabled_apis]
+}"""
+    ]
+
+    if fd_pattern == "adk_agent_engine":
+        main_parts.append(
+            """resource "google_storage_bucket" "adk_staging" {
+  name                        = var.staging_bucket_name
+  project                     = var.project_id
+  location                    = var.region
+  uniform_bucket_level_access = true
+  public_access_prevention    = "enforced"
+  force_destroy               = false
+
+  depends_on = [google_project_service.enabled_apis]
+}"""
+        )
+
+    if opt in BYO_MCP_OPTIONS:
+        main_parts.append(
+            """resource "google_artifact_registry_repository" "sap_byomcp" {
+  project       = var.project_id
+  location      = var.region
+  repository_id = "sap-byomcp"
+  description   = "Customer-owned SAP BYO-MCP container images (immutable pinned odata_mcp_go builds)"
+  format        = "DOCKER"
+
+  depends_on = [google_project_service.enabled_apis]
+}"""
+        )
+
+    files["main.tf"] = "\n\n".join(main_parts) + "\n"
+
+    # 5. iam.tf
+    iam_parts: list[str] = []
+    if fd_pattern == "adk_agent_engine":
+        agent_roles = [
+            "roles/aiplatform.user",
+            "roles/aiplatform.sessionUser",
+            "roles/aiplatform.memoryUser",
+            "roles/logging.logWriter",
+            "roles/monitoring.metricWriter",
+            "roles/cloudtrace.agent",
+        ]
+        if opt == "app_integration_rfc":
+            agent_roles.extend([
+                "roles/connectors.invoker",
+                "roles/integrations.integrationInvoker",
+            ])
+        iam_parts.append(
+            f"""resource "google_service_account" "agent_engine_sa" {{
+  project      = var.project_id
+  account_id   = {_hcl_str(agent_sa_id)}
+  display_name = "Gemini Enterprise SAP ADK Agent SA"
+
+  depends_on = [google_project_service.enabled_apis]
+}}
+
+resource "google_project_iam_member" "agent_engine_roles" {{
+  for_each = toset({_hcl_str_list(agent_roles)})
+  project  = var.project_id
+  role     = each.value
+  member   = "serviceAccount:${{google_service_account.agent_engine_sa.email}}"
+}}
+
+resource "google_storage_bucket_iam_member" "agent_engine_staging_viewer" {{
+  bucket = google_storage_bucket.adk_staging.name
+  role   = "roles/storage.objectViewer"
+  member = "serviceAccount:${{google_service_account.agent_engine_sa.email}}"
+}}
+
+resource "google_project_iam_member" "discovery_engine_aiplatform_user" {{
+  project = var.project_id
+  role    = "roles/aiplatform.user"
+  member  = "serviceAccount:${{local.discovery_engine_sa}}"
+}}"""
+        )
+
+    if opt in BYO_MCP_OPTIONS:
+        iam_parts.append(
+            f"""resource "google_service_account" "mcp_runtime_sa" {{
+  project      = var.project_id
+  account_id   = {_hcl_str(runtime_sa_id)}
+  display_name = "SAP BYO-MCP Cloud Run Runtime SA"
+
+  depends_on = [google_project_service.enabled_apis]
+}}
+
+resource "google_secret_manager_secret_iam_member" "runtime_secret_access" {{
+  for_each  = toset({_hcl_str_list(dedup_mounted)})
+  project   = var.project_id
+  secret_id = google_secret_manager_secret.sap_secrets[each.value].secret_id
+  role      = "roles/secretmanager.secretAccessor"
+  member    = "serviceAccount:${{google_service_account.mcp_runtime_sa.email}}"
+}}
+
+resource "google_project_iam_member" "runtime_model_armor_user" {{
+  count   = var.model_armor_template != "" ? 1 : 0
+  project = var.project_id
+  role    = "roles/modelarmor.user"
+  member  = "serviceAccount:${{google_service_account.mcp_runtime_sa.email}}"
+}}"""
+        )
+
+    files["iam.tf"] = ("\n\n".join(iam_parts) + "\n") if iam_parts else "# No custom service accounts required for this integration option.\n"
+
+    # 6. cloudrun.tf (BYO-MCP options only)
+    if opt in BYO_MCP_OPTIONS:
+        static_envs: list[tuple[str, str]] = [
+            ("AUTH_MODE", _hcl_str(opt)),
+            ("AUTONOMY_MODE", "var.autonomy_mode"),
+            ("READ_ONLY_MODE", 'var.autonomy_mode == "read_only" ? "true" : "false"'),
+            ("AUTONOMOUS_MAX_AMOUNT", "var.autonomous_max_amount"),
+            ("SAP_BASE_URL", "var.sap_base_url"),
+            ("ODATA_SERVICES_MAP", _hcl_str(odata_services_map)),
+            ("MAX_CONCURRENT_SAP_CALLS", "tostring(var.max_concurrent_sap_calls)"),
+            ("ODATA_MAX_ITEMS", _hcl_str(str(odata_max_items))),
+            ("MODEL_ARMOR_TEMPLATE", "var.model_armor_template"),
+            ("MODEL_ARMOR_SCOPE", "var.model_armor_scope"),
+            ("MODEL_ARMOR_FAIL_CLOSED", 'var.model_armor_fail_closed ? "true" : "false"'),
+        ]
+        sap_client_val = str(auth.get("sap_client") or "").strip()
+        if sap_client_val or opt in ("nobtp", "basic_sbx"):
+            static_envs.append(("SAP_CLIENT", _hcl_str(sap_client_val or "100")))
+        if auth.get("sap_vhost"):
+            static_envs.append(("SAP_VHOST", _hcl_str(auth["sap_vhost"])))
+        if auth.get("sap_metadata_user"):
+            static_envs.append(("SAP_METADATA_USER", _hcl_str(auth["sap_metadata_user"])))
+            if opt == "basic_sbx":
+                static_envs.append(("SAP_BASIC_USER", _hcl_str(auth["sap_metadata_user"])))
+        if permissions_map:
+            static_envs.append(("SERVICE_PERMISSIONS_MAP", _hcl_str(permissions_map)))
+        if opt == "btp_pp":
+            static_envs.extend([
+                ("BTP_DEST_TOKEN_URL", _hcl_str(auth.get("btp_dest_token_url") or "https://<subdomain>.authentication.<region>.hana.ondemand.com/oauth/token")),
+                ("BTP_DEST_API_URL", _hcl_str(auth.get("btp_dest_api_url") or "https://destination-configuration.cfapps.<region>.hana.ondemand.com")),
+                ("BTP_DESTINATION_NAME", _hcl_str(auth.get("btp_destination_name") or "S4HANA_PP")),
+                ("BTP_DEST_CLIENT_ID", _hcl_str(auth.get("btp_dest_client_id") or "<BTP_DEST_CLIENT_ID>")),
+            ])
+            if str(auth.get("btp_metadata_destination_name") or "").strip():
+                static_envs.append(("BTP_METADATA_DESTINATION_NAME", _hcl_str(auth["btp_metadata_destination_name"])))
+
+        env_blocks = "\n".join(
+            f"""      env {{
+        name  = {_hcl_str(k)}
+        value = {v}
+      }}"""
+            for k, v in static_envs
+        )
+
+        secret_env_pairs: list[tuple[str, str]] = []
+        btp_meta_dest = str(auth.get("btp_metadata_destination_name") or "").strip()
+        explicit_meta_sec = str(auth.get("sap_metadata_password_gsm_secret") or "").strip()
+        btp_needs_meta = (
+            opt == "btp_pp"
+            and not has_bundled_metadata
+            and not btp_meta_dest
+            and bool(explicit_meta_sec or str(auth.get("sap_metadata_user") or "").strip())
+        )
+        if opt in ("nobtp", "basic_sbx") or btp_needs_meta:
+            meta_sec = explicit_meta_sec or "sap-metadata-password"
+            secret_env_pairs.append(("SAP_METADATA_PASSWORD", meta_sec))
+            if opt == "basic_sbx":
+                secret_env_pairs.append(("SAP_BASIC_PASSWORD", meta_sec))
+        if opt == "btp_pp":
+            secret_env_pairs.append(("BTP_DEST_CLIENT_SECRET", auth.get("btp_dest_client_secret_gsm_name") or "sap-btp-dest-secret"))
+        hitl_sec = str(autonomy.get("hitl_signing_secret_gsm_name") or "").strip()
+        if not hitl_sec and autonomy_mode != "read_only":
+            hitl_sec = "sap-hitl-hmac-secret"
+        if hitl_sec:
+            secret_env_pairs.append(("HITL_SIGNING_SECRET", hitl_sec))
+
+        sec_blocks = "\n".join(
+            f"""      env {{
+        name = {_hcl_str(env_k)}
+        value_source {{
+          secret_key_ref {{
+            secret  = google_secret_manager_secret.sap_secrets[{_hcl_str(sec_name)}].secret_id
+            version = "latest"
+          }}
+        }}
+      }}"""
+            for env_k, sec_name in secret_env_pairs
+        )
+
+        invoker_member = (
+            '"serviceAccount:${google_service_account.agent_engine_sa.email}"'
+            if fd_pattern == "adk_agent_engine"
+            else '"serviceAccount:${local.discovery_engine_sa}"'
+        )
+        apigee_invoker_block = """
+resource "google_cloud_run_v2_service_iam_member" "apigee_invoker" {
+  count    = var.apigee_runtime_sa_email != "" ? 1 : 0
+  project  = var.project_id
+  location = var.region
+  name     = google_cloud_run_v2_service.sap_byomcp.name
+  role     = "roles/run.invoker"
+  member   = "serviceAccount:${var.apigee_runtime_sa_email}"
+}""" if enterprise_gateway == "apigee_mcp" else ""
+
+        files["cloudrun.tf"] = f"""resource "google_cloud_run_v2_service" "sap_byomcp" {{
+  name     = var.cloud_run_service_name
+  location = var.region
+  project  = var.project_id
+  ingress  = "INGRESS_TRAFFIC_INTERNAL_LOAD_BALANCER"
+
+  template {{
+    service_account = google_service_account.mcp_runtime_sa.email
+
+    scaling {{
+      min_instance_count = 1
+      max_instance_count = var.cloud_run_max_instances
+    }}
+
+    dynamic "vpc_access" {{
+      for_each = var.vpc_network != "" ? [1] : []
+      content {{
+        egress = "PRIVATE_RANGES_ONLY"
+        network_interfaces {{
+          network    = var.vpc_network
+          subnetwork = var.vpc_subnet != "" ? var.vpc_subnet : null
+        }}
+      }}
+    }}
+
+    containers {{
+      image = var.container_image
+
+      ports {{
+        container_port = 8080
+      }}
+
+      resources {{
+        limits = {{
+          cpu    = "2"
+          memory = "1Gi"
+        }}
+      }}
+
+      startup_probe {{
+        http_get {{
+          path = "/healthz"
+          port = 8080
+        }}
+        initial_delay_seconds = 5
+        period_seconds        = 10
+        timeout_seconds       = 5
+        failure_threshold     = 18
+      }}
+
+      liveness_probe {{
+        http_get {{
+          path = "/healthz"
+          port = 8080
+        }}
+        period_seconds    = 30
+        timeout_seconds   = 5
+        failure_threshold = 3
+      }}
+
+{env_blocks}
+{sec_blocks}
+    }}
+  }}
+
+  depends_on = [
+    google_project_service.enabled_apis,
+    google_secret_manager_secret_iam_member.runtime_secret_access,
+  ]
+}}
+
+# Private Cloud Run IAM (0% allUsers)
+resource "google_cloud_run_v2_service_iam_member" "frontdoor_invoker" {{
+  project  = var.project_id
+  location = var.region
+  name     = google_cloud_run_v2_service.sap_byomcp.name
+  role     = "roles/run.invoker"
+  member   = {invoker_member}
+}}
+{apigee_invoker_block}
+"""
+
+        # 7. monitoring_bq.tf (BigQuery dataset, Log Sink, Digital Access view, Dashboard)
+        dashboard_json = json.dumps(
+            {
+                "displayName": dashboard_title,
+                "mosaicLayout": {
+                    "columns": 12,
+                    "tiles": [
+                        {
+                            "width": 6,
+                            "height": 4,
+                            "widget": {
+                                "title": "Cloud Run SAP BYO-MCP Request Count by Status",
+                                "xyChart": {
+                                    "dataSets": [
+                                        {
+                                            "timeSeriesQuery": {
+                                                "timeSeriesFilter": {
+                                                    "filter": 'resource.type="cloud_run_revision" AND metric.type="run.googleapis.com/request_count"',
+                                                    "aggregation": {
+                                                        "alignmentPeriod": "60s",
+                                                        "perSeriesAligner": "ALIGN_RATE",
+                                                    },
+                                                }
+                                            },
+                                            "plotType": "LINE",
+                                        }
+                                    ]
+                                },
+                            },
+                        },
+                        {
+                            "xPos": 6,
+                            "width": 6,
+                            "height": 4,
+                            "widget": {
+                                "title": "Cloud Run SAP BYO-MCP Request Latency (p95)",
+                                "xyChart": {
+                                    "dataSets": [
+                                        {
+                                            "timeSeriesQuery": {
+                                                "timeSeriesFilter": {
+                                                    "filter": 'resource.type="cloud_run_revision" AND metric.type="run.googleapis.com/request_latencies"',
+                                                    "aggregation": {
+                                                        "alignmentPeriod": "60s",
+                                                        "perSeriesAligner": "ALIGN_PERCENTILE_95",
+                                                    },
+                                                }
+                                            },
+                                            "plotType": "LINE",
+                                        }
+                                    ]
+                                },
+                            },
+                        },
+                    ],
+                },
+            }
+        )
+
+        files["monitoring_bq.tf"] = f"""resource "google_bigquery_dataset" "sap_mcp_governance" {{
+  project    = var.project_id
+  dataset_id = var.bq_dataset_id
+  location   = var.bq_location
+
+  description = "SAP BYO-MCP Digital Access, PFCG Authorization & FinOps Governance Telemetry"
+
+  depends_on = [google_project_service.enabled_apis]
+}}
+
+resource "google_logging_project_sink" "sap_byomcp_telemetry" {{
+  project                = var.project_id
+  name                   = {_hcl_str(sink_name)}
+  destination            = "bigquery.googleapis.com/projects/${{var.project_id}}/datasets/${{google_bigquery_dataset.sap_mcp_governance.dataset_id}}"
+  filter                 = "resource.type=\\"cloud_run_revision\\" AND jsonPayload.event_type=\\"sap_byomcp_telemetry\\""
+  unique_writer_identity = true
+
+  bigquery_options {{
+    use_partitioned_tables = true
+  }}
+}}
+
+resource "google_bigquery_dataset_iam_member" "sink_writer" {{
+  project    = var.project_id
+  dataset_id = google_bigquery_dataset.sap_mcp_governance.dataset_id
+  role       = "roles/bigquery.dataEditor"
+  member     = google_logging_project_sink.sap_byomcp_telemetry.writer_identity
+}}
+
+resource "google_monitoring_dashboard" "sap_byomcp_cockpit" {{
+  project        = var.project_id
+  dashboard_json = {_hcl_str(dashboard_json)}
+
+  depends_on = [google_project_service.enabled_apis]
+}}
+"""
+
+    # 8. outputs.tf
+    out_parts = [
+        """output "project_id" {
+  value = var.project_id
+}""",
+    ]
+    if fd_pattern == "adk_agent_engine":
+        out_parts.extend([
+            """output "agent_engine_sa_email" {
+  value = google_service_account.agent_engine_sa.email
+}""",
+            """output "staging_bucket_uri" {
+  value = "gs://${google_storage_bucket.adk_staging.name}"
+}""",
+        ])
+    if opt in BYO_MCP_OPTIONS:
+        out_parts.extend([
+            """output "cloud_run_service_url" {
+  value = google_cloud_run_v2_service.sap_byomcp.uri
+}""",
+            """output "mcp_runtime_sa_email" {
+  value = google_service_account.mcp_runtime_sa.email
+}""",
+            """output "bq_governance_dataset" {
+  value = "${var.project_id}.${google_bigquery_dataset.sap_mcp_governance.dataset_id}"
+}""",
+        ])
+    out_parts.append(
+        """output "next_step_frontdoor_registration" {
+  value = "After terraform apply, populate Secret Manager secret versions, deploy ADK via deploy_to_agent_engine.py (if Pattern B), and run register_ge_frontdoor.py --config frontdoor_config.json."
+}"""
+    )
+    files["outputs.tf"] = "\n\n".join(out_parts) + "\n"
+
+    written: list[str] = []
+    for fname, content in files.items():
+        (tf_dir / fname).write_text(content, encoding="utf-8")
+        written.append(f"terraform/{fname}")
+    return written
+
+
+def generate_apigee_mcp_bundle(
+    target_dir: pathlib.Path,
+    params: dict[str, Any],
+) -> list[str]:
+    """Generate an importable Apigee MCP Proxy XML bundle (`apigee-proxy/`) + `APIGEE_HANDOFF.md`."""
+    gcp = params.get("gcp") or {}
+    proj = gcp.get("project_id") or "<PROJECT_ID>"
+    region = gcp.get("region") or "us-central1"
+    cr_svc = _sanitize_id(gcp.get("cloud_run_service") or target_dir.name.replace("-sandbox", ""), "sap-odata-mcp")
+    apigee_base = str(gcp.get("apigee_base_url") or "https://apigee.example.com").strip().rstrip("/")
+    apigee_proxy_path = str(gcp.get("apigee_proxy_basepath") or "/sap-mcp").strip()
+    if not apigee_proxy_path.startswith("/"):
+        apigee_proxy_path = "/" + apigee_proxy_path
+    apigee_proxy_path = apigee_proxy_path.rstrip("/") or "/sap-mcp"
+    cloud_run_target = f"https://{cr_svc}-<PROJECT_HASH>.{region}.run.app"
+    proxy_name = f"{cr_svc[:36]}-apigee-mcp"
+
+    root = target_dir / "apigee-proxy" / "apiproxy"
+    (root / "proxies").mkdir(parents=True, exist_ok=True)
+    (root / "targets").mkdir(parents=True, exist_ok=True)
+    (root / "policies").mkdir(parents=True, exist_ok=True)
+
+    written: list[str] = []
+
+    bundle_files = {
+        f"{proxy_name}.xml": f"""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<APIProxy name="{xml_escape(proxy_name)}">
+  <DisplayName>{xml_escape(proxy_name)}</DisplayName>
+  <Description>Enterprise Apigee MCP Governance Proxy fronting private Cloud Run SAP BYO-MCP ({xml_escape(cr_svc)}). Enforces SpikeArrest, preserves delegated SAP OAuth Authorization headers, and authenticates to private Cloud Run via Google ID Token.</Description>
+  <Policies>
+    <Policy>SA-SpikeArrest</Policy>
+    <Policy>AM-ForwardSapAuth</Policy>
+    <Policy>AM-SecurityResponseHeaders</Policy>
+  </Policies>
+  <ProxyEndpoints>
+    <ProxyEndpoint>default</ProxyEndpoint>
+  </ProxyEndpoints>
+  <TargetEndpoints>
+    <TargetEndpoint>cloudrun-mcp</TargetEndpoint>
+  </TargetEndpoints>
+</APIProxy>
+""",
+        "proxies/default.xml": f"""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<ProxyEndpoint name="default">
+  <PreFlow name="PreFlow">
+    <Request>
+      <Step>
+        <Name>SA-SpikeArrest</Name>
+      </Step>
+      <Step>
+        <Name>AM-ForwardSapAuth</Name>
+      </Step>
+    </Request>
+    <Response>
+      <Step>
+        <Name>AM-SecurityResponseHeaders</Name>
+      </Step>
+    </Response>
+  </PreFlow>
+  <HTTPProxyConnection>
+    <BasePath>{xml_escape(apigee_proxy_path)}</BasePath>
+    <VirtualHost>secure</VirtualHost>
+  </HTTPProxyConnection>
+  <RouteRule name="cloudrun-mcp-route">
+    <TargetEndpoint>cloudrun-mcp</TargetEndpoint>
+  </RouteRule>
+</ProxyEndpoint>
+""",
+        "targets/cloudrun-mcp.xml": f"""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<TargetEndpoint name="cloudrun-mcp">
+  <HTTPTargetConnection>
+    <URL>{xml_escape(cloud_run_target)}</URL>
+    <Authentication>
+      <HeaderName>X-Serverless-Authorization</HeaderName>
+      <GoogleIDToken>
+        <Audience>{xml_escape(cloud_run_target)}</Audience>
+      </GoogleIDToken>
+    </Authentication>
+    <Properties>
+      <Property name="request.streaming.enabled">true</Property>
+      <Property name="response.streaming.enabled">true</Property>
+      <Property name="connect.timeout.millis">10000</Property>
+      <Property name="io.timeout.millis">120000</Property>
+    </Properties>
+  </HTTPTargetConnection>
+</TargetEndpoint>
+""",
+        "policies/SA-SpikeArrest.xml": """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<SpikeArrest name="SA-SpikeArrest">
+  <DisplayName>SA-SpikeArrest</DisplayName>
+  <Rate>120pm</Rate>
+  <UseEffectiveCount>true</UseEffectiveCount>
+</SpikeArrest>
+""",
+        "policies/AM-ForwardSapAuth.xml": """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<AssignMessage name="AM-ForwardSapAuth">
+  <DisplayName>AM-ForwardSapAuth</DisplayName>
+  <AssignVariable>
+    <Name>target.copy.pathsuffix</Name>
+    <Value>true</Value>
+  </AssignVariable>
+  <Set>
+    <Headers>
+      <Header name="X-Forwarded-Gateway">apigee-mcp</Header>
+    </Headers>
+  </Set>
+  <IgnoreUnresolvedVariables>true</IgnoreUnresolvedVariables>
+</AssignMessage>
+""",
+        "policies/AM-SecurityResponseHeaders.xml": """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<AssignMessage name="AM-SecurityResponseHeaders">
+  <DisplayName>AM-SecurityResponseHeaders</DisplayName>
+  <Set>
+    <Headers>
+      <Header name="X-Content-Type-Options">nosniff</Header>
+      <Header name="Cache-Control">no-store</Header>
+    </Headers>
+  </Set>
+  <IgnoreUnresolvedVariables>true</IgnoreUnresolvedVariables>
+</AssignMessage>
+""",
+    }
+
+    for rel_path, xml_body in bundle_files.items():
+        fp = root / rel_path
+        fp.write_text(xml_body, encoding="utf-8")
+        written.append(f"apigee-proxy/apiproxy/{rel_path}")
+
+    handoff = f"""# Apigee MCP Governance Handoff — `{proxy_name}`
+
+This deployment is configured to front private Cloud Run (`{cr_svc}`) with **Google Cloud Apigee** as the centralized enterprise MCP gateway (`enterprise_gateway=apigee_mcp`).
+
+## Architecture Flow
+1. **Gemini Enterprise / ADK Agent Engine** calls `{apigee_base}{apigee_proxy_path}/mcp/<service_slug>` carrying the logged-in user's delegated SAP OAuth 2.0 `Authorization: Bearer ...` header.
+2. **Apigee Proxy (`{proxy_name}`)** enforces `SA-SpikeArrest`, preserves StreamableHTTP streaming, keeps the user's SAP `Authorization` header intact, and mints a Google OIDC ID token into **`X-Serverless-Authorization`** (`<GoogleIDToken>`) using the Apigee deployment Service Account.
+3. **Private Cloud Run (`{cr_svc}`, `--no-allow-unauthenticated`)** validates the Apigee `X-Serverless-Authorization` IAM token, enforces Autonomy/SoD/Model Armor/Metering, and forwards the SAP token to SAP (`sy-uname` / `PFCG`).
+
+## Deployment Steps (Apigee Platform Team)
+1. **Deploy Private Cloud Run First** (`bash deploy_commands.sh --stage mcp` or `terraform apply`) and note the exact `CLOUD_RUN_URL`.
+2. **Update Target URL**: Replace `{cloud_run_target}` in `apigee-proxy/apiproxy/targets/cloudrun-mcp.xml` (both `<URL>` and `<Audience>`) with your exact `CLOUD_RUN_URL`.
+3. **Grant Private Cloud Run IAM to Apigee Runtime SA** (`0% allUsers`):
+   ```bash
+   gcloud run services add-iam-policy-binding "{cr_svc}" \\
+     --project="{proj}" --region="{region}" \\
+     --member="serviceAccount:<APIGEE_RUNTIME_SA>@{proj}.iam.gserviceaccount.com" \\
+     --role="roles/run.invoker"
+   ```
+4. **Zip & Deploy Proxy Bundle via `apigeecli` (or Cloud Console → Apigee → Proxies)**:
+   ```bash
+   (cd apigee-proxy && zip -r ../{proxy_name}.zip apiproxy)
+   apigeecli apis create bundle -o "{proj}" -n "{proxy_name}" -p "{proxy_name}.zip" --default-token
+   apigeecli apis deploy -o "{proj}" -e "<APIGEE_ENV>" -n "{proxy_name}" -s "<APIGEE_RUNTIME_SA>@{proj}.iam.gserviceaccount.com" --ovr --default-token
+   ```
+5. **Register in Google Cloud API Hub / Apigee MCP Catalog** *(optional)* for centralized tool discovery, quota policies, and enterprise API governance.
+"""
+    (target_dir / "APIGEE_HANDOFF.md").write_text(handoff, encoding="utf-8")
+    written.append("APIGEE_HANDOFF.md")
+    return written
+
+
+def render_ecc_rfc_bapi_handoff(params: dict[str, Any]) -> str:
+    """Render an honest, actionable SAP ECC 6.0 RFC/BAPI + 3-path handoff guide."""
+    uc = params.get("use_case") or {}
+    gcp = params.get("gcp") or {}
+    auth = params.get("auth") or {}
+    autonomy = params.get("autonomy") or {}
+    opt = str(params.get("integration_option") or "app_integration_rfc").strip().lower()
+
+    proj = gcp.get("project_id") or "<PROJECT_ID>"
+    region = gcp.get("region") or "us-central1"
+    conn_name = auth.get("connection_name") or "sap-ecc-rfc-conn"
+    conn_loc = auth.get("connection_location") or region
+    snc_enabled = bool(auth.get("sap_snc_enabled", True))
+    autonomy_mode = autonomy.get("mode") or "read_only"
+    bapis = extract_ecc_bapi_actions(params)
+    bapi_rows = "\n".join(
+        f"| `{b}` | `S_RFC` (`RFC_TYPE=FUNC`, `ACTVT=16`, `RFC_NAME={b[:18]}`) | "
+        f"{'Read-Only / Simulation' if any(k in b.upper() for k in ('GET', 'READ', 'LIST', 'STATUS', 'SIMULATE', 'AVAILABILITY')) else 'Write / Review SoD'} |"
+        for b in bapis
+    )
+
+    return f"""# SAP ECC 6.0 RFC / BAPI Integration Handoff — {uc.get('name', 'SAP ECC Use Case')}
+
+> **Selected Option**: `{opt}` | **Autonomy Mode**: `{autonomy_mode}` | **SNC**: `{'Enabled (Recommended)' if snc_enabled else 'Disabled (SBX Only)'}`
+
+Most SAP ECC 6.0 landscapes run core processes on **RFCs, BAPIs, and IDocs** rather than S/4HANA OData v2/v4 APIs. Use the decision matrix below to choose the right ECC path, followed by the concrete setup checklist for Google Cloud's native **SAP ERP Integration Connector**.
+
+---
+
+## 1. Honest SAP ECC 6.0 Architecture Decision Matrix
+
+| Path | How It Connects to ECC 6.0 | ABAP Work Required | Identity / Security Model | Best For |
+|---|---|---|---|---|
+| **Path ECC-A: GCP Application Integration (`app_integration_rfc`)** | Native **SAP ERP Connector** (`sapjco3` + RFC/BAPI/IDoc + SNC) exposed to ADK via `ApplicationIntegrationToolset` | **Zero ABAP code changes** (calls existing `BAPI_*` & custom `Z_*` RFCs directly) | **Technical SAP Service User (`S_RFC`) + SNC** *(NOT per-user `sy-uname` OAuth)* | Fast ECC Read-Only lookups, simulations, or correlation-ID audited workflows without `/nSEGW` builds |
+| **Path ECC-B: ABAP `/nSEGW` OData Wrapper (`nobtp` / `btp_pp`)** | Wrap target BAPIs in `Z*` OData services via `/nSEGW` and expose through `odata_mcp_go` | Moderate ABAP build + `STMS` transport | **Full Named-User `sy-uname` Principal Propagation** (`SOAUTH2` or BTP `CERTRULE`) | Production ECC write/approval workflows requiring strict per-user `PFCG` & `SM20` audit attribution |
+| **Path ECC-C: SAP BTP Integration Suite RFC Adapter (`sap_mcp_btp`)** | SAP Cloud Connector RFC channel + BTP Integration Suite / Managed MCP | Minimal ABAP; requires BTP Integration Suite license | Managed BTP governance + Cloud Connector | Customers already standardized on SAP Integration Suite for ECC connectivity |
+
+> **Security Disclosure (Path ECC-A — `app_integration_rfc`)**: Because Google Cloud's SAP ERP Integration Connector executes RFC/BAPI calls under a dedicated SAP technical communication user (`S_RFC`), **enforce `AUTONOMY_MODE=read_only` on Day 1**, scope `S_RFC` strictly to the allowlisted function modules below (never `RFC_NAME=*`), and log Gemini Enterprise caller correlation IDs for audit traceability. For per-user `PFCG` enforcement on sensitive writes, choose Path ECC-B (`/nSEGW` + `nobtp`/`btp_pp`).
+
+---
+
+## 2. Target RFC / BAPI Allowlist (`S_RFC` Least-Privilege)
+
+| SAP Function Module (`SE37`) | Required SAP `PFCG` Authorization (`S_RFC`) | Classification |
+|---|---|---|
+{bapi_rows}
+
+---
+
+## 3. SAP Basis & Cloud Platform Prerequisites (Google Cloud SAP ERP Connector)
+
+1. **Stage SAP Java Connector (JCo 3.x) Binaries in GCS** *(SAP license requirement — customer-supplied)*:
+   - Download `sapjco3.jar` and Linux x86_64 `libsapjco3.so` from the **SAP Support Portal** (Service Marketplace).
+   - Upload both files to a customer-owned GCS bucket (e.g., `gs://{proj}-sapjco3-private/jco3/`) with Uniform Bucket-Level Access enabled and grant `roles/storage.objectViewer` to the Integration Connectors service agent.
+2. **SAP Basis Network & SNC Setup**:
+   - Ensure Private Service Connect / Cloud VPN / Cloud Interconnect reaches the ECC Message Server or Application Server (port `33<sysnr>` or `36<sysnr>`).
+   - Create a dedicated **System/Communication User** (`/nSU01`) with a custom `PFCG` role granting **only** the `S_RFC` function modules listed in Section 2 plus business-object display authorizations (`ACTVT=03`).
+   - Enable **Secure Network Communications (SNC)** (`snc/enable = 1`) for encrypted transport in QA/Prod.
+3. **Create the Integration Connectors SAP ERP Connection**:
+   - In Cloud Console → **Integration Connectors → Connections → Create New**:
+     - **Location**: `{conn_loc}`
+     - **Connector**: `SAP ERP`
+     - **Connection Name**: `{conn_name}`
+     - **GCS JCo Path**: `gs://{proj}-sapjco3-private/jco3/`
+     - **Auth**: Secret-Manager-backed SAP technical user password + SNC PSE certificate (if SNC enabled).
+4. **Deploy ADK Agent (`ApplicationIntegrationToolset`)**:
+   - Run `bash deploy_commands.sh` (or `terraform apply` + `deploy_to_agent_engine.py` + `register_ge_frontdoor.py`), which enables `connectors.googleapis.com` & `integrations.googleapis.com`, grants `roles/connectors.invoker` to `AGENT_ENGINE_SA`, and publishes the ECC RFC/BAPI specialist directly into Gemini Enterprise.
+"""

@@ -1,0 +1,95 @@
+name: CI — Tests, Lint & Terraform Validate
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  pytest-and-static-checks:
+    name: Python Tests, Bash & JS Syntax
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install Python test dependencies
+        run: pip install --no-cache-dir pytest "httpx>=0.27.0,<1.0.0" "starlette>=0.37.0"
+
+      - name: Run offline pytest suite
+        run: pytest -v tests/
+
+      - name: Validate shell script syntax (bash -n)
+        run: |
+          bash -n setup-wizard/deploy_setup_studio.sh
+          bash -n .agents/skills/sap-odata-mcp-go/resources/entrypoint.sh
+          bash -n .agents/skills/sap-odata-mcp-go/scripts/verify_odata_mcp_local.sh
+          bash -n .agents/skills/sap-byomcp-metering-governance/scripts/provision_customer_metering.sh
+          bash -n .agents/skills/sap-gemini-enterprise-frontdoor/scripts/preflight_ge_frontdoor.sh
+
+      - name: Validate Setup Studio JS syntax (node --input-type=module --check)
+        run: |
+          node --input-type=module --check < setup-wizard/js/catalog_data.js
+          node --input-type=module --check < setup-wizard/js/wizard.js
+
+  terraform-validate:
+    name: Terraform Validate Scaffolded Bundles
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.9.8"
+
+      - name: Scaffold & Validate Terraform Modules (nobtp+Apigee, btp_pp, app_integration_rfc)
+        run: |
+          python3 - <<'PY'
+          import pathlib, sys
+          sys.path.insert(0, "setup-wizard")
+          import apply_install_params as aip
+
+          base = {
+              "schema_version": "1.0",
+              "use_case": {"id": "ci_check", "name": "CI Check", "sap_edition": "SAP S/4HANA"},
+              "apis": [{"slug": "sales_order", "service_name": "API_SALES_ORDER_SRV", "odata_path": "/sap/opu/odata/sap/API_SALES_ORDER_SRV/", "oauth_scope": "ZAPI_SALES_ORDER_SRV_0001", "verbs": ["read", "create"], "selected": True}],
+              "all_apis_enabled": True,
+              "autonomy": {"mode": "hitl_crud", "autonomous_max_amount": 5000},
+              "auth": {"sap_base_url": "https://s4h.corp.local:44300", "sap_client": "100", "use_public_ca": True, "connection_name": "sap-ecc-conn"},
+              "gcp": {"project_id": "ci-demo-proj", "region": "us-central1", "gemini_enterprise_engine_id": "ge-ci", "cloud_run_service": "sap-ci-mcp", "vpc_network": "default"},
+              "metering": {"bq_dataset": "sap_mcp_governance"},
+          }
+
+          cases = [
+              ("nobtp_apigee", {**base, "integration_option": "nobtp", "gcp": {**base["gcp"], "enterprise_gateway": "apigee_mcp", "apigee_base_url": "https://api.example.com", "model_armor_template": "projects/ci-demo-proj/locations/us-central1/templates/sap-guard"}}),
+              ("btp_pp", {**base, "integration_option": "btp_pp", "autonomy": {"mode": "read_only"}}),
+              ("app_integration_rfc", {**base, "integration_option": "app_integration_rfc", "autonomy": {"mode": "read_only"}}),
+          ]
+          for name, cfg in cases:
+              out = pathlib.Path(f"/tmp/tf-ci-{name}")
+              aip.scaffold_from_params(cfg, target_dir=out, allow_outside_repo=True)
+          PY
+
+          for d in /tmp/tf-ci-*/terraform; do
+            echo "=== Validating ${d} ==="
+            (cd "${d}" && terraform init -backend=false -no-color && terraform validate -no-color)
+          done

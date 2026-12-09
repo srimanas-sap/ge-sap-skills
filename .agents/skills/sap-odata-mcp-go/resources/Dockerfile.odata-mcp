@@ -1,19 +1,34 @@
-# Stage 1: Compile unmodified upstream MIT oisee/odata_mcp_go from source
+# Stage 1: Compile unmodified upstream MIT oisee/odata_mcp_go from an immutable pinned commit SHA
+# Override ODATA_MCP_GO_REPO / ODATA_MCP_GO_SHA via --build-arg for internal Git mirrors or intentional upgrades.
 ARG GO_IMAGE=golang:1.23-alpine
 ARG PYTHON_IMAGE=python:3.11-slim
 
 FROM ${GO_IMAGE} AS go-builder
 RUN apk add --no-cache git ca-certificates
 ARG ODATA_MCP_GO_REPO=https://github.com/oisee/odata_mcp_go.git
-ARG ODATA_MCP_GO_REF=main
+ARG ODATA_MCP_GO_VERSION=v1.6.0
+ARG ODATA_MCP_GO_SHA=176ee05f8abc21ad9d29307b1c14538c3e4bdc6e
 ARG TARGETOS=linux
 ARG TARGETARCH=amd64
-RUN git clone --depth 1 --branch "${ODATA_MCP_GO_REF}" "${ODATA_MCP_GO_REPO}" /src/odata_mcp_go
 WORKDIR /src/odata_mcp_go
+RUN git init \
+    && git remote add origin "${ODATA_MCP_GO_REPO}" \
+    && git fetch --depth 1 origin "${ODATA_MCP_GO_SHA}" \
+    && git checkout --detach FETCH_HEAD \
+    && ACTUAL_SHA="$(git rev-parse HEAD)" \
+    && if [ "${ACTUAL_SHA}" != "${ODATA_MCP_GO_SHA}" ]; then \
+         echo "FATAL: Expected ${ODATA_MCP_GO_SHA}, got ${ACTUAL_SHA}" >&2; exit 1; \
+       fi
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/odata-mcp ./cmd/odata-mcp
 
 # Stage 2: Minimal non-root runtime with Python Zero-Leak Metering Front Proxy + Go OData Workers
 FROM ${PYTHON_IMAGE}
+ARG ODATA_MCP_GO_VERSION=v1.6.0
+ARG ODATA_MCP_GO_SHA=176ee05f8abc21ad9d29307b1c14538c3e4bdc6e
+LABEL org.opencontainers.image.title="ge-sap-byomcp-odata" \
+      org.opencontainers.image.revision="${ODATA_MCP_GO_SHA}" \
+      com.ge_sap.odata_mcp_go.version="${ODATA_MCP_GO_VERSION}" \
+      com.ge_sap.odata_mcp_go.sha="${ODATA_MCP_GO_SHA}"
 ARG SAP_CERT_FILENAME=sap_icm_cert.crt
 ARG APP_PORT=8080
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && rm -rf /var/lib/apt/lists/*

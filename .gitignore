@@ -7,6 +7,8 @@ frontdoor_config.json
 install_params.json
 SAP_BASIS_HANDOFF.md
 CLOUD_PLATFORM_HANDOFF.md
+APIGEE_HANDOFF.md
+ECC_RFC_BAPI_HANDOFF.md
 !.agents/skills/**
 .env
 .env.*
@@ -16,7 +18,9 @@ CLOUD_PLATFORM_HANDOFF.md
 *-cloudshell-bundle.tar.gz
 deployments/
 __pycache__/
+.pytest_cache/
 *.pyc
 .venv/
 .venv-adk/
 .DS_Store
+*.pptx

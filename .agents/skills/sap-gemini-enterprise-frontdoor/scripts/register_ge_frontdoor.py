@@ -211,6 +211,7 @@ def run_registration(cfg: Dict[str, Any], dry_run: bool = False) -> None:
     pattern = cfg.get("frontdoor_pattern", "direct_custom_mcp")
     integration_opt = str(cfg.get("integration_option") or "").strip().lower()
     is_basic_sbx = integration_opt == "basic_sbx"
+    is_ecc_rfc = integration_opt == "app_integration_rfc"
     proj_num = "000000000000" if dry_run else _project_number(project_id)
 
     log.info(
@@ -222,6 +223,11 @@ def run_registration(cfg: Dict[str, Any], dry_run: bool = False) -> None:
     auth_resource = ""
     if is_basic_sbx:
         log.info("🧪 SBX/PoC Basic Auth mode: skipping Discovery Engine OAuth 2.0 Authorization (non-production PoC only; use OAuth for Production PFCG per-user enforcement).")
+    elif is_ecc_rfc:
+        log.info(
+            "🔌 SAP ECC RFC/BAPI Integration Connectors mode: skipping Discovery Engine OAuth 2.0 Authorization "
+            "(uses Google Cloud Integration Connectors SAP ERP technical S_RFC/SNC identity; recommended for Read-Only lookups or correlation-ID audited flows)."
+        )
     else:
         auth_resource = ensure_ge_oauth_authorization(cfg, proj_num, dry_run=dry_run)
 

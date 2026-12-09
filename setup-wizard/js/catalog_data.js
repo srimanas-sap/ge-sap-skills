@@ -106,6 +106,27 @@ export const INTEGRATION_OPTIONS = [
     ],
     summary:
       'Fastest path for non-production Sandbox (SBX) PoCs before SAP Security provisions /nSOAUTH2 or BTP. Credentials stay strictly in Google Secret Manager and Cloud Run stays private (--no-allow-unauthenticated). Upgrade to Option 1–4 for per-user PFCG (sy-uname) in Production.'
+  },
+  {
+    id: 'app_integration_rfc',
+    label: 'Google Cloud Application Integration (SAP ECC 6.0 RFC / BAPI)',
+    shortLabel: 'ECC RFC / BAPI (App Int.)',
+    badge: 'Zero ABAP /nSEGW · sapjco3 + SNC · Skips Cloud Run',
+    icon: 'cable',
+    defaultPattern: 'adk_agent_engine',
+    supportsDirectMcp: false,
+    usesCloudRun: false,
+    usesAdk: true,
+    usesOAuth: false,
+    flow: [
+      'Gemini Enterprise',
+      'ADK Agent Engine (ApplicationIntegrationToolset)',
+      'GCP Integration Connectors (SAP ERP / sapjco3)',
+      'Private VPC / SNC',
+      'SAP ECC 6.0 BAPI / RFC (S_RFC)'
+    ],
+    summary:
+      'Best for SAP ECC 6.0 landscapes without OData v2/v4 services where you want zero ABAP /nSEGW development. Calls existing BAPI_* & Z_* RFCs natively via Google Cloud SAP ERP Connector + SNC (uses technical S_RFC service user; Day-1 Read-Only recommended).'
   }
 ];
 

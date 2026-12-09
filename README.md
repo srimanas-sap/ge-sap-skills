@@ -10,14 +10,16 @@ Customer-owned **Antigravity Skills** and step-by-step OAuth 2.0 configuration g
 .
 ├── GEMINI.md                                 # Always-on onboarding router (routes newcomers & install_params.json)
 ├── setup-wizard/                             # GM3 Parameter-Driven Setup Studio UI (python3 setup-wizard/server.py)
-│   ├── index.html & css/ & js/               # 5-Step Material 3 UI (Use Case -> API Gate -> 4 Integration Options -> Params -> Validate)
-│   ├── server.py                             # Zero-dependency local & Cloud Run HTTP server
-│   └── apply_install_params.py               # Deterministic CLI scaffolder & local validator reading install_params.json
+│   ├── index.html & css/ & js/               # 5-Step Material 3 UI (Use Case -> API Gate -> 6 Integration Options -> Params -> Validate)
+│   ├── server.py & auth_gate.py              # Zero-dependency local & Cloud Run HTTP server + controlled access gate
+│   ├── apply_install_params.py               # Deterministic CLI scaffolder & local validator reading install_params.json
+│   └── enterprise_generators.py              # Terraform IaC (`terraform/`), Apigee MCP Proxy (`apigee-proxy/`), and ECC RFC/BAPI handoffs
+├── tests/ & .github/workflows/ci.yml         # Offline pytest suite (proxy, scaffolder, discovery, auth) + CI Terraform validate
 ├── .agents/skills/
-│   ├── sap-usecase-api-advisor/              # Skill 0: Maps industry use cases -> SAP OData APIs + generates SAP_BASIS_HANDOFF.md
-│   ├── sap-odata-mcp-go/                     # Skill 1: Scaffolds MIT oisee/odata_mcp_go on private Cloud Run (1..N SAP APIs)
-│   ├── sap-byomcp-metering-governance/       # Skill 2: Zero-JWT-Leak reverse proxy, 3 Autonomy Modes, No-BTP & BTP auth, BigQuery metering
-│   └── sap-gemini-enterprise-frontdoor/      # Skill 3: Preflight, Secret-Manager-backed OAuth registrar, multi-API ADK, BTP MCP & Joule A2A
+│   ├── sap-usecase-api-advisor/              # Skill 0: Maps industry use cases -> SAP OData APIs / ECC BAPIs + generates SAP_BASIS_HANDOFF.md
+│   ├── sap-odata-mcp-go/                     # Skill 1: Scaffolds immutable SHA-pinned MIT oisee/odata_mcp_go (v1.6.0) on private Cloud Run
+│   ├── sap-byomcp-metering-governance/       # Skill 2: Pooled Zero-JWT-Leak reverse proxy, BTP token cache, Model Armor, 3 Autonomy Modes, BQ metering
+│   └── sap-gemini-enterprise-frontdoor/      # Skill 3: Preflight, Secret-Manager OAuth registrar, ADK (OData MCP + ECC RFC ApplicationIntegrationToolset), BTP MCP & Joule A2A
 └── docs/
     └── GE_SAP_3_PATH_STEP_BY_STEP_GUIDE.md   # Complete Basis, BTP, OAuth 2.0 & Gemini Enterprise setup guide
 ```
@@ -26,8 +28,12 @@ Customer-owned **Antigravity Skills** and step-by-step OAuth 2.0 configuration g
 
 ## Key Capabilities & Modular Architecture
 
-- **Use-Case-First Onboarding (Zero SAP Jargon Required)**: Start from a business problem (*Automotive Vehicle Recall*, *AP/AR Duplicate Invoice Detection*, *OTIF Backorders*, *Plant Maintenance*, *Pharma Batch Quarantine*)—`sap-usecase-api-advisor` recommends the exact SAP S/4HANA or ECC OData APIs, `ZAPI_*` scopes, `PFCG` objects, and generates a shareable **`SAP_BASIS_HANDOFF.md`** checklist for your SAP Basis team.
-- **Modular SAP Core (Plug-in Ready for Future Releases)**: Keeps this skill pack cleanly focused on **SAP ERP**, while exposing modular extension seams (`root_agent.tools` & Gemini Enterprise Data Stores) so non-SAP SaaS apps, legacy SQL DBs, unstructured PDFs, and public BigQuery datasets can be plugged in later with zero refactoring.
+- **Use-Case-First Onboarding (Zero SAP Jargon Required)**: Start from a business problem (*Automotive Vehicle Recall*, *AP/AR Duplicate Invoice Detection*, *OTIF Backorders*, *Plant Maintenance*, *Pharma Batch Quarantine*)—`sap-usecase-api-advisor` recommends the exact SAP S/4HANA OData APIs (or ECC 6.0 `BAPI_*` / `/nSEGW` equivalents), `ZAPI_*` scopes, `PFCG` objects, and generates shareable **`SAP_BASIS_HANDOFF.md`** and **`ECC_RFC_BAPI_HANDOFF.md`** checklists.
+- **6 Integration Paths (Including Zero-ABAP SAP ECC 6.0 RFC/BAPI)**: Choose between **OAuth Direct (No-BTP)**, **SAP BTP Principal Propagation**, **Managed SAP MCP on BTP**, **SAP Joule A2A**, **SBX Basic Auth PoC**, or **Google Cloud Application Integration (SAP ECC RFC/BAPI via `sapjco3` + `ApplicationIntegrationToolset`)**.
+- **Enterprise Production Hardening**:
+  - Immutable Git SHA pinning (`oisee/odata_mcp_go` **`v1.6.0`** / `176ee05f...`), pooled keep-alive HTTP clients, in-memory BTP XSUAA & per-user Destination token caching, stable JWT `sub`-claim audit hashing, mandatory Secret-Manager `HITL_SIGNING_SECRET` on write modes, bounded Cloud Run `--max-instances`, and active Go worker `/healthz` liveness probes.
+  - **Terraform IaC Export (`terraform/`)** emitted inside every scaffolded bundle alongside `deploy_commands.sh`.
+  - Optional **Google Cloud Model Armor** Layer-2 prompt-injection/PII screening (`MODEL_ARMOR_TEMPLATE`) and importable **Apigee MCP Proxy XML bundle (`apigee-proxy/` + `APIGEE_HANDOFF.md`)**.
 - **100% Customer-Owned Runtime & Principal Propagation (`sy-uname`)**: Runs in your own Google Cloud project (`--no-allow-unauthenticated` Cloud Run + Vertex AI Agent Engine + Secret Manager + BigQuery), preserving per-user SAP `PFCG` permissions and `SM20` audit trails With or Without SAP BTP.
 - **Zero-JWT-Leak & Day-1 Read-Only Safety**: Enforces `--read-only` + `READ_ONLY_MODE=true` (`$0` SAP Digital Access document impact on Day-1 pilots), pins SAP ICM TLS certificates (`ssl.CERT_REQUIRED`), scrubs JWTs/cookies across all logs, and streams SAP Digital Access & FinOps telemetry into BigQuery.
 
@@ -42,11 +48,11 @@ git clone https://github.com/srimanas-sap/ge-sap-skills.git
 cd ge-sap-skills
 python3 setup-wizard/server.py --open   # Opens http://127.0.0.1:8765
 ```
-1. **Pick Industry & Use Case** $\rightarrow$ review recommended SAP OData APIs (or add custom `Z*` APIs) and download `SAP_BASIS_HANDOFF.md`.
+1. **Pick Industry & Use Case** $\rightarrow$ review recommended SAP OData APIs / ECC BAPIs (or add custom `Z*` APIs) and download `SAP_BASIS_HANDOFF.md`.
 2. **Confirm API Enablement & Autonomy Mode** $\rightarrow$ check off activated SAP APIs (or leave unchecked for Offline Dry-Run) and choose `read_only`, `hitl_crud`, or `autonomous_crud`.
-3. **Select Integration Option** $\rightarrow$ `OAuth No BTP`, `BTP Principal Propagation`, `SAP MCP on BTP`, or `SAP Joule A2A`.
-4. **Fill Dynamic Endpoints & Secret Manager Names** $\rightarrow$ zero plaintext passwords; only fields required for your option appear.
-5. **Click "Scaffold & Validate Locally"** $\rightarrow$ generates `<usecase>-sandbox/` (`install_params.json`, `frontdoor_config.json`, `deploy_commands.sh`, `VALIDATION_REPORT.md`) and verifies all security/autonomy checks before running any billable cloud command.
+3. **Select Integration Option** $\rightarrow$ `OAuth No BTP`, `BTP Principal Propagation`, `SAP MCP on BTP`, `SAP Joule A2A`, `Basic Auth (SBX PoC)`, or `ECC RFC / BAPI (App Integration)`.
+4. **Fill Dynamic Endpoints, Secret Manager Names & Optional Enterprise Hardening** $\rightarrow$ zero plaintext passwords; optionally attach a Google Cloud Model Armor template or Apigee MCP Proxy gateway.
+5. **Click "Scaffold & Validate Locally"** $\rightarrow$ generates `<usecase>-sandbox/` (`install_params.json`, `frontdoor_config.json`, `deploy_commands.sh`, `terraform/`, optional `apigee-proxy/`, `ECC_RFC_BAPI_HANDOFF.md`, `VALIDATION_REPORT.md`) and verifies all security/autonomy checks before running any billable cloud command.
 
 ### Option B — Conversational Quickstart in Google Antigravity
 
@@ -69,16 +75,17 @@ python3 setup-wizard/server.py --open   # Opens http://127.0.0.1:8765
 
 ---
 
-## Built-In Gating, Metering & Monitoring (Zero Extra Code)
+## Built-In Gating, Metering, Monitoring & Offline CI
 
-- **Gating (Safety Switches)**: Enforces `READ_ONLY_MODE=true` + `--read-only` (blocks all SAP writes with `403` on Day 1), `--no-allow-unauthenticated` private Cloud Run, `MAX_CONCURRENT_SAP_CALLS=10` ICM backpressure, per-user SAP `PFCG` (`sy-uname`), and `Zero-JWT-Leak` log redaction. Flip to Phase 2 writes only when ready (`READ_ONLY_MODE=false` + HITL approval).
-- **Metering (BigQuery FinOps & SAP Licensing)**: `provision_customer_metering.sh` creates `sap_mcp_governance` with executive SQL views separating **`$0 FREE_READ` / `FREE_SIMULATION`** from **`BILLABLE_DOCUMENT_CREATE`**, plus `v_pfcg_authorization_denials` (`401`/`403`) and `v_mcp_latency_and_token_finops`.
-- **Monitoring (Live Cockpit)**: Automatically provisions a **Cloud Monitoring Dashboard** tracking `2xx` vs. `401`/`403` `PFCG` blocks and p50/p95 SAP latency.
-
+- **Gating (Safety Switches)**: Enforces `READ_ONLY_MODE=true` + `--read-only` (blocks all SAP writes with `403` on Day 1), `--no-allow-unauthenticated` private Cloud Run (`--max-instances` bounded), `MAX_CONCURRENT_SAP_CALLS=10` ICM backpressure, per-user SAP `PFCG` (`sy-uname`), optional **Google Cloud Model Armor**, and `Zero-JWT-Leak` log redaction.
+- **Metering (BigQuery FinOps & SAP Licensing)**: `provision_customer_metering.sh` (and `terraform/monitoring_bq.tf`) creates `sap_mcp_governance` with advisory SQL views separating **`$0 FREE_READ` / `FREE_SIMULATION`** from **`BILLABLE_DOCUMENT_CREATE`**, plus `v_pfcg_authorization_denials` (`401`/`403`) and `v_mcp_latency_and_token_finops` using stable JWT `sub`-claim principal hashes.
+- **Monitoring (Live Cockpit)**: Automatically provisions a **Cloud Monitoring Dashboard** tracking `2xx` vs. `401`/`403` `PFCG` blocks and p50/p95 SAP latency, paired with active Go worker liveness probes on `/healthz`.
+- **Automated Offline Test Suite**: Run `pytest -v tests/` (also executed automatically in `.github/workflows/ci.yml` alongside `bash -n`, `node --check`, and `terraform validate`).
 
 ---
 
 ## License & Attribution
 
-Templates and scripts in this repository wrap the unmodified MIT-licensed open-source [`oisee/odata_mcp_go`](https://github.com/oisee/odata_mcp_go) binary at build time. Always verify SAP Digital Access and named-user licensing requirements with your organization's SAP licensing team.
+Templates and scripts in this repository wrap the unmodified MIT-licensed open-source [`oisee/odata_mcp_go`](https://github.com/oisee/odata_mcp_go) binary pinned to an immutable release commit SHA at build time. Always verify SAP Digital Access and named-user licensing requirements with your organization's SAP licensing team.
+
 

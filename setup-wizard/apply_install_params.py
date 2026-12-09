@@ -29,6 +29,16 @@ from typing import Any
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 SKILLS_ROOT = REPO_ROOT / ".agents" / "skills"
+_WIZARD_DIR = pathlib.Path(__file__).resolve().parent
+if str(_WIZARD_DIR) not in sys.path:
+    sys.path.insert(0, str(_WIZARD_DIR))
+
+from enterprise_generators import (  # noqa: E402
+    extract_ecc_bapi_actions,
+    generate_apigee_mcp_bundle,
+    generate_terraform_module,
+    render_ecc_rfc_bapi_handoff,
+)
 
 SECRET_VALUE_PATTERNS = [
     re.compile(r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"),
@@ -38,8 +48,9 @@ SECRET_VALUE_PATTERNS = [
     re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
 ]
 
-VALID_OPTIONS = ("nobtp", "btp_pp", "sap_mcp_btp", "joule_a2a", "basic_sbx")
+VALID_OPTIONS = ("nobtp", "btp_pp", "sap_mcp_btp", "joule_a2a", "basic_sbx", "app_integration_rfc")
 BYO_MCP_OPTIONS = ("nobtp", "btp_pp", "basic_sbx")
+NO_OAUTH_OPTIONS = ("basic_sbx", "app_integration_rfc")
 VALID_AUTONOMY = ("read_only", "hitl_crud", "autonomous_crud")
 WIZARD_CERTS_DIR = REPO_ROOT / ".wizard_certs"
 
@@ -189,6 +200,7 @@ def render_basis_handoff(params: dict[str, Any]) -> str:
         "sap_mcp_btp": "Option 3 — Managed SAP MCP Gateway on SAP BTP",
         "joule_a2a": "Option 4 — Open Agent2Agent (A2A) Federation with SAP Joule",
         "basic_sbx": "Option 5 — SAP Basic Auth (Sandbox / PoC Only — Non-Production)",
+        "app_integration_rfc": "Option 6 — Google Cloud Application Integration (SAP ECC RFC / BAPI via sapjco3)",
     }
     uc = params.get("use_case") or {}
     auth = params.get("auth") or {}
@@ -274,6 +286,16 @@ def render_basis_handoff(params: dict[str, Any]) -> str:
    {cert_line}
 3. **Google Secret Manager (Zero Plaintext in Git/Chat)**:
    - Store the SBX technical user's password strictly in Secret Manager secret: **`{auth.get('sap_metadata_password_gsm_secret') or 'sap-sbx-basic-password'}`**"""
+    elif opt == "app_integration_rfc":
+        bapi_list = ", ".join(f"`{b}`" for b in extract_ecc_bapi_actions(params))
+        oauth_section = f"""### Path 6 — Google Cloud Application Integration (SAP ECC 6.0 RFC / BAPI Connector)
+> **Zero ABAP `/nSEGW` Required**: Invokes existing SAP ECC `BAPI_*` / RFC modules directly via Google Cloud Integration Connectors (`sapjco3` + SNC). See `ECC_RFC_BAPI_HANDOFF.md` for the complete `sapjco3`, `S_RFC`, SNC, and 3-path ECC architecture matrix.
+1. **SAP RFC / BAPI Allowlist (`S_RFC`)**:
+   - Grant least-privilege `S_RFC` (`ACTVT=16`, `RFC_TYPE=FUNC`) strictly for: {bapi_list}.
+2. **SAP Java Connector (`sapjco3`) & SNC**:
+   - Stage customer-licensed `sapjco3.jar` + `libsapjco3.so` in GCS and configure Integration Connectors SAP ERP Connection **`{auth.get('connection_name') or 'sap-ecc-rfc-conn'}`** (location `{auth.get('connection_location') or (params.get('gcp') or {}).get('region') or 'us-central1'}`).
+3. **Security Disclosure**:
+   - Executes under a governed SAP technical communication user (`S_RFC` + SNC), not per-user `sy-uname` OAuth. Keep `AUTONOMY_MODE=read_only` on Day 1 or choose Path 1/2 (`/nSEGW` OData) for per-user PFCG writes."""
     else:
         oauth_section = f"""### Path 4 — Federated SAP Joule (`Open A2A`)
 1. **SAP Joule A2A Agent Card**:
@@ -358,7 +380,7 @@ def render_cloud_platform_handoff(
     needs_meta_secret = opt in ("nobtp", "basic_sbx") or btp_needs_meta_secret
 
     required_secrets: list[tuple[str, str]] = []
-    if opt != "basic_sbx":
+    if opt not in NO_OAUTH_OPTIONS:
         required_secrets.append(
             ("OAuth 2.0 Client Secret (SAP SOAUTH2 or BTP XSUAA)", auth.get("oauth_client_secret_gsm_name") or "sap-oauth-client-secret")
         )
@@ -373,13 +395,17 @@ def render_cloud_platform_handoff(
         required_secrets.append(
             ("SAP BTP Destination Service Client Secret", auth.get("btp_dest_client_secret_gsm_name") or "sap-btp-dest-secret")
         )
-    if autonomy.get("hitl_signing_secret_gsm_name"):
-        required_secrets.append(("HITL Preflight HMAC Signing Secret", autonomy["hitl_signing_secret_gsm_name"]))
+    autonomy_mode_val = str(autonomy.get("mode") or "read_only").strip().lower()
+    hitl_sec_name = str(autonomy.get("hitl_signing_secret_gsm_name") or "").strip()
+    if opt in BYO_MCP_OPTIONS and (hitl_sec_name or autonomy_mode_val != "read_only"):
+        required_secrets.append(
+            ("HITL Preflight HMAC Signing Secret (multi-instance Cloud Run safety)", hitl_sec_name or "sap-hitl-hmac-secret")
+        )
 
     secret_rows = "\n".join(
         f"| `{name}` | {desc} | `printf '%s' '<SECRET_VALUE>' \\| gcloud secrets create {name} --data-file=- --project={proj}` |"
         for desc, name in required_secrets
-    )
+    ) or "| *(Managed by Integration Connectors SAP ERP Connection)* | Technical RFC user password stored in Integration Connectors Secret Manager ref | See `ECC_RFC_BAPI_HANDOFF.md` |"
 
     net_note = {
         "nobtp": f"- **Direct Private VPC Connectivity**: Ensure Cloud Run Direct VPC Egress on VPC `{vpc}` (region `{region}`) can reach `{auth.get('sap_base_url') or 'https://<SAP_HOST>:<PORT>'}` over VPC peering, Cloud Interconnect, or Cloud VPN. No public SAP OData exposure required.\n- **Browser OAuth Edge**: Ensure `{auth.get('oauth_authorize_url') or '<OAUTH_AUTHORIZE_URL>'}` is reachable from business-user browsers via your corporate Load Balancer / Cloud Armor / Web Dispatcher.",
@@ -387,6 +413,7 @@ def render_cloud_platform_handoff(
         "btp_pp": "- **SAP Cloud Connector & BTP**: Cloud Run reaches SAP BTP Destination Service over HTTPS (`--no-allow-unauthenticated`), which propagates user identity through SAP Cloud Connector to on-prem SAP without requiring direct GCP-to-SAP VPC peering.",
         "sap_mcp_btp": "- **Managed SAP BTP MCP Gateway**: Skips Cloud Run entirely; Vertex AI Agent Engine connects directly to your BTP StreamableHTTP MCP endpoint(s) with delegated user OAuth.",
         "joule_a2a": "- **Federated SAP Joule A2A**: Skips Cloud Run & Vertex AI Agent Engine; Discovery Engine connects directly to your SAP Joule Agent Card (`/.well-known/agent.json`).",
+        "app_integration_rfc": f"- **SAP ECC 6.0 RFC/BAPI via Integration Connectors**: Skips Cloud Run BYO-MCP entirely. Vertex AI Agent Engine invokes Integration Connectors SAP ERP connection `{auth.get('connection_name') or 'sap-ecc-rfc-conn'}` (`{auth.get('connection_location') or region}`) using `sapjco3` + SNC over Private Service Connect / Cloud VPN / Interconnect. See `ECC_RFC_BAPI_HANDOFF.md`.",
     }[opt]
 
     iam_lines = [
@@ -394,13 +421,17 @@ def render_cloud_platform_handoff(
         "- **Org Policy (Pattern A only)**: If using Direct Custom MCP Connector, verify `discoveryengine.managed.disableCustomMcpServerConnector` is not enforced.",
     ]
     if fd_pattern == "adk_agent_engine":
+        extra_roles = " + `roles/connectors.invoker`, `roles/integrations.integrationInvoker`" if opt == "app_integration_rfc" else ""
         iam_lines.append(
-            f"- **Agent Engine Runtime SA (`{agent_sa}`)**: Auto-created by `--stage bootstrap` with least-privilege roles: `roles/aiplatform.user`, `roles/aiplatform.sessionUser`, `roles/aiplatform.memoryUser`, `roles/logging.logWriter`, `roles/monitoring.metricWriter`, `roles/cloudtrace.agent`, plus `roles/storage.objectViewer` on `{staging_bucket}`."
+            f"- **Agent Engine Runtime SA (`{agent_sa}`)**: Auto-created by `--stage bootstrap` with least-privilege roles: `roles/aiplatform.user`, `roles/aiplatform.sessionUser`, `roles/aiplatform.memoryUser`, `roles/logging.logWriter`, `roles/monitoring.metricWriter`, `roles/cloudtrace.agent`{extra_roles}, plus `roles/storage.objectViewer` on `{staging_bucket}`."
         )
     if opt in BYO_MCP_OPTIONS:
+        ma_note = f" + `roles/modelarmor.user` for Model Armor template `{gcp.get('model_armor_template')}`" if gcp.get("model_armor_template") else ""
+        gw_note = " + Apigee Runtime SA (`roles/run.invoker`, see `APIGEE_HANDOFF.md`)" if str(gcp.get("enterprise_gateway") or "") == "apigee_mcp" else ""
         iam_lines.append(
-            f"- **Cloud Run Runtime SA (`{runtime_sa}`)**: Auto-created by `--stage bootstrap` with `roles/secretmanager.secretAccessor` scoped strictly to the mounted secrets (zero `allUsers` exposure; `roles/run.invoker` granted strictly to `{agent_sa if fd_pattern == 'adk_agent_engine' else 'Discovery Engine Service Agent'}`)."
+            f"- **Cloud Run Runtime SA (`{runtime_sa}`)**: Auto-created by `--stage bootstrap` with `roles/secretmanager.secretAccessor` scoped strictly to mounted secrets{ma_note} (zero `allUsers` exposure; `--max-instances={gcp.get('cloud_run_max_instances') or 5}`; `roles/run.invoker` granted strictly to `{agent_sa if fd_pattern == 'adk_agent_engine' else 'Discovery Engine Service Agent'}`{gw_note})."
         )
+    iam_lines.append("- **Enterprise IaC Export**: A `terraform/` module (`versions.tf`, `variables.tf`, `main.tf`, `iam.tf`, `cloudrun.tf`, `monitoring_bq.tf`, `outputs.tf`) is included alongside `deploy_commands.sh` for GitOps / Terraform Enterprise promotion.")
 
     return f"""# Google Cloud Platform, Network & IAM Handoff Checklist
 
@@ -473,9 +504,12 @@ def build_frontdoor_config(params: dict[str, Any]) -> dict[str, Any]:
 
     if opt == "joule_a2a":
         pattern = "joule_a2a"
+    elif opt == "app_integration_rfc":
+        pattern = "adk_agent_engine"
     else:
         pattern = gcp.get("frontdoor_pattern") or "adk_agent_engine"
 
+    enterprise_gw = str(gcp.get("enterprise_gateway") or "direct_cloud_run").strip().lower()
     scopes = [s.strip() for s in (auth.get("oauth_scopes") or []) if str(s).strip()]
     if not scopes and opt == "nobtp":
         scopes = [a["oauth_scope"] for a in apis if a.get("oauth_scope")]
@@ -489,12 +523,23 @@ def build_frontdoor_config(params: dict[str, Any]) -> dict[str, Any]:
             mcp_paths.append(u[idx:] if idx >= 0 else "/mcp")
         if not mcp_paths:
             mcp_paths = ["/mcp"]
+    elif opt == "app_integration_rfc":
+        base_url = ""
+        mcp_paths = []
+    elif enterprise_gw == "apigee_mcp" and opt in BYO_MCP_OPTIONS:
+        apigee_host = str(gcp.get("apigee_base_url") or "https://apigee.customer.example.com").strip().rstrip("/")
+        apigee_bp = str(gcp.get("apigee_proxy_basepath") or "/sap-mcp").strip().rstrip("/")
+        if apigee_bp and not apigee_bp.startswith("/"):
+            apigee_bp = "/" + apigee_bp
+        base_url = f"{apigee_host}{apigee_bp}"
+        mcp_paths = [f"/mcp/{re.sub(r'[^a-zA-Z0-9_]', '_', a.get('slug', 'odata'))}" for a in apis] or ["/mcp/odata"]
     else:
         base_url = str(gcp.get("mcp_cloud_run_url") or f"https://{gcp.get('cloud_run_service', 'sap-odata-mcp')}-REPLACE.{gcp.get('region', 'us-central1')}.run.app").rstrip("/")
         mcp_paths = [f"/mcp/{re.sub(r'[^a-zA-Z0-9_]', '_', a.get('slug', 'odata'))}" for a in apis] or ["/mcp/odata"]
 
-    return {
+    cfg: dict[str, Any] = {
         "integration_option": opt,
+        "enterprise_gateway": enterprise_gw,
         "project_id": gcp.get("project_id") or "your-customer-gcp-project",
         "region": gcp.get("region") or "us-central1",
         "ge_location": gcp.get("ge_location") or "global",
@@ -520,12 +565,18 @@ def build_frontdoor_config(params: dict[str, Any]) -> dict[str, Any]:
             f"({opt}, autonomy={params.get('autonomy', {}).get('mode', 'read_only')})."
         ),
         "tool_description": gcp.get("tool_description") or (
-            f"Execute delegated SAP OAuth workflows for {uc.get('name') or 'SAP ERP'}."
+            f"Execute governed SAP ERP workflows for {uc.get('name') or 'SAP ERP'}."
         ),
         "joule_agent_card_url": auth.get("joule_agent_card_url") or "https://joule.btp.customer.example.com/.well-known/agent.json",
         "sharing_scope": gcp.get("sharing_scope") or "ALL_USERS",
         "unstructured_datastore_ids": gcp.get("unstructured_datastore_ids") or [],
     }
+    if opt == "app_integration_rfc":
+        cfg["connection_project"] = gcp.get("project_id") or "your-customer-gcp-project"
+        cfg["connection_location"] = auth.get("connection_location") or gcp.get("region") or "us-central1"
+        cfg["connection_name"] = auth.get("connection_name") or "sap-ecc-rfc-conn"
+        cfg["ecc_bapi_actions"] = extract_ecc_bapi_actions(params)
+    return cfg
 
 
 def render_troubleshooting_guide(params: dict[str, Any], target_dir_name: str) -> str:
@@ -653,10 +704,15 @@ def render_deploy_commands(
     odata_map = _build_odata_services_map(apis, opt=opt)
     perms_map = _build_permissions_map(apis, autonomy_mode)
 
-    fd_pattern = "joule_a2a" if opt == "joule_a2a" else (gcp.get("frontdoor_pattern") or "adk_agent_engine")
+    fd_pattern = "joule_a2a" if opt == "joule_a2a" else ("adk_agent_engine" if opt == "app_integration_rfc" else (gcp.get("frontdoor_pattern") or "adk_agent_engine"))
     runtime_sa_name = f"{sanitize_slug(cr_svc, 'sap-mcp')[:24]}-sa"
     runtime_sa = f"{runtime_sa_name}@{proj}.iam.gserviceaccount.com"
     agent_sa_short = agent_sa.split("@", 1)[0] if "@" in agent_sa else "agent-engine-sa"
+    max_instances = max(1, min(50, int(gcp.get("cloud_run_max_instances") or 5)))
+    model_armor_tpl = str(gcp.get("model_armor_template") or "").strip()
+    model_armor_scope = str(gcp.get("model_armor_scope") or "mutations").strip().lower() or "mutations"
+    model_armor_fail_closed = bool(gcp.get("model_armor_fail_closed"))
+    enterprise_gw = str(gcp.get("enterprise_gateway") or "direct_cloud_run").strip().lower()
 
     btp_meta_dest = str(auth.get("btp_metadata_destination_name") or "").strip()
     explicit_meta_secret = str(auth.get("sap_metadata_password_gsm_secret") or "").strip()
@@ -667,10 +723,13 @@ def render_deploy_commands(
         and bool(explicit_meta_secret or str(auth.get("sap_metadata_user") or "").strip())
     )
     needs_meta_secret = opt in ("nobtp", "basic_sbx") or btp_needs_meta_secret
+    hitl_secret_name = str(autonomy.get("hitl_signing_secret_gsm_name") or "").strip()
+    auto_hitl_secret = bool(opt in BYO_MCP_OPTIONS and autonomy_mode != "read_only" and not hitl_secret_name)
+    effective_hitl_secret = hitl_secret_name or ("sap-hitl-hmac-secret" if auto_hitl_secret else "")
 
     required_secrets: list[str] = []
     mounted_secrets: list[str] = []
-    if opt != "basic_sbx":
+    if opt not in NO_OAUTH_OPTIONS:
         required_secrets.append(auth.get("oauth_client_secret_gsm_name") or "sap-oauth-client-secret")
     if needs_meta_secret:
         meta_sec = explicit_meta_secret or "sap-metadata-password"
@@ -680,9 +739,10 @@ def render_deploy_commands(
         btp_sec = auth.get("btp_dest_client_secret_gsm_name") or "sap-btp-dest-secret"
         required_secrets.append(btp_sec)
         mounted_secrets.append(btp_sec)
-    if autonomy.get("hitl_signing_secret_gsm_name"):
-        required_secrets.append(autonomy["hitl_signing_secret_gsm_name"])
-        mounted_secrets.append(autonomy["hitl_signing_secret_gsm_name"])
+    if effective_hitl_secret:
+        if not auto_hitl_secret:
+            required_secrets.append(effective_hitl_secret)
+        mounted_secrets.append(effective_hitl_secret)
 
     apis_to_enable = [
         "cloudresourcemanager.googleapis.com",
@@ -700,8 +760,12 @@ def render_deploy_commands(
             "logging.googleapis.com",
             "monitoring.googleapis.com",
         ])
+    if model_armor_tpl:
+        apis_to_enable.append("modelarmor.googleapis.com")
     if opt == "nobtp" or (opt == "basic_sbx" and vpc and vpc != "<VPC_NETWORK>"):
         apis_to_enable.append("compute.googleapis.com")
+    if opt == "app_integration_rfc":
+        apis_to_enable.extend(["connectors.googleapis.com", "integrations.googleapis.com"])
     if fd_pattern == "adk_agent_engine":
         apis_to_enable.extend(["aiplatform.googleapis.com", "storage.googleapis.com"])
 
@@ -763,27 +827,44 @@ def render_deploy_commands(
         '  echo "🔧 [0A] Enabling required Google Cloud APIs on ${PROJECT_ID}..."',
         f'  gcloud services enable {" ".join(dict.fromkeys(apis_to_enable))} --project="${{PROJECT_ID}}"',
         '  gcloud beta services identity create --service=discoveryengine.googleapis.com --project="${PROJECT_ID}" >/dev/null 2>&1 || true',
-        "",
-        '  if [[ "${SKIP_SECRET_CHECK}" != "true" ]]; then',
-        '    echo "🔐 [0B] Verifying Secret Manager secrets exist (never hardcoded)..."',
-        '    MISSING_SECRETS=0',
-        f'    for sec in {" ".join(shlex.quote(s) for s in dict.fromkeys(required_secrets))}; do',
-        '      if ! gcloud secrets describe "${sec}" --project="${PROJECT_ID}" >/dev/null 2>&1; then',
-        '        echo "  ❌ Missing Secret Manager secret: ${sec}" >&2',
-        '        echo "     Create it first: printf \'%s\' \'<SECRET_VALUE>\' | gcloud secrets create ${sec} --data-file=- --project=${PROJECT_ID}" >&2',
-        '        MISSING_SECRETS=1',
-        '      fi',
-        '    done',
-        '    if [[ "${MISSING_SECRETS}" -ne 0 ]]; then',
-        '      echo "Aborting before build — create the missing Secret Manager secret(s) above (or pass --skip-secret-check with --stage bootstrap)." >&2',
-        '      exit 1',
-        '    fi',
-        '  else',
-        '    echo "⏭️  [0B] Skipping Secret Manager existence gate (--skip-secret-check enabled)."',
-        '  fi',
     ]
 
+    if required_secrets:
+        lines.extend([
+            '  if [[ "${SKIP_SECRET_CHECK}" != "true" ]]; then',
+            '    echo "🔐 [0B] Verifying Secret Manager secrets exist (never hardcoded)..."',
+            '    MISSING_SECRETS=0',
+            f'    for sec in {" ".join(shlex.quote(s) for s in dict.fromkeys(required_secrets))}; do',
+            '      if ! gcloud secrets describe "${sec}" --project="${PROJECT_ID}" >/dev/null 2>&1; then',
+            '        echo "  ❌ Missing Secret Manager secret: ${sec}" >&2',
+            '        echo "     Create it first: printf \'%s\' \'<SECRET_VALUE>\' | gcloud secrets create ${sec} --data-file=- --project=${PROJECT_ID}" >&2',
+            '        MISSING_SECRETS=1',
+            '      fi',
+            '    done',
+            '    if [[ "${MISSING_SECRETS}" -ne 0 ]]; then',
+            '      echo "Aborting before build — create the missing Secret Manager secret(s) above (or pass --skip-secret-check with --stage bootstrap)." >&2',
+            '      exit 1',
+            '    fi',
+            '  else',
+            '    echo "⏭️  [0B] Skipping Secret Manager existence gate (--skip-secret-check enabled)."',
+            '  fi',
+        ])
+    else:
+        lines.append('  echo "ℹ️  [0B] No custom OAuth/metadata Secret Manager secrets required for this option (managed via Integration Connectors)."')
+
+    if auto_hitl_secret and effective_hitl_secret:
+        lines.extend([
+            "",
+            f'  echo "🔑 [0B+] Ensuring multi-instance HITL HMAC signing secret ({effective_hitl_secret}) exists in Secret Manager..."',
+            f'  if ! gcloud secrets describe "{effective_hitl_secret}" --project="${{PROJECT_ID}}" >/dev/null 2>&1; then',
+            f'    python3 -c "import secrets; print(secrets.token_hex(32), end=\'\')" | gcloud secrets create "{effective_hitl_secret}" --data-file=- --replication-policy=automatic --project="${{PROJECT_ID}}"',
+            '  fi',
+        ])
+
     if fd_pattern == "adk_agent_engine":
+        agent_roles_str = "roles/aiplatform.user roles/aiplatform.sessionUser roles/aiplatform.memoryUser roles/logging.logWriter roles/monitoring.metricWriter roles/cloudtrace.agent"
+        if opt == "app_integration_rfc":
+            agent_roles_str += " roles/connectors.invoker roles/integrations.integrationInvoker"
         lines.extend([
             "",
             '  echo "🪪 [0C] Ensuring Agent Engine Service Account, IAM & GCS Staging Bucket exist..."',
@@ -793,7 +874,7 @@ def render_deploy_commands(
             '      --project="${PROJECT_ID}"',
             '    sleep 5',
             '  fi',
-            '  for role in roles/aiplatform.user roles/aiplatform.sessionUser roles/aiplatform.memoryUser roles/logging.logWriter roles/monitoring.metricWriter roles/cloudtrace.agent; do',
+            f'  for role in {agent_roles_str}; do',
             '    gcloud projects add-iam-policy-binding "${PROJECT_ID}" \\',
             '      --member="serviceAccount:${AGENT_ENGINE_SA}" \\',
             '      --role="${role}" --condition=None --quiet >/dev/null',
@@ -823,18 +904,27 @@ def render_deploy_commands(
             '      --project="${PROJECT_ID}"',
             '    sleep 5',
             '  fi',
-            f'  for sec in {" ".join(shlex.quote(s) for s in dict.fromkeys(mounted_secrets))}; do',
-            '    if gcloud secrets describe "${sec}" --project="${PROJECT_ID}" >/dev/null 2>&1; then',
-            '      gcloud secrets add-iam-policy-binding "${sec}" \\',
-            '        --project="${PROJECT_ID}" \\',
-            '        --member="serviceAccount:${RUNTIME_SA}" \\',
-            '        --role="roles/secretmanager.secretAccessor" \\',
-            '        --quiet >/dev/null',
-            '    else',
-            '      echo "  ℹ️  Deferred secretAccessor IAM for ${sec} (secret not created yet)."',
-            '    fi',
-            '  done',
         ])
+        if mounted_secrets:
+            lines.extend([
+                f'  for sec in {" ".join(shlex.quote(s) for s in dict.fromkeys(mounted_secrets))}; do',
+                '    if gcloud secrets describe "${sec}" --project="${PROJECT_ID}" >/dev/null 2>&1; then',
+                '      gcloud secrets add-iam-policy-binding "${sec}" \\',
+                '        --project="${PROJECT_ID}" \\',
+                '        --member="serviceAccount:${RUNTIME_SA}" \\',
+                '        --role="roles/secretmanager.secretAccessor" \\',
+                '        --quiet >/dev/null',
+                '    else',
+                '      echo "  ℹ️  Deferred secretAccessor IAM for ${sec} (secret not created yet)."',
+                '    fi',
+                '  done',
+            ])
+        if model_armor_tpl:
+            lines.extend([
+                '  gcloud projects add-iam-policy-binding "${PROJECT_ID}" \\',
+                '    --member="serviceAccount:${RUNTIME_SA}" \\',
+                '    --role="roles/modelarmor.user" --condition=None --quiet >/dev/null',
+            ])
 
     lines.extend([
         '  echo "✅ Stage [bootstrap] complete."',
@@ -874,6 +964,13 @@ def render_deploy_commands(
             if btp_meta_dest:
                 env_pairs.append(f"BTP_METADATA_DESTINATION_NAME={btp_meta_dest}")
 
+        if model_armor_tpl:
+            env_pairs.extend([
+                f"MODEL_ARMOR_TEMPLATE={model_armor_tpl}",
+                f"MODEL_ARMOR_SCOPE={model_armor_scope}",
+                f"MODEL_ARMOR_FAIL_CLOSED={'true' if model_armor_fail_closed else 'false'}",
+            ])
+
         secret_pairs: list[str] = []
         if needs_meta_secret:
             meta_secret_name = explicit_meta_secret or "sap-metadata-password"
@@ -884,8 +981,8 @@ def render_deploy_commands(
             secret_pairs.append(
                 f"BTP_DEST_CLIENT_SECRET={auth.get('btp_dest_client_secret_gsm_name') or 'sap-btp-dest-secret'}:latest"
             )
-        if autonomy.get("hitl_signing_secret_gsm_name"):
-            secret_pairs.append(f"HITL_SIGNING_SECRET={autonomy['hitl_signing_secret_gsm_name']}:latest")
+        if effective_hitl_secret:
+            secret_pairs.append(f"HITL_SIGNING_SECRET={effective_hitl_secret}:latest")
 
         env_arg = "^@^" + "@".join(env_pairs)
         sec_arg = ",".join(secret_pairs)
@@ -898,9 +995,11 @@ def render_deploy_commands(
             '    --service-account="${RUNTIME_SA}" \\',
             '    --no-allow-unauthenticated \\',
             '    --min-instances=1 \\',
+            f'    --max-instances={max_instances} \\',
             f'    --set-env-vars={shlex.quote(env_arg)} \\',
-            f'    --set-secrets={shlex.quote(sec_arg)} \\',
         ]
+        if sec_arg:
+            deploy_cmd.append(f'    --set-secrets={shlex.quote(sec_arg)} \\')
         if opt == "nobtp" or (opt == "basic_sbx" and vpc and vpc != "<VPC_NETWORK>"):
             deploy_cmd.append(f'    --network="{vpc}" \\')
             if subnet:
@@ -933,9 +1032,19 @@ def render_deploy_commands(
             '  bash ../.agents/skills/sap-byomcp-metering-governance/scripts/provision_customer_metering.sh',
             "",
             f'  export CLOUD_RUN_URL="$(gcloud run services describe "{cr_svc}" --project="${{PROJECT_ID}}" --region="${{REGION}}" --format="value(status.url)")"',
-            '  python3 -c \'import json, os, pathlib; p = pathlib.Path("frontdoor_config.json"); c = json.loads(p.read_text()); c["mcp_cloud_run_url"] = os.environ["CLOUD_RUN_URL"]; p.write_text(json.dumps(c, indent=2) + "\\n")\'',
-            "",
         ])
+        if enterprise_gw == "apigee_mcp":
+            lines.extend([
+                '  echo "🛡️ Apigee MCP Gateway selected: keeping Apigee base URL in frontdoor_config.json."',
+                '  echo "   Update apigee-proxy/apiproxy/targets/cloudrun-mcp.xml target URL to: ${CLOUD_RUN_URL}"',
+                '  echo "   See APIGEE_HANDOFF.md to deploy the proxy bundle and grant roles/run.invoker to your Apigee runtime SA."',
+                "",
+            ])
+        else:
+            lines.extend([
+                '  python3 -c \'import json, os, pathlib; p = pathlib.Path("frontdoor_config.json"); c = json.loads(p.read_text()); c["mcp_cloud_run_url"] = os.environ["CLOUD_RUN_URL"]; p.write_text(json.dumps(c, indent=2) + "\\n")\'',
+                "",
+            ])
         if fd_pattern == "adk_agent_engine":
             lines.extend([
                 '  # Grant Private Cloud Run IAM strictly to Agent Engine SA (0% allUsers)',
@@ -967,7 +1076,7 @@ def render_deploy_commands(
         "# ==============================================================================",
         'if run_stage "agent"; then',
     ])
-    if opt in BYO_MCP_OPTIONS:
+    if opt in BYO_MCP_OPTIONS and enterprise_gw != "apigee_mcp":
         lines.extend([
             f'  if CLOUD_RUN_URL="$(gcloud run services describe "{cr_svc}" --project="${{PROJECT_ID}}" --region="${{REGION}}" --format="value(status.url)" 2>/dev/null)" && [[ -n "${{CLOUD_RUN_URL}}" ]]; then',
             '    export CLOUD_RUN_URL',
@@ -993,9 +1102,20 @@ def render_deploy_commands(
     lines.extend(preflight_cmd)
 
     if fd_pattern == "adk_agent_engine":
+        skip_iam_flag = "true" if (opt in ("sap_mcp_btp", "app_integration_rfc") or enterprise_gw == "apigee_mcp") else "false"
+        ecc_env_lines: list[str] = []
+        if opt == "app_integration_rfc":
+            bapis_csv = ",".join(extract_ecc_bapi_actions(params))
+            ecc_env_lines = [
+                '  INTEGRATION_OPTION="app_integration_rfc" \\',
+                '  CONNECTION_PROJECT="${PROJECT_ID}" \\',
+                f'  CONNECTION_LOCATION="{auth.get("connection_location") or region}" \\',
+                f'  CONNECTION_NAME="{auth.get("connection_name") or "sap-ecc-rfc-conn"}" \\',
+                f'  SAP_ECC_BAPI_ACTIONS="{bapis_csv}" \\',
+            ]
         lines.extend([
             "",
-            '  echo "🤖 [4] Deploying Delegated-OAuth ADK Specialist to Vertex AI Agent Engine..."',
+            '  echo "🤖 [4] Deploying ADK Specialist to Vertex AI Agent Engine..."',
             '  ADK_VENV="${ADK_VENV:-/tmp/ge-sap-venv-adk}"',
             '  ADK_PYTHON="python3"',
             '  if ! python3 -c "import vertexai, google.adk, mcp" >/dev/null 2>&1; then',
@@ -1014,7 +1134,8 @@ def render_deploy_commands(
             '  AGENT_ENGINE_SA="${AGENT_ENGINE_SA}" \\',
             f'  AGENT_MODEL="{gcp.get("agent_model") or "gemini-3-flash-preview"}" \\',
             f'  AGENT_MODEL_LOCATION="{gcp.get("agent_model_location") or "global"}" \\',
-            f'  SAP_MCP_SKIP_CLOUD_RUN_IAM="{"true" if opt == "sap_mcp_btp" else "false"}" \\',
+            f'  SAP_MCP_SKIP_CLOUD_RUN_IAM="{skip_iam_flag}" \\',
+            *ecc_env_lines,
             '  AUTONOMY_MODE="${AUTONOMY_MODE}" \\',
             '  AUTONOMOUS_MAX_AMOUNT="${AUTONOMOUS_MAX_AMOUNT}" \\',
             '  "${ADK_PYTHON}" deploy_to_agent_engine.py',
@@ -1202,7 +1323,7 @@ def scaffold_from_params(
         (target_dir / "requirements.txt").write_text("httpx>=0.27.0,<1.0.0\nstarlette>=0.37.0\nuvicorn>=0.30.0\n", encoding="utf-8")
         (target_dir / "hints.json").write_text(json.dumps(build_tailored_hints(params), indent=2) + "\n", encoding="utf-8")
         (target_dir / ".dockerignore").write_text(
-            ".venv*\n__pycache__/\n*.pyc\n*.tar.gz\nVALIDATION_REPORT.md\nTROUBLESHOOTING.md\n*_HANDOFF.md\ndeploy_commands.sh\nteardown_commands.sh\ninstall_params.json\n",
+            ".venv*\n__pycache__/\n*.pyc\n*.tar.gz\nVALIDATION_REPORT.md\nTROUBLESHOOTING.md\n*_HANDOFF.md\ndeploy_commands.sh\nteardown_commands.sh\ninstall_params.json\nterraform/\napigee-proxy/\n",
             encoding="utf-8",
         )
         certs_dir = target_dir / "certs"
@@ -1254,14 +1375,92 @@ def scaffold_from_params(
     (target_dir / "CLOUD_PLATFORM_HANDOFF.md").write_text(cloud_handoff_md, encoding="utf-8")
     generated_files.append("CLOUD_PLATFORM_HANDOFF.md")
 
-    # 5. ADK Agent Engine files (Options 1, 2, 3, 5 when Pattern B)
+    # 4B. SAP ECC 6.0 RFC/BAPI Handoff (for app_integration_rfc OR any SAP ECC 6.0 selection)
+    sap_edition = str((params.get("use_case") or {}).get("sap_edition") or "")
+    if opt == "app_integration_rfc" or "ECC" in sap_edition.upper():
+        (target_dir / "ECC_RFC_BAPI_HANDOFF.md").write_text(render_ecc_rfc_bapi_handoff(params), encoding="utf-8")
+        generated_files.append("ECC_RFC_BAPI_HANDOFF.md")
+
+    # 5. ADK Agent Engine files (Options 1, 2, 3, 5, 6 when Pattern B)
     if fd_cfg["frontdoor_pattern"] == "adk_agent_engine":
         adk_dir = SKILLS_ROOT / "sap-gemini-enterprise-frontdoor" / "examples" / "adk_sap_delegated_agent"
-        shutil.copy2(adk_dir / "agent.py", target_dir / "agent.py")
+        if opt == "app_integration_rfc":
+            ecc_adk_dir = SKILLS_ROOT / "sap-gemini-enterprise-frontdoor" / "examples" / "adk_sap_ecc_rfc_agent"
+            shutil.copy2(ecc_adk_dir / "agent.py", target_dir / "agent.py")
+        else:
+            shutil.copy2(adk_dir / "agent.py", target_dir / "agent.py")
         shutil.copy2(adk_dir / "deploy_to_agent_engine.py", target_dir / "deploy_to_agent_engine.py")
         generated_files.extend(["agent.py", "deploy_to_agent_engine.py"])
 
-    # 6. deploy_commands.sh + teardown_commands.sh
+    # 6. Enterprise Production Artifacts: Terraform IaC (`terraform/`) + optional Apigee MCP Proxy (`apigee-proxy/`)
+    gcp = params.get("gcp") or {}
+    auth = params.get("auth") or {}
+    autonomy = params.get("autonomy") or {}
+    apis = _selected_apis(params)
+    btp_meta_dest = str(auth.get("btp_metadata_destination_name") or "").strip()
+    explicit_meta_sec = str(auth.get("sap_metadata_password_gsm_secret") or "").strip()
+    btp_needs_meta = (
+        opt == "btp_pp"
+        and not has_bundled_metadata
+        and not btp_meta_dest
+        and bool(explicit_meta_sec or str(auth.get("sap_metadata_user") or "").strip())
+    )
+    needs_meta = opt in ("nobtp", "basic_sbx") or btp_needs_meta
+    hitl_sec = str(autonomy.get("hitl_signing_secret_gsm_name") or "").strip()
+    if not hitl_sec and opt in BYO_MCP_OPTIONS and autonomy_mode != "read_only":
+        hitl_sec = "sap-hitl-hmac-secret"
+
+    tf_req_secrets: list[str] = []
+    tf_mnt_secrets: list[str] = []
+    if opt not in NO_OAUTH_OPTIONS:
+        tf_req_secrets.append(auth.get("oauth_client_secret_gsm_name") or "sap-oauth-client-secret")
+    if needs_meta:
+        ms = explicit_meta_sec or "sap-metadata-password"
+        tf_req_secrets.append(ms)
+        tf_mnt_secrets.append(ms)
+    if opt == "btp_pp":
+        bs = auth.get("btp_dest_client_secret_gsm_name") or "sap-btp-dest-secret"
+        tf_req_secrets.append(bs)
+        tf_mnt_secrets.append(bs)
+    if hitl_sec:
+        tf_req_secrets.append(hitl_sec)
+        tf_mnt_secrets.append(hitl_sec)
+
+    tf_apis = [
+        "cloudresourcemanager.googleapis.com",
+        "serviceusage.googleapis.com",
+        "iam.googleapis.com",
+        "discoveryengine.googleapis.com",
+        "secretmanager.googleapis.com",
+    ]
+    if opt in BYO_MCP_OPTIONS:
+        tf_apis.extend(["run.googleapis.com", "cloudbuild.googleapis.com", "artifactregistry.googleapis.com", "bigquery.googleapis.com", "logging.googleapis.com", "monitoring.googleapis.com"])
+    if str(gcp.get("model_armor_template") or "").strip():
+        tf_apis.append("modelarmor.googleapis.com")
+    if opt == "nobtp" or (opt == "basic_sbx" and gcp.get("vpc_network") and not str(gcp.get("vpc_network")).startswith("<")):
+        tf_apis.append("compute.googleapis.com")
+    if opt == "app_integration_rfc":
+        tf_apis.extend(["connectors.googleapis.com", "integrations.googleapis.com"])
+    if fd_cfg["frontdoor_pattern"] == "adk_agent_engine":
+        tf_apis.extend(["aiplatform.googleapis.com", "storage.googleapis.com"])
+
+    generated_files.extend(
+        generate_terraform_module(
+            target_dir,
+            params,
+            odata_services_map=_build_odata_services_map(apis, opt=opt),
+            permissions_map=_build_permissions_map(apis, autonomy_mode),
+            required_secrets=tf_req_secrets,
+            mounted_secrets=tf_mnt_secrets,
+            apis_to_enable=tf_apis,
+            has_bundled_metadata=has_bundled_metadata,
+        )
+    )
+
+    if str(gcp.get("enterprise_gateway") or "").strip().lower() == "apigee_mcp" and opt in BYO_MCP_OPTIONS:
+        generated_files.extend(generate_apigee_mcp_bundle(target_dir, params))
+
+    # 7. deploy_commands.sh + teardown_commands.sh
     deploy_sh = target_dir / "deploy_commands.sh"
     deploy_sh.write_text(
         render_deploy_commands(params, dir_name, has_bundled_metadata=has_bundled_metadata),
@@ -1348,6 +1547,45 @@ def validate_scaffold(target_dir: pathlib.Path, params: dict[str, Any]) -> dict[
         "passed": proc.returncode == 0,
         "detail": (proc.stderr or proc.stdout).strip(),
     })
+
+    # Check 5: Enterprise Terraform IaC & optional Apigee MCP XML Integrity
+    tf_files = sorted((target_dir / "terraform").glob("*.tf")) if (target_dir / "terraform").is_dir() else []
+    tf_ok = len(tf_files) >= 4
+    tf_detail = f"Verified {len(tf_files)} Terraform HCL module file(s) in terraform/."
+    if not tf_ok:
+        tf_detail = "Expected terraform/ IaC module files were not generated."
+    else:
+        for tfp in tf_files:
+            txt = tfp.read_text(encoding="utf-8")
+            if any(pat.search(txt) for pat in SECRET_VALUE_PATTERNS):
+                tf_ok = False
+                tf_detail = f"Secret pattern detected inside {tfp.name}."
+                break
+    checks.append({
+        "name": "Terraform IaC Export Integrity",
+        "passed": tf_ok,
+        "detail": tf_detail,
+    })
+
+    apigee_dir = target_dir / "apigee-proxy"
+    if apigee_dir.is_dir():
+        import xml.etree.ElementTree as ET
+
+        xml_files = sorted(apigee_dir.rglob("*.xml"))
+        xml_ok = len(xml_files) >= 5
+        xml_err = ""
+        for xf in xml_files:
+            try:
+                ET.fromstring(xf.read_text(encoding="utf-8"))
+            except ET.ParseError as exc:
+                xml_ok = False
+                xml_err = f"{xf.name}: {exc}"
+                break
+        checks.append({
+            "name": "Apigee MCP Proxy XML Bundle Validation",
+            "passed": xml_ok,
+            "detail": f"Parsed {len(xml_files)} valid Apigee XML policies/endpoints." if xml_ok else (xml_err or "Missing Apigee proxy XML files."),
+        })
 
     overall_pass = all(c["passed"] for c in checks)
 

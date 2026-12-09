@@ -697,10 +697,35 @@ def discover_apis_offline(
     apis: list[dict[str, Any]] = []
     notes: list[str] = []
     bapis: list[str] = []
+    seen_services: set[str] = set()
+
+    # Preserve explicitly mentioned custom SAP Z* / Y* OData services (e.g., Z_WARRANTY_CLAIMS_SRV)
+    for custom_svc in dict.fromkeys(re.findall(r"\b[ZY][A-Z0-9_]{2,}_SRV\b", combined, flags=re.IGNORECASE)):
+        svc_upper = custom_svc.upper()
+        if svc_upper in seen_services:
+            continue
+        seen_services.add(svc_upper)
+        slug = _slugify(svc_upper.removeprefix("Z_").removeprefix("Y_").removesuffix("_SRV"), fallback="custom_z_srv")
+        norm_custom = normalize_api_entry(
+            {
+                "slug": slug,
+                "service_name": svc_upper,
+                "odata_path": f"/sap/opu/odata/sap/{svc_upper}/",
+                "oauth_scope": f"{svc_upper}_0001",
+                "pfcg_objects": "S_SERVICE, S_SCOPE",
+                "domain": "Custom Z* / ABAP",
+                "verbs": ["read"],
+            },
+            default_reason=f"Explicitly mentioned custom SAP service {svc_upper}",
+        )
+        if norm_custom:
+            apis.append(norm_custom)
+
     for _, reasons, entry in selected_scored:
         reason_str = "; ".join(reasons[:2]).capitalize()
         norm = normalize_api_entry(entry, default_reason=reason_str)
-        if norm:
+        if norm and norm["service_name"].upper() not in seen_services:
+            seen_services.add(norm["service_name"].upper())
             apis.append(norm)
         if entry.get("note") and entry["note"] not in notes:
             notes.append(entry["note"])
@@ -710,7 +735,7 @@ def discover_apis_offline(
     if sap_edition == "SAP ECC 6.0":
         notes.insert(
             0,
-            "SAP ECC 6.0 mode: verify whether SAP Gateway OData services are installed; otherwise wrap the listed BAPIs via /nSEGW as custom Z* OData v2 services.",
+            "SAP ECC 6.0 mode: either wrap the listed BAPIs via /nSEGW OData v2 (for per-user sy-uname OAuth), or choose Option 6 (Google Cloud Application Integration RFC/BAPI Connector) for zero-ABAP BAPI execution.",
         )
     if low_confidence:
         notes.insert(

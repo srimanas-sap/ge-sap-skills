@@ -44,28 +44,36 @@ def main() -> None:
     staging_bucket = os.environ["STAGING_BUCKET"]  # e.g., gs://my-customer-agent-staging
     service_account = os.environ["AGENT_ENGINE_SA"]  # Must hold roles/run.invoker on Cloud Run MCP
 
+    integration_opt = str(file_cfg.get("integration_option") or os.environ.get("INTEGRATION_OPTION") or "").strip().lower()
+    is_ecc_rfc = integration_opt == "app_integration_rfc"
+    is_apigee_gw = str(file_cfg.get("enterprise_gateway") or "").strip().lower() == "apigee_mcp"
+
     default_mcp_urls: list[str] = []
-    if file_cfg.get("mcp_cloud_run_url") and file_cfg.get("mcp_paths"):
+    if not is_ecc_rfc and file_cfg.get("mcp_cloud_run_url") and file_cfg.get("mcp_paths"):
         base_url = file_cfg["mcp_cloud_run_url"].rstrip("/")
         default_mcp_urls = [base_url + p for p in file_cfg["mcp_paths"] if str(p).strip()]
     mcp_urls_raw = (
-        os.environ.get("SAP_MCP_SERVER_URLS")
-        or os.environ.get("SAP_MCP_SERVER_URL")
-        or ",".join(default_mcp_urls)
+        ""
+        if is_ecc_rfc
+        else (
+            os.environ.get("SAP_MCP_SERVER_URLS")
+            or os.environ.get("SAP_MCP_SERVER_URL")
+            or ",".join(default_mcp_urls)
+        )
     )
-    if not mcp_urls_raw:
+    if not is_ecc_rfc and not mcp_urls_raw:
         raise RuntimeError("Set SAP_MCP_SERVER_URLS (or SAP_MCP_SERVER_URL) or configure mcp_cloud_run_url + mcp_paths in frontdoor_config.json")
 
-    first_url = mcp_urls_raw.split(",")[0].split("=", 1)[-1].strip()
+    first_url = mcp_urls_raw.split(",")[0].split("=", 1)[-1].strip() if mcp_urls_raw else ""
     mcp_audience = os.environ.get("SAP_MCP_CLOUD_RUN_AUDIENCE", "")
     skip_cr_iam = (
         os.environ.get("SAP_MCP_SKIP_CLOUD_RUN_IAM", "").strip().lower()
-        or ("true" if file_cfg.get("integration_option") == "sap_mcp_btp" else "false")
+        or ("true" if (integration_opt == "sap_mcp_btp" or is_apigee_gw or is_ecc_rfc) else "false")
     )
     ge_auth_id = os.environ.get("GE_AUTHORIZATION_ID") or file_cfg.get("ge_authorization_id", "sap-enterprise-oauth")
     agent_model = os.environ.get("AGENT_MODEL", "gemini-3-flash-preview")
     agent_model_location = os.environ.get("AGENT_MODEL_LOCATION", "global")
-    agent_name = os.environ.get("AGENT_NAME", "sap_enterprise_frontdoor_specialist")
+    agent_name = os.environ.get("AGENT_NAME", "sap_ecc_rfc_bapi_specialist" if is_ecc_rfc else "sap_enterprise_frontdoor_specialist")
     display_name = os.environ.get("AGENT_DISPLAY_NAME") or file_cfg.get("agent_display_name", "SAP Enterprise Specialist")
     agent_description = os.environ.get("AGENT_DESCRIPTION") or file_cfg.get("agent_description", "")
     autonomy_mode = os.environ.get("AUTONOMY_MODE", "read_only").strip().lower()
@@ -73,11 +81,23 @@ def main() -> None:
     enable_memory_bank = os.environ.get("ENABLE_MEMORY_BANK", "true").strip().lower() != "false"
     vertex_api_version = os.environ.get("VERTEX_API_VERSION", "v1beta1")
 
-    os.environ["SAP_MCP_SERVER_URLS"] = mcp_urls_raw
-    os.environ["SAP_MCP_SERVER_URL"] = first_url
-    os.environ["SAP_MCP_SKIP_CLOUD_RUN_IAM"] = skip_cr_iam
-    if mcp_audience:
-        os.environ["SAP_MCP_CLOUD_RUN_AUDIENCE"] = mcp_audience
+    conn_project = os.environ.get("CONNECTION_PROJECT") or file_cfg.get("connection_project") or project_id
+    conn_location = os.environ.get("CONNECTION_LOCATION") or file_cfg.get("connection_location") or region
+    conn_name = os.environ.get("CONNECTION_NAME") or file_cfg.get("connection_name") or "sap-ecc-rfc-conn"
+    ecc_bapi_actions = os.environ.get("SAP_ECC_BAPI_ACTIONS") or ",".join(file_cfg.get("ecc_bapi_actions") or [])
+
+    if is_ecc_rfc:
+        os.environ["CONNECTION_PROJECT"] = conn_project
+        os.environ["CONNECTION_LOCATION"] = conn_location
+        os.environ["CONNECTION_NAME"] = conn_name
+        if ecc_bapi_actions:
+            os.environ["SAP_ECC_BAPI_ACTIONS"] = ecc_bapi_actions
+    else:
+        os.environ["SAP_MCP_SERVER_URLS"] = mcp_urls_raw
+        os.environ["SAP_MCP_SERVER_URL"] = first_url
+        os.environ["SAP_MCP_SKIP_CLOUD_RUN_IAM"] = skip_cr_iam
+        if mcp_audience:
+            os.environ["SAP_MCP_CLOUD_RUN_AUDIENCE"] = mcp_audience
     os.environ["GE_AUTHORIZATION_ID"] = ge_auth_id
     os.environ["AGENT_MODEL"] = agent_model
     os.environ["AGENT_MODEL_LOCATION"] = agent_model_location
@@ -100,10 +120,6 @@ def main() -> None:
             existing_re_id = cand
 
     runtime_env = {
-        "SAP_MCP_SERVER_URLS": mcp_urls_raw,
-        "SAP_MCP_SERVER_URL": first_url,
-        "SAP_MCP_SKIP_CLOUD_RUN_IAM": skip_cr_iam,
-        "GE_AUTHORIZATION_ID": ge_auth_id,
         "AGENT_MODEL": agent_model,
         "AGENT_MODEL_LOCATION": agent_model_location,
         "AGENT_NAME": agent_name,
@@ -111,8 +127,22 @@ def main() -> None:
         "AUTONOMOUS_MAX_AMOUNT": autonomous_max_amount,
         "GOOGLE_CLOUD_AGENT_ENGINE_ENABLE_TELEMETRY": os.environ.get("ENABLE_TELEMETRY", "true"),
     }
-    if mcp_audience:
-        runtime_env["SAP_MCP_CLOUD_RUN_AUDIENCE"] = mcp_audience
+    if is_ecc_rfc:
+        runtime_env.update({
+            "CONNECTION_PROJECT": conn_project,
+            "CONNECTION_LOCATION": conn_location,
+            "CONNECTION_NAME": conn_name,
+            "SAP_ECC_BAPI_ACTIONS": ecc_bapi_actions,
+        })
+    else:
+        runtime_env.update({
+            "SAP_MCP_SERVER_URLS": mcp_urls_raw,
+            "SAP_MCP_SERVER_URL": first_url,
+            "SAP_MCP_SKIP_CLOUD_RUN_IAM": skip_cr_iam,
+            "GE_AUTHORIZATION_ID": ge_auth_id,
+        })
+        if mcp_audience:
+            runtime_env["SAP_MCP_CLOUD_RUN_AUDIENCE"] = mcp_audience
     if agent_description:
         runtime_env["AGENT_DESCRIPTION"] = agent_description
     if os.environ.get("AGENT_SYSTEM_INSTRUCTION"):

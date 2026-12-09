@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from collections import OrderedDict
+from contextlib import asynccontextmanager
 import hashlib
 import hmac
 import json
@@ -28,7 +30,7 @@ import ssl
 import sys
 import time
 from typing import Any
-from urllib.parse import parse_qsl, urlencode, urlparse
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 import httpx
 from starlette.applications import Starlette
@@ -87,6 +89,7 @@ READ_ONLY_MODE = AUTONOMY_MODE == "read_only"
 AUTH_MODE = os.environ.get("AUTH_MODE", "nobtp").strip().lower()
 AUTONOMOUS_MAX_AMOUNT = float(os.environ.get("AUTONOMOUS_MAX_AMOUNT", "5000.0"))
 HITL_TTL_SECONDS = int(os.environ.get("HITL_TTL_SECONDS", "600"))
+ALLOW_EPHEMERAL_HITL_KEY = os.environ.get("ALLOW_EPHEMERAL_HITL_KEY", "false").strip().lower() == "true"
 _EPHEMERAL_HITL_KEY = secrets.token_hex(32)
 SERVICE_PERMISSIONS = _parse_permissions_map()
 MAX_CONCURRENT = min(50, max(1, int(os.environ.get("MAX_CONCURRENT_SAP_CALLS", "10"))))
@@ -100,11 +103,23 @@ SAP_CA_CERT_PATH = os.environ.get("SAP_CA_CERT_PATH", "/app/certs/sap_icm_cert.c
 TELEMETRY_EVENT_TYPE = os.environ.get("TELEMETRY_EVENT_TYPE", "sap_byomcp_telemetry").strip()
 
 BTP_DEST_TIMEOUT_S = float(os.environ.get("BTP_DEST_TIMEOUT_S", "20.0"))
+BTP_USER_CACHE_TTL_S = max(0, int(os.environ.get("BTP_USER_CACHE_TTL_S", "120")))
+BTP_USER_CACHE_MAX = max(16, int(os.environ.get("BTP_USER_CACHE_MAX", "500")))
 MCP_UPSTREAM_TIMEOUT_S = float(os.environ.get("MCP_UPSTREAM_TIMEOUT_S", "90.0"))
 SAP_CONNECT_TIMEOUT_S = float(os.environ.get("SAP_CONNECT_TIMEOUT_S", "8.0"))
 SAP_READ_TIMEOUT_S = float(os.environ.get("SAP_READ_TIMEOUT_S", "65.0"))
 SAP_SCHEMA_TIMEOUT_S = float(os.environ.get("SAP_SCHEMA_TIMEOUT_S", "120.0"))
 SAP_WARMUP_TIMEOUT_S = float(os.environ.get("SAP_WARMUP_TIMEOUT_S", "180.0"))
+WORKER_HEALTH_TIMEOUT_S = float(os.environ.get("WORKER_HEALTH_TIMEOUT_S", "1.5"))
+SKIP_WORKER_HEALTH_PROBE = os.environ.get("SKIP_WORKER_HEALTH_PROBE", "false").strip().lower() == "true"
+SAP_EGRESS_HEALTH_URL = os.environ.get("SAP_EGRESS_HEALTH_URL", "").strip()
+
+MODEL_ARMOR_TEMPLATE = os.environ.get("MODEL_ARMOR_TEMPLATE", "").strip()
+MODEL_ARMOR_SCOPE = os.environ.get("MODEL_ARMOR_SCOPE", "mutations").strip().lower()
+MODEL_ARMOR_FAIL_CLOSED = os.environ.get("MODEL_ARMOR_FAIL_CLOSED", "false").strip().lower() == "true"
+MODEL_ARMOR_TIMEOUT_S = float(os.environ.get("MODEL_ARMOR_TIMEOUT_S", "4.0"))
+_MODEL_ARMOR_TEMPLATE_RE = re.compile(r"^projects/[^/]+/locations/([^/]+)/templates/[^/]+$")
+
 LOOPBACK_ALLOWED_HOSTS = tuple(
     h.strip()
     for h in os.environ.get("LOOPBACK_ALLOWED_HOSTS", "127.0.0.1,::1,testclient").split(",")
@@ -221,6 +236,97 @@ def _load_startup_metadata_auth() -> httpx.BasicAuth | None:
     return None
 
 
+# Loop-scoped pooled httpx clients & ephemeral in-memory caches (never written to disk/logs)
+_CLIENT_POOL: dict[tuple[int, str], httpx.AsyncClient] = {}
+_BTP_SVC_LOCKS: dict[int, asyncio.Lock] = {}
+_BTP_SVC_TOKEN_CACHE: dict[tuple[str, str], tuple[str, float]] = {}
+_BTP_USER_DEST_CACHE: OrderedDict[str, tuple[str, dict[str, str], float]] = OrderedDict()
+_GCP_METADATA_TOKEN_CACHE: tuple[str, float] = ("", 0.0)
+
+
+def reset_runtime_caches() -> None:
+    """Clear ephemeral in-memory auth caches (used by tests and clean restarts)."""
+    global _GCP_METADATA_TOKEN_CACHE
+    _BTP_SVC_TOKEN_CACHE.clear()
+    _BTP_USER_DEST_CACHE.clear()
+    _GCP_METADATA_TOKEN_CACHE = ("", 0.0)
+
+
+def _current_loop_id() -> int:
+    return id(asyncio.get_running_loop())
+
+
+def _get_btp_svc_lock() -> asyncio.Lock:
+    lid = _current_loop_id()
+    lock = _BTP_SVC_LOCKS.get(lid)
+    if lock is None:
+        lock = asyncio.Lock()
+        _BTP_SVC_LOCKS[lid] = lock
+    return lock
+
+
+def _get_pooled_client(kind: str) -> httpx.AsyncClient:
+    """Return a persistent loop-scoped httpx.AsyncClient with connection keep-alive pooling."""
+    key = (_current_loop_id(), kind)
+    client = _CLIENT_POOL.get(key)
+    if client is not None and not client.is_closed:
+        return client
+    limits = httpx.Limits(max_connections=64, max_keepalive_connections=24, keepalive_expiry=45.0)
+    if kind == "upstream_mcp":
+        client = httpx.AsyncClient(follow_redirects=False, timeout=MCP_UPSTREAM_TIMEOUT_S, limits=limits)
+    elif kind == "external":
+        client = httpx.AsyncClient(follow_redirects=False, timeout=BTP_DEST_TIMEOUT_S, limits=limits)
+    elif kind == "sap_egress":
+        ssl_ctx = _build_pinned_sap_ssl_context()
+        timeout_cfg = httpx.Timeout(connect=SAP_CONNECT_TIMEOUT_S, read=SAP_READ_TIMEOUT_S, write=15.0, pool=10.0)
+        client = httpx.AsyncClient(verify=ssl_ctx, follow_redirects=False, timeout=timeout_cfg, limits=limits)
+    else:
+        raise ValueError(f"Unknown HTTP client pool kind: {kind}")
+    _CLIENT_POOL[key] = client
+    return client
+
+
+async def _close_pooled_clients() -> None:
+    lid = _current_loop_id()
+    stale = [k for k in list(_CLIENT_POOL.keys()) if k[0] == lid]
+    for k in stale:
+        client = _CLIENT_POOL.pop(k, None)
+        if client is not None and not client.is_closed:
+            await client.aclose()
+    _BTP_SVC_LOCKS.pop(lid, None)
+
+
+async def _get_btp_service_token(
+    client: httpx.AsyncClient, dest_token_url: str, dest_client_id: str, dest_client_secret: str
+) -> str:
+    """Fetch and cache the BTP Destination Service XSUAA client_credentials token in ephemeral memory."""
+    cache_key = (dest_token_url, dest_client_id)
+    now = time.monotonic()
+    cached = _BTP_SVC_TOKEN_CACHE.get(cache_key)
+    if cached and cached[1] > now:
+        return cached[0]
+
+    async with _get_btp_svc_lock():
+        now = time.monotonic()
+        cached = _BTP_SVC_TOKEN_CACHE.get(cache_key)
+        if cached and cached[1] > now:
+            return cached[0]
+
+        tok_resp = await client.post(
+            dest_token_url,
+            auth=httpx.BasicAuth(dest_client_id, dest_client_secret),
+            data={"grant_type": "client_credentials"},
+            timeout=BTP_DEST_TIMEOUT_S,
+        )
+        tok_resp.raise_for_status()
+        payload = tok_resp.json()
+        access_token = str(payload["access_token"]).strip()
+        expires_in = int(payload.get("expires_in") or 3600)
+        ttl = max(30, expires_in - 60)
+        _BTP_SVC_TOKEN_CACHE[cache_key] = (access_token, time.monotonic() + ttl)
+        return access_token
+
+
 async def _resolve_sap_auth_header(incoming_auth_hdr: str) -> tuple[str, dict[str, str]]:
     """
     Resolve outbound SAP Authorization header:
@@ -228,7 +334,8 @@ async def _resolve_sap_auth_header(incoming_auth_hdr: str) -> tuple[str, dict[st
     - AUTH_MODE=basic_sbx (SBX/PoC only): Attach Secret-Manager-backed SAP Basic Auth strictly
       in ephemeral memory (zero disk/log storage; still enforces Cloud Run IAM + autonomy gates).
     - AUTH_MODE=btp_pp: Exchange incoming user XSUAA Bearer JWT against SAP BTP Destination
-      Service (OAuth2SAMLBearerAssertion) strictly in ephemeral memory (zero disk/log storage).
+      Service (OAuth2SAMLBearerAssertion) strictly in ephemeral memory with short-TTL per-user
+      LRU caching and pooled HTTPS keep-alive connections (zero disk/log storage).
     """
     if AUTH_MODE == "basic_sbx":
         sbx_user = (os.environ.get("SAP_BASIC_USER") or os.environ.get("SAP_METADATA_USER") or "").strip()
@@ -248,24 +355,28 @@ async def _resolve_sap_auth_header(incoming_auth_hdr: str) -> tuple[str, dict[st
     dest_client_id = os.environ["BTP_DEST_CLIENT_ID"]
     dest_client_secret = os.environ["BTP_DEST_CLIENT_SECRET"]
 
-    async with httpx.AsyncClient(follow_redirects=False, timeout=BTP_DEST_TIMEOUT_S) as client:
-        tok_resp = await client.post(
-            dest_token_url,
-            auth=httpx.BasicAuth(dest_client_id, dest_client_secret),
-            data={"grant_type": "client_credentials"},
-        )
-        tok_resp.raise_for_status()
-        dest_svc_token = tok_resp.json()["access_token"]
+    user_cache_key = hashlib.sha256(f"{dest_name}:{user_jwt}".encode("utf-8")).hexdigest()
+    now = time.monotonic()
+    if BTP_USER_CACHE_TTL_S > 0:
+        hit = _BTP_USER_DEST_CACHE.get(user_cache_key)
+        if hit:
+            if hit[2] > now:
+                _BTP_USER_DEST_CACHE.move_to_end(user_cache_key)
+                return hit[0], dict(hit[1])
+            _BTP_USER_DEST_CACHE.pop(user_cache_key, None)
 
-        dest_resp = await client.get(
-            f"{dest_api_url}/destination-configuration/v1/destinations/{dest_name}",
-            headers={
-                "Authorization": f"Bearer {dest_svc_token}",
-                "X-user-token": user_jwt,
-            },
-        )
-        dest_resp.raise_for_status()
-        dest_payload = dest_resp.json()
+    client = _get_pooled_client("external")
+    dest_svc_token = await _get_btp_service_token(client, dest_token_url, dest_client_id, dest_client_secret)
+    dest_resp = await client.get(
+        f"{dest_api_url}/destination-configuration/v1/destinations/{dest_name}",
+        headers={
+            "Authorization": f"Bearer {dest_svc_token}",
+            "X-user-token": user_jwt,
+        },
+        timeout=BTP_DEST_TIMEOUT_S,
+    )
+    dest_resp.raise_for_status()
+    dest_payload = dest_resp.json()
 
     auth_tokens = dest_payload.get("authTokens") or []
     if not auth_tokens:
@@ -292,6 +403,20 @@ async def _resolve_sap_auth_header(incoming_auth_hdr: str) -> tuple[str, dict[st
             hdr_name = prop_k[len("URL.headers."):].strip()
             if hdr_name and hdr_name.lower() != "authorization":
                 extra[hdr_name] = str(prop_v)
+
+    if BTP_USER_CACHE_TTL_S > 0:
+        tok_exp_raw = tok0.get("expires_in")
+        ttl = BTP_USER_CACHE_TTL_S
+        if tok_exp_raw is not None:
+            try:
+                ttl = min(ttl, max(5, int(tok_exp_raw) - 30))
+            except (TypeError, ValueError):
+                pass
+        _BTP_USER_DEST_CACHE[user_cache_key] = (resolved_auth, dict(extra), time.monotonic() + ttl)
+        _BTP_USER_DEST_CACHE.move_to_end(user_cache_key)
+        while len(_BTP_USER_DEST_CACHE) > BTP_USER_CACHE_MAX:
+            _BTP_USER_DEST_CACHE.popitem(last=False)
+
     return resolved_auth, extra
 
 
@@ -306,20 +431,15 @@ async def _resolve_btp_metadata_auth_header() -> tuple[str, dict[str, str]] | No
     if not (dest_token_url and dest_api_url and dest_client_id and dest_client_secret):
         return None
 
-    async with httpx.AsyncClient(follow_redirects=False, timeout=BTP_DEST_TIMEOUT_S) as client:
-        tok_resp = await client.post(
-            dest_token_url,
-            auth=httpx.BasicAuth(dest_client_id, dest_client_secret),
-            data={"grant_type": "client_credentials"},
-        )
-        tok_resp.raise_for_status()
-        dest_svc_token = tok_resp.json()["access_token"]
-        dest_resp = await client.get(
-            f"{dest_api_url}/destination-configuration/v1/destinations/{BTP_METADATA_DESTINATION_NAME}",
-            headers={"Authorization": f"Bearer {dest_svc_token}"},
-        )
-        dest_resp.raise_for_status()
-        dest_payload = dest_resp.json()
+    client = _get_pooled_client("external")
+    dest_svc_token = await _get_btp_service_token(client, dest_token_url, dest_client_id, dest_client_secret)
+    dest_resp = await client.get(
+        f"{dest_api_url}/destination-configuration/v1/destinations/{BTP_METADATA_DESTINATION_NAME}",
+        headers={"Authorization": f"Bearer {dest_svc_token}"},
+        timeout=BTP_DEST_TIMEOUT_S,
+    )
+    dest_resp.raise_for_status()
+    dest_payload = dest_resp.json()
 
     auth_tokens = dest_payload.get("authTokens") or []
     if not auth_tokens:
@@ -353,14 +473,47 @@ def _load_bundled_metadata_xml(clean_path: str) -> bytes | None:
     return None
 
 
+def _extract_stable_jwt_identity(auth_hdr: str) -> str | None:
+    """Extract a stable principal claim from a Bearer JWT payload without logging PII/tokens."""
+    raw = (auth_hdr or "").strip()
+    token = raw.split(" ", 1)[1].strip() if raw.lower().startswith("bearer ") else raw
+    parts = token.split(".")
+    if len(parts) != 3 or not parts[1]:
+        return None
+    try:
+        padded = parts[1] + ("=" * ((4 - len(parts[1]) % 4) % 4))
+        claims = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+        if not isinstance(claims, dict):
+            return None
+    except Exception:
+        return None
+    iss = str(claims.get("iss") or "").strip()
+    for key in ("sub", "user_name", "preferred_username", "email", "user_id", "upn", "cid"):
+        val = str(claims.get(key) or "").strip()
+        if val:
+            return f"{iss}|{val}" if iss else val
+    return None
+
+
 def _hash_caller(auth_hdr: str) -> str:
+    """Hash stable JWT identity claim (survives hourly OAuth refresh) or opaque token fallback."""
     default_salt = os.environ.get("K_SERVICE", "sap-byomcp-salt")
     salt = os.environ.get("AUDIT_HASH_SALT", default_salt)
-    return "principal_" + hashlib.sha256(f"{salt}:{auth_hdr}".encode("utf-8")).hexdigest()[:12]
+    stable_id = _extract_stable_jwt_identity(auth_hdr)
+    subject = f"jwt:{stable_id}" if stable_id else f"opaque:{auth_hdr}"
+    return "principal_" + hashlib.sha256(f"{salt}:{subject}".encode("utf-8")).hexdigest()[:12]
 
 
 def _hmac_key() -> bytes:
-    return (os.environ.get("HITL_SIGNING_SECRET") or _EPHEMERAL_HITL_KEY).encode("utf-8")
+    configured = os.environ.get("HITL_SIGNING_SECRET", "").strip()
+    if configured:
+        return configured.encode("utf-8")
+    if AUTONOMY_MODE == "read_only" or ALLOW_EPHEMERAL_HITL_KEY:
+        return _EPHEMERAL_HITL_KEY.encode("utf-8")
+    raise RuntimeError(
+        "HITL_SIGNING_SECRET (via Google Secret Manager) is required when AUTONOMY_MODE != read_only "
+        "for multi-instance Cloud Run safety (set ALLOW_EPHEMERAL_HITL_KEY=true for local tests only)."
+    )
 
 
 def _payload_digest(rpc_body: dict[str, Any]) -> str:
@@ -407,6 +560,66 @@ def scan_prompt_injection(obj: Any) -> str | None:
             if hit:
                 return hit
     return None
+
+
+async def _get_gcp_metadata_access_token(client: httpx.AsyncClient) -> str:
+    """Obtain an OAuth access token for Cloud Run's Service Account (cached until expiry - 60s)."""
+    global _GCP_METADATA_TOKEN_CACHE
+    override = os.environ.get("MODEL_ARMOR_ACCESS_TOKEN", "").strip()
+    if override:
+        return override
+    now = time.monotonic()
+    if _GCP_METADATA_TOKEN_CACHE[0] and _GCP_METADATA_TOKEN_CACHE[1] > now:
+        return _GCP_METADATA_TOKEN_CACHE[0]
+    resp = await client.get(
+        "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token",
+        headers={"Metadata-Flavor": "Google"},
+        timeout=min(MODEL_ARMOR_TIMEOUT_S, 3.0),
+    )
+    resp.raise_for_status()
+    data = resp.json()
+    tok = str(data["access_token"]).strip()
+    expires_in = int(data.get("expires_in") or 1800)
+    _GCP_METADATA_TOKEN_CACHE = (tok, time.monotonic() + max(30, expires_in - 60))
+    return tok
+
+
+async def screen_with_model_armor(payload_obj: Any) -> tuple[bool, str]:
+    """Optional Layer-2 Google Cloud Model Armor prompt-injection / PII / jailbreak screening."""
+    tpl = MODEL_ARMOR_TEMPLATE
+    if not tpl:
+        return True, "SKIPPED"
+    m = _MODEL_ARMOR_TEMPLATE_RE.match(tpl)
+    if not m:
+        logging.getLogger("uvicorn.error").warning("Invalid MODEL_ARMOR_TEMPLATE format: %s", redact(tpl))
+        return (False, "INVALID_TEMPLATE_FAIL_CLOSED") if MODEL_ARMOR_FAIL_CLOSED else (True, "INVALID_TEMPLATE_SKIPPED")
+
+    location = m.group(1)
+    text = json.dumps(payload_obj, default=str) if not isinstance(payload_obj, str) else payload_obj
+    if not text or not text.strip():
+        return True, "EMPTY_PAYLOAD"
+    endpoint = f"https://modelarmor.{location}.rep.googleapis.com/v1/{tpl}:sanitizeUserPrompt"
+
+    try:
+        client = _get_pooled_client("external")
+        access_token = await _get_gcp_metadata_access_token(client)
+        resp = await client.post(
+            endpoint,
+            headers={"Authorization": f"Bearer {access_token}", "Content-Type": "application/json"},
+            json={"userPromptData": {"text": text[:16384]}},
+            timeout=MODEL_ARMOR_TIMEOUT_S,
+        )
+        resp.raise_for_status()
+        body = resp.json()
+        match_state = str((body.get("sanitizationResult") or {}).get("filterMatchState") or "").upper()
+        if match_state == "MATCH_FOUND":
+            return False, "MATCH_FOUND"
+        return True, match_state or "NO_MATCH_FOUND"
+    except Exception as exc:
+        logging.getLogger("uvicorn.error").warning("Model Armor screening error: %s", redact(f"{type(exc).__name__}: {exc}"))
+        if MODEL_ARMOR_FAIL_CLOSED:
+            return False, "ERROR_FAIL_CLOSED"
+        return True, "ERROR_FAIL_OPEN"
 
 
 def extract_monetary_amount(obj: Any) -> float | None:
@@ -485,16 +698,50 @@ def _emit_structured_telemetry(event: dict[str, Any]) -> None:
     sys.stdout.flush()
 
 
+def _worker_health_url(mcp_url: str) -> str:
+    parsed = urlparse(mcp_url)
+    return urlunparse((parsed.scheme, parsed.netloc, "/health", "", "", ""))
+
+
+async def _probe_single_health(client: httpx.AsyncClient, name: str, url: str) -> tuple[str, bool, str]:
+    try:
+        resp = await client.get(url, timeout=WORKER_HEALTH_TIMEOUT_S)
+        ok = resp.status_code < 400
+        return name, ok, f"http_{resp.status_code}"
+    except Exception as exc:
+        return name, False, type(exc).__name__
+
+
 async def healthz(_req: Request) -> JSONResponse:
-    return JSONResponse({
+    base_payload: dict[str, Any] = {
         "status": "healthy",
         "auth_mode": AUTH_MODE,
         "autonomy_mode": AUTONOMY_MODE,
         "read_only_mode": READ_ONLY_MODE,
         "autonomous_max_amount": AUTONOMOUS_MAX_AMOUNT,
         "zero_jwt_leak": True,
+        "model_armor_enabled": bool(MODEL_ARMOR_TEMPLATE),
         "mounted_services": sorted(UPSTREAM_ROUTES.keys()),
-    })
+    }
+    if SKIP_WORKER_HEALTH_PROBE:
+        base_payload["worker_probes"] = "skipped"
+        return JSONResponse(base_payload, status_code=200)
+
+    client = _get_pooled_client("upstream_mcp")
+    targets: list[tuple[str, str]] = [
+        (slug, _worker_health_url(url)) for slug, url in sorted(UPSTREAM_ROUTES.items())
+    ]
+    if SAP_EGRESS_HEALTH_URL:
+        targets.append(("_sap_egress", SAP_EGRESS_HEALTH_URL))
+
+    results = await asyncio.gather(*(_probe_single_health(client, name, url) for name, url in targets))
+    worker_status = {name: {"healthy": ok, "detail": detail} for name, ok, detail in results}
+    all_healthy = all(ok for _, ok, _ in results)
+    base_payload["workers"] = worker_status
+    if not all_healthy:
+        base_payload["status"] = "degraded"
+        return JSONResponse(base_payload, status_code=503)
+    return JSONResponse(base_payload, status_code=200)
 
 
 async def proxy_mcp(request: Request) -> Response:
@@ -516,6 +763,7 @@ async def proxy_mcp(request: Request) -> Response:
 
     mcp_method, tool_name, crud_verb, da_category, is_mutating = _classify_mcp_call(slug, rpc_json)
     policy_decision = "ALLOWED"
+    tool_args = (rpc_json.get("params") or {}).get("arguments")
 
     if is_mutating:
         # Gate 1: Global read_only mode
@@ -560,8 +808,8 @@ async def proxy_mcp(request: Request) -> Response:
                 status_code=403,
             )
 
-        # Gate 3: Indirect prompt-injection / bank-hijack screen on untrusted inputs
-        injection_hit = scan_prompt_injection((rpc_json.get("params") or {}).get("arguments"))
+        # Gate 3A: Layer-1 Indirect prompt-injection / bank-hijack screen on untrusted inputs
+        injection_hit = scan_prompt_injection(tool_args)
         if injection_hit:
             _emit_structured_telemetry({
                 "caller_hash": caller_ref,
@@ -582,9 +830,33 @@ async def proxy_mcp(request: Request) -> Response:
                 status_code=403,
             )
 
+    # Gate 3B: Optional Layer-2 Google Cloud Model Armor screening (mutations only by default, or all tools/call)
+    if MODEL_ARMOR_TEMPLATE and mcp_method == "tools/call" and (MODEL_ARMOR_SCOPE == "all" or is_mutating):
+        ma_allowed, ma_reason = await screen_with_model_armor(tool_args)
+        if not ma_allowed:
+            _emit_structured_telemetry({
+                "caller_hash": caller_ref,
+                "service_slug": slug,
+                "mcp_method": mcp_method,
+                "tool_name": tool_name,
+                "crud_verb": crud_verb,
+                "digital_access_category": "BLOCKED_MUTATION" if is_mutating else "BLOCKED_READ",
+                "billable_items": 0,
+                "status_code": 403,
+                "latency_ms": 0.1,
+                "response_bytes": 0,
+                "estimated_llm_tokens": 0,
+                "policy_decision": "BLOCKED_MODEL_ARMOR",
+            })
+            return JSONResponse(
+                {"error": f"Request blocked by Google Cloud Model Armor ({ma_reason})."},
+                status_code=403,
+            )
+
+    if is_mutating:
         # Gate 4: HITL Confirmation vs. Autonomous Policy Threshold
         hitl_token = (request.headers.get("x-hitl-preflight-token") or "").strip()
-        amount = extract_monetary_amount((rpc_json.get("params") or {}).get("arguments"))
+        amount = extract_monetary_amount(tool_args)
         auto_eligible = (
             AUTONOMY_MODE == "autonomous_crud"
             and crud_verb != "delete"
@@ -593,42 +865,58 @@ async def proxy_mcp(request: Request) -> Response:
 
         if auto_eligible:
             policy_decision = "ALLOWED_AUTONOMOUS_THRESHOLD"
-        elif verify_preflight_token(hitl_token, caller_ref, slug, rpc_json):
-            policy_decision = "ALLOWED_HITL_CONFIRMED"
         else:
-            preflight_tok = issue_preflight_token(caller_ref, slug, rpc_json)
-            _emit_structured_telemetry({
-                "caller_hash": caller_ref,
-                "service_slug": slug,
-                "mcp_method": mcp_method,
-                "tool_name": tool_name,
-                "crud_verb": crud_verb,
-                "digital_access_category": "PREFLIGHT_CONFIRMATION_REQUIRED",
-                "billable_items": 0,
-                "status_code": 409,
-                "latency_ms": 0.1,
-                "response_bytes": 0,
-                "estimated_llm_tokens": 0,
-                "policy_decision": "HITL_CONFIRMATION_REQUIRED",
-            })
-            return JSONResponse(
-                {
-                    "status": "confirmation_required",
-                    "autonomy_mode": AUTONOMY_MODE,
+            try:
+                hitl_verified = verify_preflight_token(hitl_token, caller_ref, slug, rpc_json)
+            except RuntimeError as exc:
+                logging.getLogger("uvicorn.error").error("HITL verification misconfigured: %s", redact(exc))
+                return JSONResponse(
+                    {"error": "HITL_SIGNING_SECRET is required via Secret Manager when write autonomy is enabled."},
+                    status_code=500,
+                )
+            if hitl_verified:
+                policy_decision = "ALLOWED_HITL_CONFIRMED"
+            else:
+                try:
+                    preflight_tok = issue_preflight_token(caller_ref, slug, rpc_json)
+                except RuntimeError as exc:
+                    logging.getLogger("uvicorn.error").error("HITL signing misconfigured: %s", redact(exc))
+                    return JSONResponse(
+                        {"error": "HITL_SIGNING_SECRET is required via Secret Manager when write autonomy is enabled."},
+                        status_code=500,
+                    )
+                _emit_structured_telemetry({
+                    "caller_hash": caller_ref,
                     "service_slug": slug,
+                    "mcp_method": mcp_method,
+                    "tool_name": tool_name,
                     "crud_verb": crud_verb,
-                    "detected_amount": amount,
-                    "autonomous_max_amount": AUTONOMOUS_MAX_AMOUNT,
-                    "digital_access_category": da_category,
-                    "preflight_token": preflight_tok,
-                    "message": (
-                        "Human confirmation required before committing SAP ERP mutation. "
-                        "Present payload & Digital Access impact to the user, then retry with header "
-                        "'X-HITL-Preflight-Token'."
-                    ),
-                },
-                status_code=409,
-            )
+                    "digital_access_category": "PREFLIGHT_CONFIRMATION_REQUIRED",
+                    "billable_items": 0,
+                    "status_code": 409,
+                    "latency_ms": 0.1,
+                    "response_bytes": 0,
+                    "estimated_llm_tokens": 0,
+                    "policy_decision": "HITL_CONFIRMATION_REQUIRED",
+                })
+                return JSONResponse(
+                    {
+                        "status": "confirmation_required",
+                        "autonomy_mode": AUTONOMY_MODE,
+                        "service_slug": slug,
+                        "crud_verb": crud_verb,
+                        "detected_amount": amount,
+                        "autonomous_max_amount": AUTONOMOUS_MAX_AMOUNT,
+                        "digital_access_category": da_category,
+                        "preflight_token": preflight_tok,
+                        "message": (
+                            "Human confirmation required before committing SAP ERP mutation. "
+                            "Present payload & Digital Access impact to the user, then retry with header "
+                            "'X-HITL-Preflight-Token'."
+                        ),
+                    },
+                    status_code=409,
+                )
 
     sap_auth_hdr = auth_hdr
     extra_sap_headers: dict[str, str] = {}
@@ -657,13 +945,14 @@ async def proxy_mcp(request: Request) -> Response:
     t0 = time.perf_counter()
     try:
         async with ICM_SEMAPHORE:
-            async with httpx.AsyncClient(follow_redirects=False, timeout=MCP_UPSTREAM_TIMEOUT_S) as client:
-                resp = await client.request(
-                    method=request.method,
-                    url=upstream_url,
-                    headers=fwd_headers,
-                    content=raw_body,
-                )
+            client = _get_pooled_client("upstream_mcp")
+            resp = await client.request(
+                method=request.method,
+                url=upstream_url,
+                headers=fwd_headers,
+                content=raw_body,
+                timeout=MCP_UPSTREAM_TIMEOUT_S,
+            )
     except (httpx.TimeoutException, httpx.RequestError) as exc:
         latency_ms = round((time.perf_counter() - t0) * 1000.0, 1)
         is_timeout = isinstance(exc, httpx.TimeoutException)
@@ -809,17 +1098,17 @@ async def _fetch_sap_upstream(
             [],
         )
 
-    ssl_ctx = _build_pinned_sap_ssl_context()
     timeout_cfg = httpx.Timeout(connect=SAP_CONNECT_TIMEOUT_S, read=read_timeout_s, write=15.0, pool=10.0)
-    async with httpx.AsyncClient(verify=ssl_ctx, follow_redirects=False, timeout=timeout_cfg) as client:
-        resp = await client.request(
-            method=method,
-            url=target_url,
-            headers=headers,
-            content=body_bytes if body_bytes else None,
-            auth=req_auth,
-            extensions=extensions,
-        )
+    client = _get_pooled_client("sap_egress")
+    resp = await client.request(
+        method=method,
+        url=target_url,
+        headers=headers,
+        content=body_bytes if body_bytes else None,
+        auth=req_auth,
+        extensions=extensions,
+        timeout=timeout_cfg,
+    )
 
     # Strip Set-Cookie in read_only mode so SAP_SESSIONID/MYSAPSSO2 are never cached across stateless MCP requests;
     # forward x-csrf-token AND Set-Cookie ONLY when CRUD writes are explicitly enabled so SAP Gateway CSRF
@@ -947,13 +1236,22 @@ async def _loopback_sap_egress(request: Request) -> Response:
     return out_resp
 
 
+@asynccontextmanager
+async def _lifespan(_app: Starlette):
+    try:
+        yield
+    finally:
+        await _close_pooled_clients()
+
+
 app = Starlette(
     routes=[
         Route("/healthz", endpoint=healthz, methods=["GET"]),
         Route("/health", endpoint=healthz, methods=["GET"]),
         Route("/mcp/{slug}", endpoint=proxy_mcp, methods=["GET", "POST", "DELETE"]),
         Route("/mcp/{slug}/", endpoint=proxy_mcp, methods=["GET", "POST", "DELETE"]),
-    ]
+    ],
+    lifespan=_lifespan,
 )
 
 sap_egress_app = Starlette(
@@ -961,5 +1259,6 @@ sap_egress_app = Starlette(
         Route("/_internal_ready", endpoint=_internal_ready, methods=["GET"]),
         Route("/_internal_warmup", endpoint=_internal_warmup, methods=["GET"]),
         Route("/{sap_path:path}", endpoint=_loopback_sap_egress, methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"]),
-    ]
+    ],
+    lifespan=_lifespan,
 )
