@@ -1,4 +1,5 @@
 import { AUTONOMY_MODES, INDUSTRY_USE_CASES, INTEGRATION_OPTIONS, STEP_DOCS } from './catalog_data.js';
+import { buildStandaloneHtmlFile } from './doc_viewer.js';
 
 const REDIRECT_URI = 'https://vertexaisearch.cloud.google.com/oauth-redirect';
 const GSM_NAME_RE = /^[A-Za-z0-9_-]{1,255}$/;
@@ -333,6 +334,93 @@ function downloadFile(filename, content, mime = 'text/plain;charset=utf-8') {
   a.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
   showToast(`Downloaded ${filename}`);
+}
+
+const DOC_PREVIEW_PREFIX = 'ge_sap_doc_preview_';
+
+function openMarkdownInHtmlTab({ title, filename, badge, markdown }) {
+  const payload = {
+    title: title || 'SAP Handoff Document',
+    filename: filename || 'SAP_BASIS_HANDOFF.md',
+    badge: badge || 'Handoff Checklist',
+    markdown: String(markdown || ''),
+    generatedAt: new Date().toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })
+  };
+
+  let targetUrl = '';
+  let revokeAfterMs = 0;
+
+  if (window.location.protocol !== 'file:') {
+    try {
+      const id = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+      const keys = Object.keys(localStorage)
+        .filter((k) => k.startsWith(DOC_PREVIEW_PREFIX) && k !== `${DOC_PREVIEW_PREFIX}latest`)
+        .sort();
+      while (keys.length >= 6) {
+        localStorage.removeItem(keys.shift());
+      }
+      const serialized = JSON.stringify(payload);
+      localStorage.setItem(`${DOC_PREVIEW_PREFIX}${id}`, serialized);
+      localStorage.setItem(`${DOC_PREVIEW_PREFIX}latest`, serialized);
+      targetUrl = `./viewer.html?id=${encodeURIComponent(id)}`;
+    } catch {
+      targetUrl = '';
+    }
+  }
+
+  if (!targetUrl) {
+    const html = buildStandaloneHtmlFile(payload);
+    const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
+    targetUrl = URL.createObjectURL(blob);
+    revokeAfterMs = 120000;
+  }
+
+  const win = window.open(targetUrl, '_blank');
+  if (revokeAfterMs) {
+    setTimeout(() => URL.revokeObjectURL(targetUrl), revokeAfterMs);
+  }
+  if (win) {
+    try {
+      win.opener = null;
+    } catch {
+      // ignore cross-context opener restriction
+    }
+    showToast(`Opened ${payload.filename} in formatted HTML tab`);
+  } else {
+    showToast('Popup blocked — allow popups for Setup Studio to open the HTML view');
+  }
+}
+
+function openBasisHandoffHtml() {
+  const params = buildInstallParams();
+  const ucName = params.use_case?.name || 'SAP Use Case';
+  openMarkdownInHtmlTab({
+    title: `SAP Basis Handoff — ${ucName}`,
+    filename: 'SAP_BASIS_HANDOFF.md',
+    badge: 'SAP Basis & Security',
+    markdown: buildBasisHandoffPreview(params)
+  });
+}
+
+function openCloudHandoffHtml() {
+  const params = buildInstallParams();
+  const ucName = params.use_case?.name || 'SAP Use Case';
+  openMarkdownInHtmlTab({
+    title: `Cloud Platform & IAM Handoff — ${ucName}`,
+    filename: 'CLOUD_PLATFORM_HANDOFF.md',
+    badge: 'GCP Platform & IAM',
+    markdown: buildCloudPlatformHandoffPreview(params)
+  });
+}
+
+function openTroubleshootingHtml() {
+  const params = buildInstallParams();
+  openMarkdownInHtmlTab({
+    title: 'GE ↔ SAP Troubleshooting & Diagnostics Guide',
+    filename: 'TROUBLESHOOTING.md',
+    badge: 'Diagnostics',
+    markdown: buildTroubleshootingMarkdown(params)
+  });
 }
 
 function getCurrentUseCase() {
@@ -1363,9 +1451,14 @@ function renderStep1() {
     <section class="m3-card">
       <div class="m3-card-header">
         <div class="m3-card-title"><span class="material-symbols-outlined">api</span>Recommended SAP OData Services (${getSelectedApis().length} selected)</div>
-        <button type="button" id="btn-download-handoff-step1" class="btn btn-tonal btn-sm">
-          <span class="material-symbols-outlined" style="font-size:16px">description</span>Download SAP_BASIS_HANDOFF.md
-        </button>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+          <button type="button" id="btn-view-handoff-step1" class="btn btn-tonal btn-sm" title="Open formatted, printable HTML checklist in a new browser tab">
+            <span class="material-symbols-outlined" style="font-size:16px">open_in_new</span>View Basis Handoff (HTML)
+          </button>
+          <button type="button" id="btn-download-handoff-step1" class="btn btn-outlined btn-sm" title="Download raw SAP_BASIS_HANDOFF.md">
+            <span class="material-symbols-outlined" style="font-size:16px">download</span>.md
+          </button>
+        </div>
       </div>
       <div class="api-table-wrap">
         <table class="api-table">
@@ -1404,7 +1497,11 @@ function renderStep1() {
     </section>
 
     <div class="stage-footer">
-      <span class="field-hint">Need SAP Basis to activate these first? Download <code>SAP_BASIS_HANDOFF.md</code> above.</span>
+      <span class="field-hint">
+        Need SAP Basis to activate these first?
+        <button type="button" id="btn-view-handoff-step1-link" style="background:none;border:none;padding:0;color:var(--md-sys-color-primary);font:inherit;font-weight:600;text-decoration:underline;cursor:pointer">Open SAP Basis Handoff in HTML tab</button>
+        or download <code>SAP_BASIS_HANDOFF.md</code> above.
+      </span>
       <button type="button" class="btn btn-primary" data-next-step="2">
         Next: Confirm API Activation &amp; Autonomy <span class="material-symbols-outlined">arrow_forward</span>
       </button>
@@ -1475,9 +1572,14 @@ function renderStep2() {
     <section class="m3-card">
       <div class="m3-card-header">
         <div class="m3-card-title"><span class="material-symbols-outlined">task_alt</span>SAP OData API Enablement Confirmation</div>
-        <button type="button" id="btn-download-handoff-step2" class="btn btn-outlined btn-sm">
-          <span class="material-symbols-outlined" style="font-size:16px">download</span>Basis Checklist
-        </button>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+          <button type="button" id="btn-view-handoff-step2" class="btn btn-tonal btn-sm" title="Open formatted Basis Checklist in a new HTML tab">
+            <span class="material-symbols-outlined" style="font-size:16px">open_in_new</span>View Basis Checklist (HTML)
+          </button>
+          <button type="button" id="btn-download-handoff-step2" class="btn btn-outlined btn-sm" title="Download raw SAP_BASIS_HANDOFF.md">
+            <span class="material-symbols-outlined" style="font-size:16px">download</span>.md
+          </button>
+        </div>
       </div>
 
       <label class="checkbox-banner ${state.allApisEnabled ? 'checked' : ''}" for="chk-all-apis-enabled">
@@ -2686,11 +2788,17 @@ function renderStep5() {
         <button type="button" id="btn-dl-params" class="btn btn-tonal">
           <span class="material-symbols-outlined">download</span>install_params.json
         </button>
-        <button type="button" id="btn-dl-handoff" class="btn btn-outlined">
-          <span class="material-symbols-outlined">description</span>SAP_BASIS_HANDOFF.md
+        <button type="button" id="btn-view-handoff-step5" class="btn btn-tonal" title="Open formatted SAP Basis Handoff in a new HTML tab (Print/PDF & .html export inside)">
+          <span class="material-symbols-outlined">open_in_new</span>Basis Handoff (HTML)
         </button>
-        <button type="button" id="btn-dl-cloud-handoff" class="btn btn-outlined">
-          <span class="material-symbols-outlined">cloud_done</span>CLOUD_PLATFORM_HANDOFF.md
+        <button type="button" id="btn-dl-handoff" class="btn btn-outlined" title="Download raw SAP_BASIS_HANDOFF.md">
+          <span class="material-symbols-outlined">download</span>Basis .md
+        </button>
+        <button type="button" id="btn-view-cloud-handoff-step5" class="btn btn-outlined" title="Open formatted Cloud Platform & IAM Handoff in a new HTML tab">
+          <span class="material-symbols-outlined">open_in_new</span>Cloud Handoff (HTML)
+        </button>
+        <button type="button" id="btn-dl-cloud-handoff" class="btn btn-outlined" title="Download raw CLOUD_PLATFORM_HANDOFF.md">
+          <span class="material-symbols-outlined">download</span>Cloud .md
         </button>
         <button type="button" id="btn-open-troubleshooting-inline" class="btn btn-outlined">
           <span class="material-symbols-outlined">troubleshoot</span>Troubleshooting Guide
@@ -2825,9 +2933,18 @@ function renderStep5() {
     <section class="m3-card">
       <div class="m3-card-header">
         <div class="m3-card-title"><span class="material-symbols-outlined">code</span>Generated Artifacts Preview</div>
-        <button type="button" id="btn-copy-active-tab" class="btn btn-outlined btn-sm">
-          <span class="material-symbols-outlined" style="font-size:15px">content_copy</span>Copy Current Tab
-        </button>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+          ${
+            ['basis_handoff', 'cloud_handoff', 'troubleshooting'].includes(state.activePreviewTab)
+              ? `<button type="button" id="btn-open-active-tab-html" class="btn btn-tonal btn-sm" title="Open this Markdown document as formatted, printable HTML in a new tab">
+                   <span class="material-symbols-outlined" style="font-size:15px">open_in_new</span>Open Formatted HTML
+                 </button>`
+              : ''
+          }
+          <button type="button" id="btn-copy-active-tab" class="btn btn-outlined btn-sm">
+            <span class="material-symbols-outlined" style="font-size:15px">content_copy</span>Copy Current Tab
+          </button>
+        </div>
       </div>
       <div class="preview-tabs">
         <button type="button" class="preview-tab ${state.activePreviewTab === 'install_params' ? 'active' : ''}" data-preview-tab="install_params">install_params.json</button>
@@ -3228,6 +3345,16 @@ function attachStageEvents() {
     }
   });
 
+  ['btn-view-handoff-step1', 'btn-view-handoff-step1-link', 'btn-view-handoff-step2', 'btn-view-handoff-step5'].forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) el.addEventListener('click', openBasisHandoffHtml);
+  });
+
+  const btnViewCloudStep5 = document.getElementById('btn-view-cloud-handoff-step5');
+  if (btnViewCloudStep5) {
+    btnViewCloudStep5.addEventListener('click', openCloudHandoffHtml);
+  }
+
   // Step 2 events
   const masterChk = document.getElementById('chk-all-apis-enabled');
   if (masterChk) {
@@ -3521,6 +3648,15 @@ function attachStageEvents() {
   if (btnCopyTab) {
     btnCopyTab.addEventListener('click', () => {
       copyText(document.getElementById('code-preview-box').textContent, 'Copied artifact preview');
+    });
+  }
+
+  const btnOpenTabHtml = document.getElementById('btn-open-active-tab-html');
+  if (btnOpenTabHtml) {
+    btnOpenTabHtml.addEventListener('click', () => {
+      if (state.activePreviewTab === 'basis_handoff') openBasisHandoffHtml();
+      else if (state.activePreviewTab === 'cloud_handoff') openCloudHandoffHtml();
+      else if (state.activePreviewTab === 'troubleshooting') openTroubleshootingHtml();
     });
   }
 

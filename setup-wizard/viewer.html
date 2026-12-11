@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>GE ↔ SAP Handoff Document Viewer</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="./css/design-system-bindings.css">
+  <link rel="stylesheet" href="./css/viewer.css">
+</head>
+<body>
+  <header class="viewer-toolbar" role="banner">
+    <div class="viewer-brand">
+      <div class="viewer-icon" aria-hidden="true">
+        <span class="material-symbols-outlined">description</span>
+      </div>
+      <div class="viewer-title-stack">
+        <div class="viewer-title-row">
+          <span id="doc-badge" class="viewer-badge">SAP Basis Handoff</span>
+          <h1 id="doc-title" class="viewer-title">SAP Basis &amp; Security Prerequisite Handoff Checklist</h1>
+        </div>
+        <div class="viewer-meta-line">
+          <code id="doc-filename">SAP_BASIS_HANDOFF.md</code>
+          <span aria-hidden="true">·</span>
+          <span id="doc-generated-at">Formatted HTML View</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="viewer-actions">
+      <button type="button" id="btn-print-pdf" class="v-btn v-btn-primary" title="Print or Save as PDF (Cmd/Ctrl + P)">
+        <span class="material-symbols-outlined">print</span>
+        <span>Print / Save PDF</span>
+      </button>
+      <button type="button" id="btn-download-html" class="v-btn v-btn-tonal" title="Download a standalone shareable HTML file for email or Jira/ServiceNow">
+        <span class="material-symbols-outlined">html</span>
+        <span>Download .html</span>
+      </button>
+      <button type="button" id="btn-download-md" class="v-btn v-btn-outlined" title="Download raw Markdown (.md)">
+        <span class="material-symbols-outlined">download</span>
+        <span>Download .md</span>
+      </button>
+      <button type="button" id="btn-copy-md" class="v-btn v-btn-outlined" title="Copy raw Markdown to clipboard">
+        <span class="material-symbols-outlined">content_copy</span>
+        <span>Copy Markdown</span>
+      </button>
+    </div>
+  </header>
+
+  <main class="viewer-canvas">
+    <article id="doc-article" class="doc-sheet" aria-live="polite">
+      <div class="doc-empty">Loading formatted handoff document…</div>
+    </article>
+  </main>
+
+  <div id="viewer-toast" class="viewer-toast" role="status" aria-live="polite"></div>
+
+  <script type="module" src="./js/doc_viewer.js"></script>
+</body>
+</html>
