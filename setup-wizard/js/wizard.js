@@ -538,47 +538,277 @@ function buildFrontdoorPreview(params) {
 }
 
 function buildBasisHandoffPreview(params) {
-  const opt = getCurrentIntegration();
-  const rows = params.apis
-    .map(
-      (a) =>
-        `| \`${a.slug}\` | \`${a.service_name}\` | \`${a.odata_path}\` | \`${a.oauth_scope}\` | ${a.verbs.join(', ')} | ${
-          a.enabled_in_sap ? 'Confirmed Enabled' : 'Pending Basis'
-        } |`
-    )
+  const optObj = getCurrentIntegration();
+  const opt = params.integration_option || 'nobtp';
+  const uc = params.use_case || {};
+  const auth = params.auth || {};
+  const gcp = params.gcp || {};
+  const autonomyMode = (params.autonomy && params.autonomy.mode) || 'read_only';
+  const edition = uc.sap_edition || 'SAP S/4HANA';
+  const isEcc = edition.toUpperCase().includes('ECC');
+  const stepPreHint =
+    state.step < 3
+      ? `\n> **Note (Downloaded at Step ${state.step})**: Currently formatted for \`${optObj.label}\` (Step 3 default). If your landscape uses SAP BTP Principal Propagation, Managed SAP MCP, SAP Joule A2A, or SAP ECC RFC/BAPI, select that path in **Step 3** and re-download for tailored Basis steps.\n`
+      : '';
+
+  const actvtText =
+    autonomyMode === 'read_only'
+      ? 'Read-Only (`ACTVT = 03` Display on all services — `$0` SAP Digital Access Document Impact)'
+      : autonomyMode === 'hitl_crud'
+      ? 'Governed CRUD (`ACTVT = 03` Display on read-only services; `ACTVT = 01/02/03` ONLY on write-flagged services below — Cloud Run proxy enforces mandatory HMAC HITL confirmation before writes)'
+      : `Threshold-Governed Autonomous CRUD (\`ACTVT = 01/02/03\` on write-flagged services; auto-commit \`<= $${params.autonomy.autonomous_max_amount || 5000}\`, mandatory HITL escalation above threshold; \`DELETE\` blocked by default)`;
+
+  const pfcgObjects = [];
+  const readOnlySlugs = [];
+  const writeSlugs = [];
+  const sicfPaths = [];
+  const rows = (params.apis || [])
+    .map((a) => {
+      const verbs = autonomyMode === 'read_only' ? ['read'] : a.verbs || ['read'];
+      const hasWrite = verbs.some((v) => ['create', 'update', 'delete', 'call'].includes(v));
+      const actvtCol = hasWrite ? '`ACTVT 01/02/03`' : '`ACTVT 03`';
+      if (hasWrite) writeSlugs.push(`\`${a.service_name || a.slug}\` (${verbs.join(', ')})`);
+      else readOnlySlugs.push(`\`${a.service_name || a.slug}\``);
+      const pfcgStr = (a.pfcg_objects || 'S_SERVICE, S_SCOPE').trim();
+      pfcgStr.split(',').forEach((o) => {
+        const clean = o.trim();
+        if (clean && !pfcgObjects.includes(clean)) pfcgObjects.push(clean);
+      });
+      if (a.odata_path && !sicfPaths.includes(a.odata_path)) sicfPaths.push(a.odata_path);
+      const apimOverride = (a.apim_path_override || '').trim();
+      const pathCell =
+        `\`${a.odata_path}\`` +
+        (opt === 'btp_pp' && apimOverride && apimOverride !== a.odata_path ? ` *(APIM: \`${apimOverride}\`)*` : '');
+      const scopeCell = opt === 'basic_sbx' ? '*(N/A — SBX Basic Auth)*' : `\`${a.oauth_scope}\``;
+      return `| \`${a.slug}\` | \`${a.service_name}\` | ${pathCell} | ${scopeCell} | \`${pfcgStr}\` | ${verbs.join(', ')} (${actvtCol}) | ${
+        a.enabled_in_sap ? 'Confirmed Enabled' : 'Pending Basis Activation'
+      } |`;
+    })
     .join('\n');
 
-  const notes = (params.use_case.customizing_notes || []).map((n) => `- ${n}`).join('\n');
-  const certSummary = params.auth.use_public_ca
-    ? 'Public Trusted CA (no custom `/nSTRUST` cert needed)'
-    : `\`${params.auth.sap_ca_cert_file || 'sap_icm_cert.pem'}\` (SNI \`SAP_VHOST=${params.auth.sap_vhost || '<CERT_CN>'}\`)`;
+  const pfcgSummary = pfcgObjects.length ? pfcgObjects.map((o) => `\`${o}\``).join(', ') : '`S_SERVICE`, `S_SCOPE`';
+  const notes = (uc.customizing_notes || []).map((n) => `- ${n}`).join('\n') || '- Verify org-level PFCG restrictions (`BUKRS`, `VKORG`, `WERKS`).';
+  const eccNote = uc.ecc_equivalent || 'Wrap corresponding `BAPI_*` / RFC function modules in `/nSEGW` or `@OData.publish: true` CDS views.';
+
+  const extractBapis = () => {
+    const explicit = String(auth.ecc_bapi_actions || '')
+      .split(/[,;\n]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (explicit.length) return explicit;
+    const matched = (String(uc.ecc_equivalent || '').toUpperCase().match(/\b(?:BAPI|CSAP|RFC|Z_?BAPI|Z_?RFC)[A-Z0-9_]{3,}\b/g) || []);
+    return matched.length ? [...new Set(matched)] : ['BAPI_SALESORDER_GETLIST', 'BAPI_SALESORDER_GETSTATUS', 'BAPI_MATERIAL_AVAILABILITY'];
+  };
+
+  let section1 = '';
+  if (opt === 'app_integration_rfc') {
+    const bapiRows = extractBapis()
+      .map((b) => {
+        const isRo = /(GET|READ|LIST|STATUS|SIMULATE|AVAILABILITY)/.test(b.toUpperCase());
+        return `| \`${b}\` | \`S_RFC\` (\`RFC_TYPE=FUNC\`, \`ACTVT=16\`, \`RFC_NAME=${b.slice(0, 18)}\`) | ${isRo ? 'Read-Only / Simulation' : 'Write — Review SoD'} |`;
+      })
+      .join('\n');
+    section1 = `## 1. Target SAP ECC RFC / BAPI Function Modules (\`/nSE37\` & \`S_RFC\`)
+
+Zero ABAP \`/nSEGW\` OData development is required for Option 6. Verify each RFC/BAPI below is RFC-enabled in **\`/nSE37\`** and allowlisted in \`S_RFC\`:
+
+| SAP Function Module (\`SE37\`) | Required \`S_RFC\` Authorization | Classification |
+| :--- | :--- | :--- |
+${bapiRows}`;
+  } else if (opt === 'joule_a2a') {
+    section1 = `## 1. SAP Joule Managed Capabilities & Backend Connectivity
+
+Option 4 federates directly with **SAP Joule via Open A2A** — no customer-hosted Cloud Run OData MCP server or \`/nSOAUTH2\` OData scopes are required.
+
+- Confirm SAP Joule is provisioned on SAP BTP and connected to the target SAP S/4HANA tenant for this use case.
+- Verify the Joule A2A Agent Card endpoint (Section 3) is active and advertises the expected skills.`;
+  } else {
+    const sicfSample = sicfPaths.slice(0, 5).map((p) => `\`${p}\``).join(', ') || '`/sap/opu/odata/sap/<service>/`';
+    const scopeHeader =
+      opt === 'nobtp'
+        ? 'Default OAuth Scope (`S_SCOPE`)'
+        : opt === 'btp_pp'
+        ? 'OAuth Scope *(if `SOAUTH2`)*'
+        : 'OAuth Scope';
+    const scopeNote =
+      opt === 'nobtp'
+        ? '> **SAP `SOAUTH2` Scope Note**: When activating OData v2 services in `/n/IWFND/MAINT_SERVICE`, check **"Enable OAuth for Service"** so SAP generates the OAuth 2.0 scope. Confirm the exact generated scope IDs in `/nSOAUTH2` → *OAuth 2.0 Scopes* (some S/4HANA systems register standard services as `API_*_0001` without a `Z` prefix or truncate long service names to 30 chars + `_0001`).'
+        : opt === 'btp_pp'
+        ? '> **SAP BTP Principal Propagation Note**: Activate each OData service in `/n/IWFND/MAINT_SERVICE` (v2) or `/n/IWFND/V4_ADMIN` (v4) and confirm `/nSICF` is **Active**. If propagating users via Cloud Connector X.509 (`CERTRULE`), S/4HANA enforces `S_SERVICE` + functional `PFCG` objects (no NetWeaver `/nSOAUTH2` `S_SCOPE` needed). `S_SCOPE` is only required if your BTP Destination uses `OAuth2SAMLBearerAssertion` directly against S/4HANA `/nSOAUTH2`.'
+        : opt === 'basic_sbx'
+        ? '> **Sandbox PoC Note**: Activate each OData service in `/n/IWFND/MAINT_SERVICE` (v2) or `/n/IWFND/V4_ADMIN` (v4) and confirm `/nSICF` is **Active**. No `/nSOAUTH2` setup or `S_SCOPE` assignment is needed for Option 5 Sandbox Basic Auth.'
+        : '> **Gateway Activation Note**: Confirm these OData services are active in SAP Gateway (`/n/IWFND/MAINT_SERVICE` or `/n/IWFND/V4_ADMIN`) and exposed through your Managed SAP MCP Gateway on SAP BTP.';
+    section1 = `## 1. SAP OData Services & Gateway Activation (\`/n/IWFND/MAINT_SERVICE\` or \`/n/IWFND/V4_ADMIN\`)
+
+Please activate the following OData services and confirm their **\`/nSICF\`** nodes are **Active** (${sicfSample}):
+
+| MCP Slug | Technical OData Service | OData Path | ${scopeHeader} | Primary \`PFCG\` Objects | Permitted Verbs & \`ACTVT\` | Status |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+${rows || '| *(N/A — Managed by SAP Joule / BTP)* | - | - | - | - | - | - |'}
+
+${scopeNote}`;
+  }
+
+  const actvtBreakdown = [
+    ...(writeSlugs.length
+      ? [`   - **Write-Permitted (\`ACTVT = 01/02/03\`)**: ${writeSlugs.join(', ')} *(governed by \`${autonomyMode}\`; \`DELETE\` blocked by default at proxy SoD matrix)*.`]
+      : []),
+    ...(readOnlySlugs.length ? [`   - **Strictly Display-Only (\`ACTVT = 03\`)**: ${readOnlySlugs.join(', ')}.`] : [])
+  ].join('\n') || '   - Assign strictly `ACTVT = 03` (Display) across all services.';
+
+  let section2 = '';
+  if (opt === 'app_integration_rfc') {
+    section2 = `## 2. SAP Role & Authorization Requirements (\`/nPFCG\` & \`/nSU01\`)
+
+1. **Dedicated RFC Communication User (\`/nSU01\` + \`/nPFCG\`)**:
+   - Create a dedicated System/Communication user (\`USTYP = C\` or \`B\`) for Google Cloud Integration Connectors.
+   - Assign a custom \`/nPFCG\` role granting **\`S_RFC\`** (\`ACTVT = 16\`, \`RFC_TYPE = FUNC\`) **strictly** for the function modules in Section 1 (never \`RFC_NAME = *\`), plus functional display authorizations (${pfcgSummary}) scoped to approved org levels (\`BUKRS\`, \`VKORG\`, \`WERKS\`).
+2. **Identity Model Disclosure**:
+   - Google Cloud's SAP ERP Connector authenticates via this technical \`S_RFC\` + SNC user rather than per-user \`sy-uname\` OAuth. Keep \`AUTONOMY_MODE=read_only\` on Day 1 or see \`ECC_RFC_BAPI_HANDOFF.md\` for \`/nSEGW\` per-user OAuth options.`;
+  } else if (opt === 'joule_a2a') {
+    section2 = `## 2. SAP Role & Identity Requirements (\`IAS\` / \`/nPFCG\`)
+
+1. **Named Business User Access (\`IAS\` + SAP Joule + \`/nPFCG\`)**:
+   - Confirm business users have SAP Joule access roles in SAP BTP / IAS and matching SAP backend functional roles (${pfcgSummary}) restricted to authorized organizational levels (\`BUKRS\`, \`VKORG\`, \`WERKS\`).
+   - Verify IAS **Subject Name Identifier** maps cleanly to each user's corporate e-mail / SAP \`SU01\` user.`;
+  } else {
+    let metaLine = '';
+    if (opt === 'basic_sbx') {
+      metaLine = `\n2. **Sandbox Technical User (\`/nSU01\` — Non-Production PoC Only)**:\n   - Create read-only SBX user **\`${auth.sap_metadata_user || '<SAP_SBX_USER>'}\`** (\`ACTVT = 03\` Display on Section 1 services) and store its password strictly in Google Secret Manager secret **\`${auth.sap_metadata_password_gsm_secret || 'sap-sbx-basic-password'}\`**.`;
+    } else if (opt === 'nobtp' || (opt === 'btp_pp' && !auth.btp_metadata_destination_name)) {
+      const btpNote = opt === 'btp_pp' ? ' *(optional for `btp_pp` — skip if uploading OData `$metadata` XML in Step 4A or using `BTP_METADATA_DESTINATION_NAME`)*' : '';
+      metaLine = `\n2. **Minimal Startup \`$metadata\` Read User (\`/nSU01\`)**${btpNote}:\n   - Create a technical user **\`${auth.sap_metadata_user || '<SAP_METADATA_USER>'}\`** with *only* OData \`$metadata\` schema-read authorization (\`S_SERVICE\`, zero business table read/write roles) and store its password strictly in Google Secret Manager secret **\`${auth.sap_metadata_password_gsm_secret || 'sap-metadata-password'}\`**. Used strictly once at container boot — never for end-user queries.`;
+    }
+    const scopeReq = opt === 'nobtp' ? '`S_SCOPE` (all confirmed scopes in Section 1), ' : '';
+    const btpEmailLine =
+      opt === 'btp_pp'
+        ? '\n   - **Critical `/nSU01` E-Mail Alignment**: Verify each business user\'s `/nSU01` **E-Mail Address** exactly matches their SAP BTP / XSUAA / IAS login e-mail (a mismatch causes `HTTP 401 Anmeldung fehlgeschlagen` during Cloud Connector `CERTRULE` propagation).'
+        : '';
+    section2 = `## 2. SAP Role & Authorization Requirements (\`/nPFCG\` & \`/nSU01\`)
+
+1. **Named Business User Role (\`/nPFCG\` — Enforces Real \`sy-uname\` & \`SM20\` Audit)**:
+   - Assign ${scopeReq}\`S_SERVICE\` (for every activated service in Section 1), and functional objects ${pfcgSummary} restricted to authorized organizational levels (\`BUKRS\`, \`VKORG\`, \`WERKS\`).
+${actvtBreakdown}${btpEmailLine}${metaLine}
+- **SAP Release Guidance (${edition})**: ${isEcc ? eccNote : 'Standard S/4HANA OData services listed in Section 1 apply natively.'}`;
+  }
+
+  let section3 = '';
+  let section5 = '';
+  if (opt === 'nobtp') {
+    const certLine = auth.use_public_ca
+      ? '- Public Trusted CA selected (`use_public_ca = true`) — no custom `/nSTRUST` cert export required.'
+      : `- Export **SSL Server Standard** public X.509 certificate (PEM/CRT — **public cert only, zero private keys**) as \`${auth.sap_ca_cert_file || 'sap_icm_cert.pem'}\` and share the cert Subject \`CN\` / SAN for \`SAP_VHOST\` (\`${auth.sap_vhost || '<CERT_CN>'}\`).`;
+    section3 = `### Path 1 — Direct SAP NetWeaver OAuth 2.0 (Without SAP BTP)
+1. **\`/nSU01\` + \`/nSOAUTH2\`**:
+   - Create System User (\`USTYP = B\`) for OAuth Client ID **\`${auth.oauth_client_id || '<BASIS_TO_PROVIDE_CLIENT_ID>'}\`**.
+   - Register Client ID in **\`/nSOAUTH2\`** with **Grant Type = Authorization Code + PKCE**, **Token Lifetime = \`900\`s**, **Redirect URI = \`${REDIRECT_URI}\`**, and assign all confirmed OAuth scopes from Section 1.
+   - Verify **\`/nSICF\`** nodes are **Active**: \`/sap/bc/sec/oauth2/authorize\`, \`/sap/bc/sec/oauth2/token\`, \`/sap/public/bc/icf/logoff\`, plus all \`/sap/opu/odata/...\` service paths.
+2. **Browser OAuth Edge & Private ICM Connectivity**:
+   - Confirm browser-reachable OAuth endpoints (\`Authorize URL\`: \`${auth.oauth_authorize_url || '<BASIS_TO_PROVIDE_AUTHORIZE_URL>'}\`, \`Token URL\`: \`${auth.oauth_token_url || '<BASIS_TO_PROVIDE_TOKEN_URL>'}\`) via Web Dispatcher / Corporate Load Balancer (ideally backed by corporate SAML 2.0 / SSO).
+   - Confirm internal SAP ICM HTTPS URL (\`${auth.sap_base_url || '<BASIS_TO_PROVIDE_SAP_BASE_URL>'}\`) is reachable from GCP Direct VPC (\`${gcp.vpc_network || '<VPC_NETWORK>'}\`).
+3. **\`/nSTRUST\` TLS Trust**:
+   ${certLine}
+4. **Google Secret Manager Targets (Zero Plaintext in Email/Git/Chat)**:
+   - OAuth Client Secret → Secret Manager secret: **\`${auth.oauth_client_secret_gsm_name || 'sap-oauth-client-secret'}\`**
+   - Startup \`$metadata\` Password → Secret Manager secret: **\`${auth.sap_metadata_password_gsm_secret || 'sap-metadata-password'}\`**`;
+    section5 = `- [ ] Confirmed SAP **Base URL** (\`https://<sap-icm-host>:<port>\`), **SAP Client** (\`3-digit\`), and **Cert CN / SAN** (\`SAP_VHOST\`)
+- [ ] Confirmed **OAuth 2.0 Client ID**, browser-reachable **Authorize URL**, **Token URL**, and exact **\`/nSOAUTH2\` scope IDs**
+- [ ] Exported **public X.509 certificate** (\`.pem\`/\`.crt\` from \`/nSTRUST\`, if internal CA)
+- [ ] Confirmed OAuth \`client_secret\` and \`$metadata\` user password are stored directly in **Google Secret Manager** *(never sent in email/chat)*`;
+  } else if (opt === 'btp_pp') {
+    section3 = `### Path 2 — SAP BTP Principal Propagation (\`XSUAA\` + Destination + Cloud Connector)
+1. **SAP BTP \`XSUAA\` (\`xs-security.json\`)**:
+   - Allowlist Redirect URI **\`${REDIRECT_URI}\`** (\`token-validity: 900\`) for Client ID **\`${auth.oauth_client_id || '<BTP_XSUAA_CLIENT_ID>'}\`**.
+   - Store XSUAA \`clientsecret\` in Google Secret Manager secret: **\`${auth.oauth_client_secret_gsm_name || 'sap-xsuaa-client-secret'}\`**.
+2. **SAP BTP Destination Service (\`${auth.btp_destination_name || 'S4HANA_PP'}\`)**:
+   - **Via SAP API Management / OPProxy (Recommended)**: Configure Destination with \`ProxyType = Internet\` + \`Authentication = OAuth2UserTokenExchange\` (or \`OAuth2SAMLBearerAssertion\`) pointing to your APIM host (\`${auth.sap_base_url || 'https://<apim-host>'}\`), where APIM routes via OPProxy + Cloud Connector \`PrincipalPropagation\` to S/4HANA.
+   - **Via Direct Cloud Connector**: Configure \`ProxyType = OnPremise\` with \`Authentication = PrincipalPropagation\` (for X.509 \`CERTRULE\`), or \`OAuth2SAMLBearerAssertion\` (if S/4HANA \`/nSAML2\` + \`/nSOAUTH2\` trusts BTP).
+   - Store Destination Service (\`lite\`) \`clientsecret\` (\`${auth.btp_dest_client_id || '<BTP_DEST_CLIENT_ID>'}\`) in Google Secret Manager secret: **\`${auth.btp_dest_client_secret_gsm_name || 'sap-btp-dest-secret'}\`**.
+3. **SAP Cloud Connector (\`SCC\`) & S/4HANA \`CERTRULE\`**:
+   - Expose strictly the OData paths in Section 1 on SCC (Location ID: \`${auth.scc_location_id || '<default>'}\`), verify **\`CERTRULE\`** maps short-lived X.509 certificates to named \`SU01\` accounts, and confirm test users' **\`/nSU01\` E-Mail** matches their BTP login e-mail.
+4. **OData \`$metadata\` Schema Warmup (OPProxy / API Management)**:
+   - If SAP API Management / OPProxy rejects Basic Auth on \`/$metadata\`, export schema-only \`$metadata\` XML (zero business data) and upload it in Setup Studio Step 4A (or provide a technical \`BTP_METADATA_DESTINATION_NAME\`).`;
+    section5 = `- [ ] Confirmed **SAP API Base URL** (API Management / Cloud Connector virtual host), **SAP Client**, & any short APIM proxy base paths
+- [ ] Confirmed **XSUAA Client ID**, **Authorize URL**, **Token URL**, and **BTP Destination Name** + **Destination Service Client ID / API URL**
+- [ ] Confirmed **\`CERTRULE\`** principal propagation + matching **\`/nSU01\` E-Mail** work for a test business user (\`sy-uname\`) via SCC
+- [ ] Confirmed XSUAA \`clientsecret\` and Destination \`clientsecret\` are stored directly in **Google Secret Manager** *(plus optional schema-only \`$metadata\` XML if OPProxy blocks Basic Auth)*`;
+  } else if (opt === 'sap_mcp_btp') {
+    section3 = `### Path 3 — Managed SAP MCP Gateway on SAP BTP
+1. **BTP Managed MCP Server**:
+   - Confirm StreamableHTTP MCP endpoint(s) are live & reachable over HTTPS: \`${auth.btp_mcp_server_urls || 'https://<btp-mcp-host>/mcp'}\`.
+2. **SAP BTP \`XSUAA\` / \`SAP Cloud Identity (IAS)\` Client**:
+   - Allowlist Redirect URI **\`${REDIRECT_URI}\`** for Client ID **\`${auth.oauth_client_id || '<BTP_OAUTH_CLIENT_ID>'}\`**.
+   - Store OAuth \`client_secret\` in Google Secret Manager secret: **\`${auth.oauth_client_secret_gsm_name || 'sap-btp-mcp-oauth-secret'}\`**.`;
+    section5 = `- [ ] Confirmed HTTPS StreamableHTTP **Managed SAP BTP MCP Server URL(s)**
+- [ ] Confirmed **XSUAA / IAS Client ID**, **Authorize URL**, and **Token URL** with Redirect URI allowlisted
+- [ ] Confirmed OAuth \`client_secret\` stored directly in **Google Secret Manager**`;
+  } else if (opt === 'basic_sbx') {
+    const certLine = auth.use_public_ca
+      ? '- Public Trusted CA selected (`use_public_ca = true`) — no custom `/nSTRUST` cert export required.'
+      : `- Export **SSL Server Standard** public X.509 cert as \`${auth.sap_ca_cert_file || 'sap_icm_cert.pem'}\` (share CN/SAN for \`SAP_VHOST\`: \`${auth.sap_vhost || '<CERT_CN>'}\`).`;
+    section3 = `### Path 5 — SAP Basic Auth (Sandbox / PoC Only — Non-Production)
+> **Security Notice**: Strictly for non-production **Sandbox (SBX) PoCs** before \`/nSOAUTH2\` or BTP is provisioned. Upgrade to Option 1–4 for per-user \`sy-uname\` / \`PFCG\` enforcement in Production.
+1. **\`/nSU01\` + \`/nPFCG\`**: Create read-only SBX user **\`${auth.sap_metadata_user || '<SAP_SBX_USER>'}\`** (\`ACTVT = 03\`) and confirm \`/nSICF\` OData paths are Active (no \`/nSOAUTH2\` needed).
+2. **\`/nSTRUST\`**: ${certLine}
+3. **Google Secret Manager**: Store SBX password strictly in **\`${auth.sap_metadata_password_gsm_secret || 'sap-sbx-basic-password'}\`**.`;
+    section5 = `- [ ] Confirmed SAP SBX **Base URL**, **SAP Client**, and **Cert CN** (\`SAP_VHOST\`)
+- [ ] Confirmed SBX technical **Username** (\`ACTVT = 03\` Display only) and exported \`/nSTRUST\` public \`.pem\` cert (if internal CA)
+- [ ] Confirmed SBX user password stored directly in **Google Secret Manager**`;
+  } else if (opt === 'app_integration_rfc') {
+    section3 = `### Path 6 — Google Cloud Application Integration (SAP ECC 6.0 RFC / BAPI Connector)
+> **Zero ABAP \`/nSEGW\` Required**: Invokes existing SAP ECC \`BAPI_*\` / RFC modules directly via Google Cloud Integration Connectors (\`sapjco3\` + SNC). See \`ECC_RFC_BAPI_HANDOFF.md\` for full setup & 3-path ECC matrix.
+1. **SAP Java Connector (\`sapjco3\`)**: Upload customer-licensed \`sapjco3.jar\` and Linux x86_64 \`libsapjco3.so\` from SAP Support Portal into your private GCS bucket.
+2. **SNC & Network**: Enable SAP SNC (\`snc/enable = 1\`) for QA/Prod encryption and bind to Integration Connectors SAP ERP Connection **\`${auth.connection_name || 'sap-ecc-rfc-conn'}\`** (location \`${auth.connection_location || gcp.region || 'us-central1'}\`).`;
+    section5 = `- [ ] Confirmed ECC **App/Message Server Host**, **System Number (\`SYSNR\`)**, **SAP Client**, and RFC port reachability
+- [ ] Uploaded licensed **\`sapjco3.jar\` + \`libsapjco3.so\`** to customer GCS bucket and shared SNC PSE details
+- [ ] Created dedicated \`S_RFC\` communication user (\`USTYP = C/B\`) allowlisted strictly to Section 1 BAPIs and stored password in **Secret Manager**`;
+  } else {
+    section3 = `### Path 4 — Federated SAP Joule (\`Open A2A\`)
+1. **SAP Joule A2A Agent Card**: Verify HTTPS Agent Card returns valid JSON: \`${auth.joule_agent_card_url || 'https://<joule-host>/.well-known/agent.json'}\`.
+2. **SAP Cloud Identity (\`IAS\`) / \`XSUAA\` Confidential Client**:
+   - Allowlist Redirect URI **\`${REDIRECT_URI}\`** for Client ID **\`${auth.oauth_client_id || '<IAS_CLIENT_ID>'}\`** (Subject Name Identifier = E-Mail).
+   - Store OAuth \`client_secret\` in Google Secret Manager secret: **\`${auth.oauth_client_secret_gsm_name || 'sap-joule-oauth-secret'}\`**.`;
+    section5 = `- [ ] Confirmed HTTPS **SAP Joule Agent Card URL** (\`/.well-known/agent.json\`)
+- [ ] Confirmed **IAS / XSUAA Client ID**, **Authorize URL**, and **Token URL** with Redirect URI allowlisted
+- [ ] Confirmed OAuth \`client_secret\` stored directly in **Google Secret Manager**`;
+  }
 
   return `# SAP Basis & Security Prerequisite Handoff Checklist
 
-**Business Use Case**: ${params.use_case.name}
-**Industry**: ${params.use_case.industry}
-**SAP Edition**: ${params.use_case.sap_edition} (Client \`${params.auth.sap_client || 'TBD'}\`)
-**Integration Option**: ${opt.label}
-**Autonomy Mode**: \`${params.autonomy.mode}\` ${
-    params.autonomy.mode === 'autonomous_crud' ? `(Auto threshold <= $${params.autonomy.autonomous_max_amount})` : ''
-  }
-**API Enablement Confirmed**: ${params.all_apis_enabled ? 'YES (Live Deployment Ready)' : 'PENDING (Offline Dry-Run Ready)'}
-**SAP TLS Trust**: ${certSummary}
+**Business Use Case**: ${uc.name || 'Custom SAP Use Case'}  
+**Industry / Domain**: ${uc.industry || 'Cross-Industry'}  
+**Target SAP System**: ${edition} (Client \`${auth.sap_client || 'TBD — Basis to confirm'}\`)  
+**Integration Architecture**: ${optObj.label}  
+**Autonomy & Access Mode**: ${actvtText}  
+**API Activation Status**: ${params.all_apis_enabled ? 'All selected APIs confirmed enabled in SAP (Live Deploy Ready)' : 'Pending Basis confirmation (Offline Dry-Run Ready)'}
+${stepPreHint}
+---
 
-## 1. Required SAP OData Services & Scopes
-| Slug | Technical OData Service | OData Path | OAuth Scope | Verbs | Status |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-${rows || '| *(Managed by SAP BTP / Joule)* | - | - | - | - | - |'}
+${section1}
 
-## 2. OAuth 2.0 Callback & Secret Manager Targets
-- **Allowed Redirect URI**: \`${REDIRECT_URI}\`
-- **OAuth Client ID**: \`${params.auth.oauth_client_id || '<TBD>'}\`
-- **OAuth Secret Manager Name**: \`${params.auth.oauth_client_secret_gsm_name || 'sap-oauth-client-secret'}\` *(never share plaintext)*
-- **Authorize URL**: \`${params.auth.oauth_authorize_url || '<TBD>'}\`
-- **Token URL**: \`${params.auth.oauth_token_url || '<TBD>'}\`
+---
 
-## 3. Functional & Customizing Notes
+${section2}
+
+---
+
+## 3. OAuth 2.0, Connectivity, TLS Trust & Secret Manager Wiring
+
+${section3}
+
+---
+
+## 4. Functional & Customizing Watchouts
 ${notes}
+
+---
+
+## 5. Non-Secret Outputs SAP Basis Must Return to the Cloud / AI Team
+${section5}
+
+---
+
+> **\\* Open-Source Community Accelerator Notice**: Generated by the open-source [Antigravity GE ↔ SAP Skills](https://github.com/srimanas-sap/ge-sap-skills) pack & MIT-licensed [\`oisee/odata_mcp_go\`](https://github.com/oisee/odata_mcp_go) — **not an official Google Cloud product or service**. Provided "AS IS" without warranty or Google Cloud SLA; verify all SAP Basis/PFCG roles, OAuth scopes, and SAP licensing prior to production use.
 `;
 }
 
@@ -586,7 +816,8 @@ function buildCloudPlatformHandoffPreview(params) {
   const opt = params.integration_option;
   const gcp = params.gcp;
   const auth = params.auth;
-  const fdPattern = opt === 'joule_a2a' ? 'joule_a2a' : gcp.frontdoor_pattern;
+  const fdPattern =
+    opt === 'joule_a2a' ? 'joule_a2a' : opt === 'app_integration_rfc' ? 'adk_agent_engine' : gcp.frontdoor_pattern;
   const proj = gcp.project_id || '<PROJECT_ID>';
   const region = gcp.region || 'us-central1';
   const geLoc = gcp.ge_location || 'global';
@@ -594,6 +825,8 @@ function buildCloudPlatformHandoffPreview(params) {
   const vpc = gcp.vpc_network || '<VPC_NETWORK>';
   const bucket = gcp.staging_bucket || `gs://${proj}-adk-staging`;
   const agentSa = gcp.agent_engine_sa || `agent-engine-sa@${proj}.iam.gserviceaccount.com`;
+  const noOAuth = opt === 'basic_sbx' || opt === 'app_integration_rfc';
+  const isByoMcp = opt === 'nobtp' || opt === 'btp_pp' || opt === 'basic_sbx';
 
   const btpHasBundledMeta = opt === 'btp_pp' && hasUploadedMetadataForSelection();
   const btpNeedsMetaSecret =
@@ -602,7 +835,7 @@ function buildCloudPlatformHandoffPreview(params) {
     !auth.btp_metadata_destination_name &&
     Boolean(auth.sap_metadata_password_gsm_secret || auth.sap_metadata_user);
   const secrets = [];
-  if (opt !== 'basic_sbx') {
+  if (!noOAuth) {
     secrets.push(['OAuth 2.0 Client Secret', auth.oauth_client_secret_gsm_name || 'sap-oauth-client-secret']);
   }
   if (opt === 'nobtp' || opt === 'basic_sbx' || btpNeedsMetaSecret) {
@@ -614,12 +847,39 @@ function buildCloudPlatformHandoffPreview(params) {
   if (opt === 'btp_pp') {
     secrets.push(['BTP Destination Client Secret', auth.btp_dest_client_secret_gsm_name || 'sap-btp-dest-secret']);
   }
-  const secretRows = secrets
-    .map(
-      ([label, name]) =>
-        `| \`${name}\` | ${label} | \`printf '%s' '<PASTE_REAL_SECRET>' \\| gcloud secrets create ${name} --data-file=- --project=${proj}\` |`
-    )
-    .join('\n');
+  if (isByoMcp && (params.autonomy.hitl_signing_secret_gsm_name || params.autonomy.mode !== 'read_only')) {
+    secrets.push([
+      'HITL Preflight HMAC Signing Secret (multi-instance Cloud Run safety)',
+      params.autonomy.hitl_signing_secret_gsm_name || 'sap-hitl-hmac-secret'
+    ]);
+  }
+  const secretRows =
+    secrets
+      .map(
+        ([label, name]) =>
+          `| \`${name}\` | ${label} | \`printf '%s' '<PASTE_REAL_SECRET>' \\| gcloud secrets create ${name} --data-file=- --project=${proj}\` |`
+      )
+      .join('\n') ||
+    '| *(Managed by Integration Connectors SAP ERP Connection)* | Technical RFC user password stored in Integration Connectors Secret Manager ref | See `ECC_RFC_BAPI_HANDOFF.md` |';
+
+  const connLine =
+    opt === 'nobtp'
+      ? `Cloud Run Direct VPC Egress on VPC \`${vpc}\` reaching \`${auth.sap_base_url || '<SAP_BASE_URL>'}\` (no public SAP OData exposure; \`--max-instances=${gcp.cloud_run_max_instances || 5}\`).`
+      : opt === 'basic_sbx'
+      ? `Private Cloud Run reaching SBX host \`${auth.sap_base_url || '<SAP_SBX_BASE_URL>'}\` (Secret Manager Basic Auth, 0% allUsers).`
+      : opt === 'btp_pp'
+      ? `Cloud Run -> SAP BTP Destination Service -> SAP Cloud Connector (no direct VPC peering to SAP required; \`--max-instances=${gcp.cloud_run_max_instances || 5}\`).`
+      : opt === 'app_integration_rfc'
+      ? `Skips Cloud Run BYO-MCP; ADK Agent Engine calls Integration Connectors SAP ERP Connection \`${auth.connection_name || 'sap-ecc-rfc-conn'}\` (\`${auth.connection_location || region}\`) using \`sapjco3\` + SNC (see \`ECC_RFC_BAPI_HANDOFF.md\`).`
+      : 'Managed SAP BTP / Joule HTTPS endpoint (no Cloud Run BYO-MCP deployment required).';
+
+  const enterpriseExtras = [
+    gcp.model_armor_template ? `Model Armor template \`${gcp.model_armor_template}\` (\`roles/modelarmor.user\`)` : '',
+    gcp.enterprise_gateway === 'apigee_mcp' ? 'Apigee MCP Proxy bundle (`apigee-proxy/` + `APIGEE_HANDOFF.md`)' : '',
+    'Terraform IaC module (`terraform/`)'
+  ]
+    .filter(Boolean)
+    .join(' · ');
 
   return `# Google Cloud Platform, Network & IAM Handoff Checklist
 
@@ -638,15 +898,10 @@ function buildCloudPlatformHandoffPreview(params) {
 | :--- | :--- | :--- |
 ${secretRows}
 
-## 2. Network & IAM Summary
-- **Connectivity**: ${
-    opt === 'nobtp'
-      ? `Cloud Run Direct VPC Egress on VPC \`${vpc}\` reaching \`${auth.sap_base_url || '<SAP_BASE_URL>'}\` (no public SAP OData exposure).`
-      : opt === 'btp_pp'
-      ? 'Cloud Run -> SAP BTP Destination Service -> SAP Cloud Connector (no direct VPC peering to SAP required).'
-      : 'Managed SAP BTP / Joule HTTPS endpoint (no Cloud Run BYO-MCP deployment required).'
-  }
-- **Auto-Provisioned Day-0 Resources (\`--stage bootstrap\`)**: Enables required APIs, creates dedicated least-privilege Cloud Run Runtime SA + \`${agentSa}\` (\`aiplatform.user\`, \`aiplatform.sessionUser\`, \`aiplatform.memoryUser\`, \`logging.logWriter\`, \`monitoring.metricWriter\`, \`cloudtrace.agent\`), and creates GCS staging bucket \`${bucket}\`.
+## 2. Network, IAM & Enterprise Artifacts Summary
+- **Connectivity**: ${connLine}
+- **Auto-Provisioned Day-0 Resources (\`--stage bootstrap\`)**: Enables required APIs, creates dedicated least-privilege Runtime SA + \`${agentSa}\` (\`aiplatform.user\`, \`aiplatform.sessionUser\`, \`aiplatform.memoryUser\`, \`logging.logWriter\`, \`monitoring.metricWriter\`, \`cloudtrace.agent\`${opt === 'app_integration_rfc' ? ', `connectors.invoker`, `integrations.integrationInvoker`' : ''}), and creates GCS staging bucket \`${bucket}\`.
+- **Enterprise Production Artifacts**: ${enterpriseExtras}.
 
 ## 3. Modular Team-by-Team Execution Commands
 \`\`\`bash

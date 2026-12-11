@@ -41,9 +41,9 @@ Also verify in **`/nSICF`** that `/sap/opu/odata/sap/<service>`, `/sap/bc/sec/oa
 2. **`/nSTRUST`**:
    - Export the **SSL Server Standard** public certificate as `sap_icm_cert.pem` (and share the certificate `CN` / SAN hostname if connecting via private IP).
 
-### If Using Path 2 — SAP BTP Principal Propagation (`XSUAA` + Cloud Connector)
+### If Using Path 2 — SAP BTP Principal Propagation (`XSUAA` + Destination + Cloud Connector)
 1. **SAP BTP `XSUAA` (`xs-security.json`)**: Allowlist Redirect URI `https://vertexaisearch.cloud.google.com/oauth-redirect` (`token-validity: 900`).
-2. **SAP BTP `Destination` + Cloud Connector (`SCC`)**: Configure On-Premise HTTP Destination with `Authentication = OAuth2SAMLBearerAssertion`, expose only the OData paths in Section 1 on `SCC`, and verify `CERTRULE` maps user certificates to `SU01` accounts.
+2. **SAP BTP `Destination` + Cloud Connector (`SCC`)**: Configure an HTTP Destination via SAP API Management/OPProxy (`ProxyType = Internet`, `Authentication = OAuth2UserTokenExchange`/`OAuth2SAMLBearerAssertion` -> SCC `PrincipalPropagation`) or directly on Cloud Connector (`ProxyType = OnPremise`, `Authentication = PrincipalPropagation` for `CERTRULE`, or `OAuth2SAMLBearerAssertion` with `/nSAML2` + `/nSOAUTH2`). Expose only the OData paths in Section 1 on `SCC`, verify `CERTRULE` maps user certificates to `SU01` accounts, and confirm each business user's `/nSU01` E-Mail matches their BTP login e-mail.
 
 ---
 

@@ -185,3 +185,81 @@ def test_reject_plaintext_secrets():
     bad_key = _base_params("nobtp", auth={"sap_vhost": "-----BEGIN PRIVATE KEY-----abc"})
     with pytest.raises(ValueError, match="Plaintext credential"):
         aip.reject_plaintext_secrets(bad_key)
+
+
+def test_basis_handoff_completeness_across_options():
+    # Option 1: Direct SAP NetWeaver OAuth 2.0 (hitl_crud with mixed write & display-only services)
+    p_nobtp = _base_params(
+        "nobtp",
+        autonomy={"mode": "hitl_crud", "autonomous_max_amount": 5000, "hitl_signing_secret_gsm_name": ""},
+        apis=[
+            {
+                "slug": "supplier_invoice",
+                "service_name": "API_SUPPLIERINVOICE_PROCESS_SRV",
+                "odata_path": "/sap/opu/odata/sap/API_SUPPLIERINVOICE_PROCESS_SRV/",
+                "oauth_scope": "ZAPI_SUPPLIERINVOICE_PROCESS_0001",
+                "pfcg_objects": "M_RECH_BUK, M_RECH_WRK",
+                "verbs": ["read", "create", "update"],
+                "selected": True,
+                "enabled_in_sap": True,
+            },
+            {
+                "slug": "fi_items",
+                "service_name": "API_OPLACCTGDOCITEMCUBE_SRV",
+                "odata_path": "/sap/opu/odata/sap/API_OPLACCTGDOCITEMCUBE_SRV/",
+                "oauth_scope": "ZAPI_OPLACCTGDOCITEMCUBE_SRV_0001",
+                "pfcg_objects": "F_BKPF_BUK, F_LFA1_BUK",
+                "verbs": ["read"],
+                "selected": True,
+                "enabled_in_sap": True,
+            },
+        ],
+    )
+    md_nobtp = aip.render_basis_handoff(p_nobtp)
+    for token in (
+        "/n/IWFND/MAINT_SERVICE",
+        "/nSICF",
+        "M_RECH_BUK",
+        "F_BKPF_BUK",
+        "`ACTVT 01/02/03`",
+        "`ACTVT 03`",
+        "/nPFCG",
+        "`S_SCOPE`",
+        "`S_SERVICE`",
+        "Minimal Startup `$metadata` Read User",
+        "/nSOAUTH2",
+        "Grant Type = Authorization Code + PKCE",
+        "Non-Secret Outputs SAP Basis Must Return",
+    ):
+        assert token in md_nobtp, f"Missing expected nobtp Basis token: {token}"
+
+    # Option 2: SAP BTP Principal Propagation (with APIM path override + SU01 email check)
+    p_btp = _base_params("btp_pp")
+    p_btp["apis"][0]["apim_path_override"] = "/MS_DEMOS_API_SALES_ORDER_SRV/"
+    md_btp = aip.render_basis_handoff(p_btp)
+    for token in (
+        "/MS_DEMOS_API_SALES_ORDER_SRV/",
+        "ProxyType = Internet",
+        "ProxyType = OnPremise",
+        "CERTRULE",
+        "E-Mail Address",
+        "sap-btp-dest-secret",
+    ):
+        assert token in md_btp, f"Missing expected btp_pp Basis token: {token}"
+
+    # Option 4: SAP Joule A2A omits OData activation table
+    md_joule = aip.render_basis_handoff(_base_params("joule_a2a"))
+    assert "SAP Joule Managed Capabilities" in md_joule
+    assert "ZAPI_SALES_ORDER_SRV_0001" not in md_joule
+
+    # Option 5: Basic Auth SBX marks OAuth scope N/A
+    md_sbx = aip.render_basis_handoff(_base_params("basic_sbx"))
+    assert "N/A — SBX Basic Auth" in md_sbx
+    assert "ZAPI_SALES_ORDER_SRV_0001" not in md_sbx
+
+    # Option 6: ECC RFC/BAPI lists SE37 & S_RFC
+    md_rfc = aip.render_basis_handoff(_base_params("app_integration_rfc"))
+    assert "BAPI_SALESORDER_GETLIST" in md_rfc
+    assert "S_RFC" in md_rfc
+    assert "sapjco3.jar" in md_rfc
+
