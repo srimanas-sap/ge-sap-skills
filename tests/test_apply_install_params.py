@@ -263,3 +263,51 @@ def test_basis_handoff_completeness_across_options():
     assert "S_RFC" in md_rfc
     assert "sapjco3.jar" in md_rfc
 
+
+def test_trial_balance_cfin_scaffold_and_hints(tmp_path: pathlib.Path):
+    target = tmp_path / "finance-trial-balance-cfin-sandbox"
+    params = _base_params(
+        "nobtp",
+        use_case={
+            "id": "finance_trial_balance_cfin",
+            "industry": "Finance & Record-to-Report (FI-GL / CFIN)",
+            "name": "Trial Balance Report & Multi-Ledger Close Triage",
+            "sap_edition": "SAP S/4HANA",
+            "ecc_equivalent": "Wrap BAPI_GL_GETGLACCPERIODBALANCES via /nSEGW.",
+            "customizing_notes": [
+                "Always pass P_FromPostingDate + P_ToPostingDate, filter by Ledger + CompanyCode, and specify $select on C_TRIALBALANCE_CDS."
+            ],
+        },
+        apis=[
+            {
+                "slug": "trial_balance",
+                "service_name": "C_TRIALBALANCE_CDS",
+                "odata_path": "/sap/opu/odata/sap/C_TRIALBALANCE_CDS/",
+                "oauth_scope": "ZC_TRIALBALANCE_CDS_0001",
+                "pfcg_objects": "F_BKPF_BUK, F_FAGL_LDR, K_PCA, S_RS_COMP",
+                "verbs": ["read"],
+                "selected": True,
+                "enabled_in_sap": True,
+            },
+            {
+                "slug": "journal_items",
+                "service_name": "API_JOURNALENTRYITEMBASIC_SRV",
+                "odata_path": "/sap/opu/odata/sap/API_JOURNALENTRYITEMBASIC_SRV/",
+                "oauth_scope": "ZAPI_JOURNALENTRYITEMBASIC_0001",
+                "pfcg_objects": "F_BKPF_BUK, F_FAGL_LDR",
+                "verbs": ["read"],
+                "selected": True,
+                "enabled_in_sap": True,
+            },
+        ],
+    )
+    aip.scaffold_from_params(params, target_dir=target, allow_outside_repo=True)
+    val = aip.validate_scaffold(target, params)
+    assert val["overall_pass"] is True, json.dumps(val, indent=2)
+    hints_text = (target / "hints.json").read_text(encoding="utf-8")
+    assert "P_FromPostingDate" in hints_text
+    basis_md = (target / "SAP_BASIS_HANDOFF.md").read_text(encoding="utf-8")
+    assert "C_TRIALBALANCE_CDS" in basis_md
+    assert "S_RS_COMP" in basis_md
+
+

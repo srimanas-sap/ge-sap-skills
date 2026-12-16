@@ -43,3 +43,15 @@ def test_discover_custom_z_service_hint_is_preserved():
     )
     service_names = {a["service_name"] for a in res["apis"]}
     assert "Z_WARRANTY_CLAIMS_SRV" in service_names
+
+
+def test_discover_s4hana_trial_balance_cfin_scenario():
+    res = aae.discover_apis_offline(
+        "Build a multi-ledger Trial Balance Report on SAP S/4HANA Central Finance (CFIN) with G/L account balances, profit center segments, and ACDOCA journal entry line-item flux drill-down.",
+        sap_edition="SAP S/4HANA",
+    )
+    service_names = {a["service_name"] for a in res["apis"]}
+    assert "C_TRIALBALANCE_CDS" in service_names
+    assert "API_JOURNALENTRYITEMBASIC_SRV" in service_names
+    assert any(s in service_names for s in ("API_GLACCOUNTINCHARTOFACCOUNTS_SRV", "API_PROFITCENTER_SRV", "API_COMPANYCODE_SRV"))
+

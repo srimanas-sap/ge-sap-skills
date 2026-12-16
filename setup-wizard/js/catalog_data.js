@@ -391,6 +391,73 @@ export const INDUSTRY_USE_CASES = [
     ]
   },
   {
+    id: 'finance_trial_balance_cfin',
+    industry: 'Finance & Record-to-Report (FI-GL / CFIN)',
+    name: 'Trial Balance Report & Multi-Ledger Close Triage',
+    icon: 'account_balance',
+    summary:
+      'Generate real-time Trial Balances (Opening, Debits, Credits, Ending) across ledgers, company codes, profit centers, and currencies on SAP S/4HANA / Central Finance (ACDOCA), with line-item flux drill-down.',
+    ecc_equivalent:
+      'Wrap BAPI_GL_GETGLACCPERIODBALANCES, BAPI_GL_GETGLACCBALANCE, BAPI_GL_ACC_GETDETAIL, and BAPI_COMPANYCODE_GETLIST via /nSEGW or Application Integration RFC.',
+    customizing_notes: [
+      "Always pass P_FromPostingDate + P_ToPostingDate, filter by Ledger (e.g. '0L') + CompanyCode, and specify an explicit $select list on C_TRIALBALANCE_CDS (StartingBalanceAmtInCoCodeCrcy, DebitAmountInCoCodeCrcy, CreditAmountInCoCodeCrcy, EndingBalanceAmtInCoCodeCrcy, and *InGlobalCrcy) to prevent HANA memory overflows.",
+      'Use API_JOURNALENTRYITEMBASIC_SRV (ACDOCA Ledger View) — not BSEG Entry View — for line-item drill-downs so parallel-ledger, FX valuation, and CFIN adjustments reconcile to the penny with C_TRIALBALANCE_CDS.',
+      'For C_TRIALBALANCE_CDS (Fiori F0996A / C_TRIALBALANCEQ0001), grant S_RS_COMP (ACTVT 03, 16), verify fiscal year balance carryforward (FAGLGVTR) is complete, and pad numeric GLAccount and ProfitCenter keys to 10 characters (ALPHA).'
+    ],
+    future_plugins: [
+      'Account reconciliation & close-task platforms (e.g. BlackLine)',
+      'SEC / statutory narrative & disclosure reporting (e.g. Workiva / GCS close memos)',
+      'Enterprise data lakehouse, planning & tax engines (Snowflake, Databricks, SAC, PaPM, OneSource)'
+    ],
+    apis: [
+      {
+        slug: 'trial_balance',
+        service_name: 'C_TRIALBALANCE_CDS',
+        odata_path: '/sap/opu/odata/sap/C_TRIALBALANCE_CDS/',
+        oauth_scope: 'ZC_TRIALBALANCE_CDS_0001',
+        pfcg_objects: 'F_BKPF_BUK, F_BKPF_GSB, F_FAGL_LDR, K_PCA, S_RS_COMP',
+        entities: 'C_TRIALBALANCE(P_FromPostingDate, P_ToPostingDate)/Results (HSL/KSL Balances, LogicalSystem)',
+        default_verbs: ['read']
+      },
+      {
+        slug: 'journal_items',
+        service_name: 'API_JOURNALENTRYITEMBASIC_SRV',
+        odata_path: '/sap/opu/odata/sap/API_JOURNALENTRYITEMBASIC_SRV/',
+        oauth_scope: 'ZAPI_JOURNALENTRYITEMBASIC_0001',
+        pfcg_objects: 'F_BKPF_BUK, F_BKPF_KOA, F_FAGL_LDR, K_PCA',
+        entities: 'A_JournalEntryItemBasic (ACDOCA Ledger View Drill-Down)',
+        default_verbs: ['read']
+      },
+      {
+        slug: 'gl_accounts',
+        service_name: 'API_GLACCOUNTINCHARTOFACCOUNTS_SRV',
+        odata_path: '/sap/opu/odata/sap/API_GLACCOUNTINCHARTOFACCOUNTS_SRV/',
+        oauth_scope: 'ZAPI_GLACCOUNTINCHARTOFAC_0001',
+        pfcg_objects: 'F_SKA1_BUK, F_SKA1_KTP',
+        entities: 'A_GLAccountInChartOfAccounts, A_GLAccountText, A_GLAccountInCompanyCode',
+        default_verbs: ['read']
+      },
+      {
+        slug: 'company_code',
+        service_name: 'API_COMPANYCODE_SRV',
+        odata_path: '/sap/opu/odata/sap/API_COMPANYCODE_SRV/',
+        oauth_scope: 'ZAPI_COMPANYCODE_SRV_0001',
+        pfcg_objects: 'F_BKPF_BUK',
+        entities: 'A_CompanyCode (Currency, ChartOfAccounts, FiscalYearVariant)',
+        default_verbs: ['read']
+      },
+      {
+        slug: 'profit_center',
+        service_name: 'API_PROFITCENTER_SRV',
+        odata_path: '/sap/opu/odata/sap/API_PROFITCENTER_SRV/',
+        oauth_scope: 'ZAPI_PROFITCENTER_SRV_0001',
+        pfcg_objects: 'K_PCA',
+        entities: 'A_ProfitCenter, A_ProfitCenterText (Segment, Operating Unit)',
+        default_verbs: ['read']
+      }
+    ]
+  },
+  {
     id: 'retail_otif_backorder',
     industry: 'Retail & Consumer Goods (CPG)',
     name: 'OTIF Backorder, ATP & Sales Allocation Triage',

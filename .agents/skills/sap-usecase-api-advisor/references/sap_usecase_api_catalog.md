@@ -66,6 +66,23 @@ This reference maps common industry and cross-enterprise SAP business scenarios 
   - `acctg_cube`: `API_OPLACCTGDOCITEMCUBE_SRV` (`A_OperationalAcctgDocItemCube` — `F_BKPF_BUK`)
   - `cost_center`: `API_COSTCENTER_SRV` (`A_CostCenter`, `A_CostCenterText` — `K_CSKS`)
 
+### 2D. Enterprise Trial Balance Report & Multi-Ledger Close Triage (`FI-GL` / Central Finance `CFIN`)
+- **Business Goal**: Generate real-time Trial Balances (Opening Balance, Period Debits/Credits, Ending Balance) across Ledgers (`0L` / `2L`), Company Codes, Profit Centers, Segments, and Currencies (`HSL` / `KSL`) directly from SAP S/4HANA / Central Finance (`ACDOCA`), flag material period-over-period flux or clearing/suspense anomalies, and drill into Universal Journal line items.
+- **Core SAP S/4HANA OData APIs**:
+  | MCP Slug | Technical Service Name | OData Path | Default OAuth Scope | Key Entity Sets & Keys | Primary `PFCG` Objects |
+  | :--- | :--- | :--- | :--- | :--- | :--- |
+  | `trial_balance` | `C_TRIALBALANCE_CDS` | `/sap/opu/odata/sap/C_TRIALBALANCE_CDS/` | `ZC_TRIALBALANCE_CDS_0001` | `C_TRIALBALANCE(P_FromPostingDate, P_ToPostingDate)/Results` (`Ledger`, `CompanyCode`, `GLAccount`, `ProfitCenter`, `Segment`, `StartingBalanceAmtInCoCodeCrcy`, `DebitAmountInCoCodeCrcy`, `CreditAmountInCoCodeCrcy`, `EndingBalanceAmtInCoCodeCrcy`, `*InGlobalCrcy`, `LogicalSystem`) | `F_BKPF_BUK`, `F_BKPF_GSB`, `F_FAGL_LDR`, `K_PCA`, `S_RS_COMP` |
+  | `journal_items` | `API_JOURNALENTRYITEMBASIC_SRV` | `/sap/opu/odata/sap/API_JOURNALENTRYITEMBASIC_SRV/` | `ZAPI_JOURNALENTRYITEMBASIC_0001` | `A_JournalEntryItemBasic` (`ACDOCA` Ledger View — `Ledger`, `CompanyCode`, `FiscalYear`, `FiscalPeriod`, `GLAccount`) | `F_BKPF_BUK`, `F_BKPF_KOA`, `F_FAGL_LDR`, `K_PCA` |
+  | `gl_accounts` | `API_GLACCOUNTINCHARTOFACCOUNTS_SRV` | `/sap/opu/odata/sap/API_GLACCOUNTINCHARTOFACCOUNTS_SRV/` | `ZAPI_GLACCOUNTINCHARTOFAC_0001` | `A_GLAccountInChartOfAccounts`, `A_GLAccountText`, `A_GLAccountInCompanyCode` (`ChartOfAccounts`, `GLAccount` 10-char `ALPHA`) | `F_SKA1_BUK`, `F_SKA1_KTP` |
+  | `company_code` | `API_COMPANYCODE_SRV` | `/sap/opu/odata/sap/API_COMPANYCODE_SRV/` | `ZAPI_COMPANYCODE_SRV_0001` | `A_CompanyCode` (`CompanyCode`, `Currency`, `ChartOfAccounts`, `FiscalYearVariant`) | `F_BKPF_BUK` |
+  | `profit_center` | `API_PROFITCENTER_SRV` | `/sap/opu/odata/sap/API_PROFITCENTER_SRV/` | `ZAPI_PROFITCENTER_SRV_0001` | `A_ProfitCenter`, `A_ProfitCenterText` (`ControllingArea`, `ProfitCenter` 10-char `ALPHA`, `Segment`) | `K_PCA` |
+- **SAP Functional / Customizing Watchouts**:
+  - **Always filter `C_TRIALBALANCE_CDS` with `P_FromPostingDate` + `P_ToPostingDate`, `Ledger`, `CompanyCode`, and an explicit `$select` list** — prevents HANA memory pressure (`DBSQL_SQL_INTERNAL_DB_ERROR`) on large `ACDOCA` Universal Journal tables.
+  - **Use `API_JOURNALENTRYITEMBASIC_SRV` (`ACDOCA` Ledger View)** — not `API_OPLACCTGDOCITEMCUBE_SRV` (`BSEG` Entry View) — so parallel-ledger postings, FX valuations, and CFIN adjustments reconcile cleanly to the Trial Balance.
+  - Grant `S_RS_COMP` (`ACTVT = 03, 16`) for analytical CDS query `C_TRIALBALANCEQ0001` (`F0996A`), verify balance carryforward (`FAGLGVTR`), and zero-pad numeric `GLAccount` & `ProfitCenter` to 10 chars (`ALPHA`).
+- **SAP ECC 6.0 Equivalent**: `/nSEGW` or Application Integration RFC wrapper over `BAPI_GL_GETGLACCPERIODBALANCES`, `BAPI_GL_GETGLACCBALANCE`, `BAPI_GL_ACC_GETDETAIL`, and `BAPI_COMPANYCODE_GETLIST`.
+- **Future-Release Modular Plug-In Seams**: Account reconciliation platforms (e.g., BlackLine), SEC/disclosure reporting suites (e.g., Workiva), planning/profitability/tax engines (SAP Analytics Cloud, PaPM, OneSource), and cloud data lakehouses (Snowflake, Databricks, BigQuery).
+
 ---
 
 ## 3. Retail, Wholesale & Consumer Goods (`CPG`)
