@@ -297,5 +297,105 @@ def test_healthz_active_worker_liveness_200_and_503(monkeypatch):
     _run(_exercise())
 
 
+def test_per_user_rate_limit_and_isolation(monkeypatch):
+    mrp._USER_RATE_BUCKETS.clear()
+    monkeypatch.setattr(mrp, "RATE_LIMIT_PER_USER_PER_MIN", 2)
+    assert mrp.check_user_rate_limit("principal_userA")[0] is True
+    assert mrp.check_user_rate_limit("principal_userA")[0] is True
+    allowed_a3, retry_a3 = mrp.check_user_rate_limit("principal_userA")
+    assert allowed_a3 is False and retry_a3 >= 1
+    # Different caller stays unaffected
+    assert mrp.check_user_rate_limit("principal_userB")[0] is True
+    mrp._USER_RATE_BUCKETS.clear()
+
+
+def test_circuit_breaker_opens_and_resets(monkeypatch):
+    mrp._CIRCUIT_STATE.clear()
+    monkeypatch.setattr(mrp, "CIRCUIT_BREAKER_FAIL_THRESHOLD", 3)
+    monkeypatch.setattr(mrp, "CIRCUIT_BREAKER_OPEN_S", 30.0)
+    assert mrp.check_circuit_breaker("trial_balance")[0] is True
+    mrp.record_circuit_result("trial_balance", failed=True)
+    mrp.record_circuit_result("trial_balance", failed=True)
+    assert mrp.check_circuit_breaker("trial_balance")[0] is True
+    mrp.record_circuit_result("trial_balance", failed=True)
+    open_ok, retry_s = mrp.check_circuit_breaker("trial_balance")
+    assert open_ok is False and retry_s >= 1
+    mrp.record_circuit_result("trial_balance", failed=False)
+    assert mrp.check_circuit_breaker("trial_balance")[0] is True
+    mrp._CIRCUIT_STATE.clear()
+
+
+def test_anti_scraping_filter_and_top_guard(monkeypatch):
+    monkeypatch.setattr(mrp, "MAX_ODATA_TOP", 50)
+    # Blocks unfiltered ACDOCA / C_TRIALBALANCE MCP query
+    err1 = mrp.check_anti_scraping_mcp("odata_query", {"action": "read", "target": "A_JournalEntryItemBasic"})
+    assert err1 is not None and "anti-scraping" in err1.lower()
+    # Allows filtered query within $top cap
+    assert mrp.check_anti_scraping_mcp(
+        "odata_query",
+        {"action": "read", "target": "A_JournalEntryItemBasic", "$filter": "Ledger eq '0L' and CompanyCode eq '1710'", "$top": 25},
+    ) is None
+    # Blocks excessive $top
+    err_top = mrp.check_anti_scraping_mcp("odata_query", {"action": "read", "target": "A_CompanyCode", "$top": 500})
+    assert err_top is not None and "MAX_ODATA_TOP" in err_top
+    # Egress defense-in-depth on parameterized C_TRIALBALANCE(...)/Results without $filter
+    err_cds = mrp.check_anti_scraping_egress(
+        "sap/opu/odata/sap/C_TRIALBALANCE_CDS/C_TRIALBALANCE(P_FromPostingDate=datetime'2026-01-01T00:00:00')/Results",
+        [],
+    )
+    assert err_cds is not None and "c_trialbalance" in err_cds.lower()
+    assert mrp.check_anti_scraping_egress(
+        "sap/opu/odata/sap/C_TRIALBALANCE_CDS/C_TRIALBALANCE(P_FromPostingDate=datetime'2026-01-01T00:00:00')/Results",
+        [("$filter", "Ledger eq '0L' and CompanyCode eq '1710'")],
+    ) is None
+
+
+def test_w3c_traceparent_and_correlation_id():
+    valid_tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+    tp, tid, cid = mrp._resolve_trace_context({"traceparent": valid_tp, "x-correlation-id": "apigee-req-123"})
+    assert tp == valid_tp
+    assert tid == "4bf92f3577b34da6a3ce929d0e0e4736"
+    assert cid == "apigee-req-123"
+    tp2, tid2, cid2 = mrp._resolve_trace_context({})
+    assert tp2.startswith("00-") and len(tid2) == 32 and cid2.startswith("sap-")
+
+
+def test_rfc8693_token_exchange_caches_and_isolates_users(monkeypatch):
+    mrp._TOKEN_EXCHANGE_CACHE.clear()
+    monkeypatch.setattr(mrp, "AUTH_MODE", "token_exchange")
+    monkeypatch.setattr(mrp, "TOKEN_EXCHANGE_CACHE_TTL_S", 120)
+    monkeypatch.setenv("TOKEN_EXCHANGE_URL", "https://tenant.accounts.ondemand.com/oauth2/token")
+    monkeypatch.setenv("TOKEN_EXCHANGE_CLIENT_ID", "ge-sap-agent-client")
+    monkeypatch.setenv("TOKEN_EXCHANGE_CLIENT_SECRET", "super-secret-ias")
+    monkeypatch.setenv("TOKEN_EXCHANGE_SCOPE", "ZAPI_TRIALBALANCE_0001")
+
+    calls = []
+
+    def _ias_handler(request: httpx.Request) -> httpx.Response:
+        body_txt = request.content.decode("utf-8")
+        calls.append(body_txt)
+        assert "urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange" in body_txt
+        tok_out = "exchanged-alice" if "alice" in body_txt else "exchanged-bob"
+        return httpx.Response(200, json={"access_token": tok_out, "token_type": "Bearer", "expires_in": 600})
+
+    async def _exercise():
+        mock_client = httpx.AsyncClient(transport=httpx.MockTransport(_ias_handler))
+        monkeypatch.setattr(mrp, "_get_pooled_client", lambda kind: mock_client)
+        try:
+            h1, _ = await mrp._resolve_sap_auth_header("Bearer user-jwt-alice-1234567890")
+            h2, _ = await mrp._resolve_sap_auth_header("Bearer user-jwt-alice-1234567890")
+            h3, _ = await mrp._resolve_sap_auth_header("Bearer user-jwt-bob-9876543210")
+            assert h1 == "Bearer exchanged-alice"
+            assert h2 == "Bearer exchanged-alice"
+            assert h3 == "Bearer exchanged-bob"
+            assert len(calls) == 2  # Alice cached, Bob exchanged separately
+        finally:
+            await mock_client.aclose()
+            mrp._TOKEN_EXCHANGE_CACHE.clear()
+
+    _run(_exercise())
+
+
 if __name__ == "__main__":
     unittest.main()
+

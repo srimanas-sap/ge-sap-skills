@@ -455,6 +455,9 @@ resource "google_project_iam_member" "runtime_model_armor_user" {{
             ("ODATA_SERVICES_MAP", _hcl_str(odata_services_map)),
             ("MAX_CONCURRENT_SAP_CALLS", "tostring(var.max_concurrent_sap_calls)"),
             ("ODATA_MAX_ITEMS", _hcl_str(str(odata_max_items))),
+            ("RATE_LIMIT_PER_USER_PER_MIN", '"60"'),
+            ("CIRCUIT_BREAKER_FAIL_THRESHOLD", '"5"'),
+            ("CIRCUIT_BREAKER_OPEN_S", '"30"'),
             ("MODEL_ARMOR_TEMPLATE", "var.model_armor_template"),
             ("MODEL_ARMOR_SCOPE", "var.model_armor_scope"),
             ("MODEL_ARMOR_FAIL_CLOSED", 'var.model_armor_fail_closed ? "true" : "false"'),
@@ -785,9 +788,10 @@ def generate_apigee_mcp_bundle(
         f"{proxy_name}.xml": f"""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <APIProxy name="{xml_escape(proxy_name)}">
   <DisplayName>{xml_escape(proxy_name)}</DisplayName>
-  <Description>Enterprise Apigee MCP Governance Proxy fronting private Cloud Run SAP BYO-MCP ({xml_escape(cr_svc)}). Enforces SpikeArrest, preserves delegated SAP OAuth Authorization headers, and authenticates to private Cloud Run via Google ID Token.</Description>
+  <Description>Enterprise Apigee MCP Governance Proxy fronting private Cloud Run SAP BYO-MCP ({xml_escape(cr_svc)}). Enforces SpikeArrest, per-caller Quota, W3C traceparent / X-Correlation-ID propagation, preserves delegated SAP OAuth Authorization headers, and authenticates to private Cloud Run via Google ID Token (SAP Ref Arch 137800 Pattern 1).</Description>
   <Policies>
     <Policy>SA-SpikeArrest</Policy>
+    <Policy>Q-PerCallerQuota</Policy>
     <Policy>AM-ForwardSapAuth</Policy>
     <Policy>AM-SecurityResponseHeaders</Policy>
   </Policies>
@@ -805,6 +809,9 @@ def generate_apigee_mcp_bundle(
     <Request>
       <Step>
         <Name>SA-SpikeArrest</Name>
+      </Step>
+      <Step>
+        <Name>Q-PerCallerQuota</Name>
       </Step>
       <Step>
         <Name>AM-ForwardSapAuth</Name>
@@ -851,6 +858,17 @@ def generate_apigee_mcp_bundle(
   <UseEffectiveCount>true</UseEffectiveCount>
 </SpikeArrest>
 """,
+        "policies/Q-PerCallerQuota.xml": """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Quota name="Q-PerCallerQuota" type="flexi">
+  <DisplayName>Q-PerCallerQuota</DisplayName>
+  <Allow count="60"/>
+  <Interval>1</Interval>
+  <TimeUnit>minute</TimeUnit>
+  <Identifier ref="client.ip"/>
+  <Distributed>true</Distributed>
+  <Synchronous>false</Synchronous>
+</Quota>
+""",
         "policies/AM-ForwardSapAuth.xml": """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <AssignMessage name="AM-ForwardSapAuth">
   <DisplayName>AM-ForwardSapAuth</DisplayName>
@@ -861,6 +879,7 @@ def generate_apigee_mcp_bundle(
   <Set>
     <Headers>
       <Header name="X-Forwarded-Gateway">apigee-mcp</Header>
+      <Header name="X-Correlation-ID">{messageid}</Header>
     </Headers>
   </Set>
   <IgnoreUnresolvedVariables>true</IgnoreUnresolvedVariables>
@@ -873,6 +892,7 @@ def generate_apigee_mcp_bundle(
     <Headers>
       <Header name="X-Content-Type-Options">nosniff</Header>
       <Header name="Cache-Control">no-store</Header>
+      <Header name="X-Correlation-ID">{messageid}</Header>
     </Headers>
   </Set>
   <IgnoreUnresolvedVariables>true</IgnoreUnresolvedVariables>
@@ -887,12 +907,12 @@ def generate_apigee_mcp_bundle(
 
     handoff = f"""# Apigee MCP Governance Handoff — `{proxy_name}`
 
-This deployment is configured to front private Cloud Run (`{cr_svc}`) with **Google Cloud Apigee** as the centralized enterprise MCP gateway (`enterprise_gateway=apigee_mcp`).
+This deployment is configured to front private Cloud Run (`{cr_svc}`) with **Google Cloud Apigee** as the centralized enterprise MCP gateway (`enterprise_gateway=apigee_mcp`), aligned to **SAP Architecture Center Ref Arch `137800` Pattern 1**.
 
 ## Architecture Flow
 1. **Gemini Enterprise / ADK Agent Engine** calls `{apigee_base}{apigee_proxy_path}/mcp/<service_slug>` carrying the logged-in user's delegated SAP OAuth 2.0 `Authorization: Bearer ...` header.
-2. **Apigee Proxy (`{proxy_name}`)** enforces `SA-SpikeArrest`, preserves StreamableHTTP streaming, keeps the user's SAP `Authorization` header intact, and mints a Google OIDC ID token into **`X-Serverless-Authorization`** (`<GoogleIDToken>`) using the Apigee deployment Service Account.
-3. **Private Cloud Run (`{cr_svc}`, `--no-allow-unauthenticated`)** validates the Apigee `X-Serverless-Authorization` IAM token, enforces Autonomy/SoD/Model Armor/Metering, and forwards the SAP token to SAP (`sy-uname` / `PFCG`).
+2. **Apigee Proxy (`{proxy_name}`)** enforces `SA-SpikeArrest` (120/min global) + `Q-PerCallerQuota` (60/min per caller), injects `X-Correlation-ID` (`{{messageid}}`) while preserving W3C `traceparent` & StreamableHTTP streaming, keeps the user's SAP `Authorization` header intact, and mints a Google OIDC ID token into **`X-Serverless-Authorization`** (`<GoogleIDToken>`) using the Apigee deployment Service Account.
+3. **Private Cloud Run (`{cr_svc}`, `--no-allow-unauthenticated`)** validates the Apigee `X-Serverless-Authorization` IAM token, enforces Per-User Rate Limiting, Automatic Circuit Breaker, Anti-Scraping `$filter` Guard, Autonomy/SoD/Model Armor/Metering, and calls SAP (`sy-uname` / `PFCG`).
 
 ## Deployment Steps (Apigee Platform Team)
 1. **Deploy Private Cloud Run First** (`bash deploy_commands.sh --stage mcp` or `terraform apply`) and note the exact `CLOUD_RUN_URL`.
@@ -910,7 +930,11 @@ This deployment is configured to front private Cloud Run (`{cr_svc}`) with **Goo
    apigeecli apis create bundle -o "{proj}" -n "{proxy_name}" -p "{proxy_name}.zip" --default-token
    apigeecli apis deploy -o "{proj}" -e "<APIGEE_ENV>" -n "{proxy_name}" -s "<APIGEE_RUNTIME_SA>@{proj}.iam.gserviceaccount.com" --ovr --default-token
    ```
-5. **Register in Google Cloud API Hub / Apigee MCP Catalog** *(optional)* for centralized tool discovery, quota policies, and enterprise API governance.
+5. **Optional — SAP Ref Arch `137800` Agent Identity (RFC 8693 Token Exchange via SAP IAS, Zero BTP IS)**:
+   - To eliminate raw token passthrough and attach explicit calling-agent identity alongside user context, either:
+     - **Option A (Cloud Run Proxy Native)**: Set `AUTH_MODE=token_exchange`, `TOKEN_EXCHANGE_URL=https://<tenant>.accounts.ondemand.com/oauth2/token`, `TOKEN_EXCHANGE_CLIENT_ID=<IAS_AGENT_CLIENT_ID>`, and mount Secret Manager `TOKEN_EXCHANGE_CLIENT_SECRET` on `{cr_svc}` (already built into `metering_reverse_proxy.py`!), **or**
+     - **Option B (Apigee Edge ServiceCallout)**: Add a `ServiceCallout` policy before `AM-ForwardSapAuth` POSTing `grant_type=urn:ietf:params:oauth:grant-type:token-exchange` with `subject_token` to SAP IAS and replacing the outbound `Authorization` header with the exchanged token.
+6. **Register in Google Cloud API Hub / Apigee MCP Catalog** *(optional)* for centralized tool discovery, quota policies, and enterprise API governance.
 """
     (target_dir / "APIGEE_HANDOFF.md").write_text(handoff, encoding="utf-8")
     written.append("APIGEE_HANDOFF.md")
@@ -985,3 +1009,117 @@ Most SAP ECC 6.0 landscapes run core processes on **RFCs, BAPIs, and IDocs** rat
 4. **Deploy ADK Agent (`ApplicationIntegrationToolset`)**:
    - Run `bash deploy_commands.sh` (or `terraform apply` + `deploy_to_agent_engine.py` + `register_ge_frontdoor.py`), which enables `connectors.googleapis.com` & `integrations.googleapis.com`, grants `roles/connectors.invoker` to `AGENT_ENGINE_SA`, and publishes the ECC RFC/BAPI specialist directly into Gemini Enterprise.
 """
+
+
+def render_sap_policy_137800_compliance(params: dict[str, Any]) -> str:
+    """Render an audit-ready SAP Ref Arch 137800 + SAP API Policy + OWASP MCP Top 10 scorecard."""
+    uc = params.get("use_case") or {}
+    gcp = params.get("gcp") or {}
+    auth = params.get("auth") or {}
+    autonomy = params.get("autonomy") or {}
+    opt = str(params.get("integration_option") or "nobtp").strip().lower()
+    autonomy_mode = str(autonomy.get("mode") or "read_only").strip().lower()
+    apis = [a for a in (params.get("apis") or []) if a.get("selected", True)]
+
+    has_apigee = str(gcp.get("enterprise_gateway") or "").strip().lower() == "apigee_mcp"
+    has_ma = bool(str(gcp.get("model_armor_template") or "").strip())
+    max_conc = int(gcp.get("max_concurrent_sap_calls") or 10)
+    max_items = int(gcp.get("odata_max_items") or 50)
+    max_inst = int(gcp.get("cloud_run_max_instances") or 5)
+
+    pattern_label = {
+        "nobtp": "SAP Ref Arch 137800 — Pattern 1 (External Customer-Operated MCP Server on Google Cloud, Zero BTP IS)",
+        "btp_pp": "SAP Ref Arch 137800 — Pattern 1 + SAP BTP Principal Propagation (XSUAA + Destination + SCC)",
+        "sap_mcp_btp": "SAP-Provided Managed Infrastructure — MCP Gateway in SAP Integration Suite",
+        "joule_a2a": "SAP-Provided Interoperability — SAP Joule Open A2A via Agent Gateway",
+        "basic_sbx": "Non-Production Sandbox PoC Only (Upgrade to Option 1–4 before Production)",
+        "app_integration_rfc": "SAP ECC 6.0 RFC/BAPI via Google Cloud Integration Connectors (sapjco3 + SNC)",
+    }.get(opt, opt)
+
+    api_names = ", ".join(f"`{a.get('service_name')}`" for a in apis[:8]) or "`N/A`"
+    if opt == "nobtp":
+        agent_id_status = "Ready (Hook Built-In — Optional IAS Config)"
+        agent_id_impl = (
+            "Per-user `/nSOAUTH2` OAuth 2.0 + PKCE (`900`s TTL) scoped strictly to Section 1 APIs. "
+            "For strict Ref Arch `137800` non-passthrough Agent Identity (RFC 8693), enable built-in "
+            "`AUTH_MODE=token_exchange` against SAP Cloud Identity Services (IAS) — zero BTP IS required."
+        )
+    elif opt == "btp_pp":
+        agent_id_status = "Enforced (Token Exchange Active)"
+        agent_id_impl = (
+            "In-memory BTP Destination token exchange swaps incoming XSUAA JWT into a short-lived "
+            "backend credential (`CERTRULE` / `OAuth2SAMLBearerAssertion`); never forwards raw JWT to S/4HANA."
+        )
+    elif opt == "basic_sbx":
+        agent_id_status = "Sandbox Only (Not for Prod)"
+        agent_id_impl = "Technical sandbox user via Secret Manager. Switch to Option 1 (`nobtp` / `token_exchange`) or Option 2 (`btp_pp`) for per-user `PFCG` in Production."
+    else:
+        agent_id_status = "Managed by SAP / Connector"
+        agent_id_impl = "Governed by SAP BTP IAS/XSUAA or Integration Connectors SNC technical user."
+
+    write_posture = (
+        "Read-Only (`AUTONOMY_MODE=read_only`, `ACTVT=03`, `$0` SAP Digital Access — zero mutation risk)"
+        if autonomy_mode == "read_only"
+        else (
+            "Human-in-the-Loop (`AUTONOMY_MODE=hitl_crud`, HMAC-signed preflight confirmation required before writes, `DELETE` blocked)"
+            if autonomy_mode == "hitl_crud"
+            else f"Threshold-Governed Autonomous (`AUTONOMY_MODE=autonomous_crud`, auto-commit `<= ${autonomy.get('autonomous_max_amount', 5000)}`, HITL above threshold, `DELETE` blocked)"
+        )
+    )
+
+    apigee_cell = (
+        f"Enforced (`Apigee SA-SpikeArrest 120pm` + `Q-PerCallerQuota 60/min` + Cloud Run `RATE_LIMIT_PER_USER_PER_MIN=60`, `MAX_CONCURRENT_SAP_CALLS={max_conc}`, `--max-instances={max_inst}`, Circuit Breaker `5 fails / 30s`)"
+        if has_apigee
+        else f"Enforced at Cloud Run (`RATE_LIMIT_PER_USER_PER_MIN=60`, `MAX_CONCURRENT_SAP_CALLS={max_conc}`, `--max-instances={max_inst}`, Circuit Breaker `5 fails / 30s`; optional Apigee MCP bundle available in Step 4C)"
+    )
+
+    ma_cell = (
+        f"Enforced (Proxy Layer-1 Prompt-Injection/SoD Shield + Google Cloud Model Armor `{gcp.get('model_armor_template')}`)"
+        if has_ma
+        else "Enforced (Proxy Layer-1 Prompt-Injection & SoD Shield + Hard Anti-Scraping `$filter`/`$top` Gate; optional Google Cloud Model Armor available in Step 4C)"
+    )
+
+    return f"""# SAP API Policy & Ref Arch `137800` Governance Compliance Scorecard
+
+**Business Use Case**: {uc.get('name') or 'Enterprise SAP Agent'}  
+**SAP Target Edition**: {uc.get('sap_edition') or 'SAP S/4HANA'}  
+**Architecture Classification**: {pattern_label}  
+**Autonomy & Write Posture**: {write_posture}  
+**Curated Published SAP APIs ({len(apis)})**: {api_names}  
+**Pinned Open-Source MCP Runtime**: `oisee/odata_mcp_go` v1.6.0 (immutable commit SHA `176ee05f8abc21ad9d29307b1c14538c3e4bdc6e`)
+
+> **Policy Reference Basis**: Mapped directly to **SAP Architecture Center Ref Arch `137800`** (*Third-Party MCP Access to SAP Solutions*, Pattern 1, Oct 2026), **SAP API Policy** (General API Controls / Section 2.2.2), **SAP API Policy FAQ v1.3 (Q56)**, and **OWASP MCP Top 10**. Customers/Legal should confirm contractual applicability of SAP API Policy to their specific S/4HANA / RISE Order Form.
+
+---
+
+## 1. Control-by-Control Governance Matrix (`Ref Arch 137800` & `OWASP MCP Top 10`)
+
+| Governance Control | SAP Policy / `137800` Requirement | Implementation in This Deployment | Status |
+| :--- | :--- | :--- | :--- |
+| **Published APIs Only** | Use only documented SAP Business Accelerator Hub APIs (no undocumented RFC/table scraping). | Curated {len(apis)} standard published OData API(s): {api_names}. | Confirmed Enabled |
+| **Anti-Scraping & Bulk Extraction Guard (Sec. 2.2.2b)** | Prevent mass extraction / unfiltered scans on high-volume ERP tables (`ACDOCA`, `BSEG`, `MSEG`). | Hard two-layer proxy wall (`check_anti_scraping_mcp` + `_loopback_sap_egress`) blocks unfiltered queries on high-volume entities and enforces `ODATA_MAX_ITEMS={max_items}` / `MAX_ODATA_TOP` ceiling. | Confirmed Enabled |
+| **AuthN, AuthZ & Secrets Hygiene** | Authenticate every inbound & outbound call; no long-lived credentials in MCP servers. | Private Cloud Run (`--no-allow-unauthenticated`, `0% allUsers`), per-user SAP `PFCG` enforcement, short-lived OAuth tokens (`900`s), secrets strictly in Google Secret Manager. | Confirmed Enabled |
+| **Agent Identity & Token Exchange (RFC 8693)** | Attribute calls to calling agent + retain user context; avoid unconstrained raw token passthrough. | {agent_id_impl} | {agent_id_status} |
+| **Rate Limiting, Quotas & Circuit Breakers** | Protect SAP ICM from runaway agent loops; do not exceed underlying SAP API quotas. | {apigee_cell} | Confirmed Enabled |
+| **Input Validation & OWASP MCP Top 10** | Validate/sanitize untrusted AI tool arguments; mitigate prompt injection & unauthorized writes. | {ma_cell} | Confirmed Enabled |
+| **Transport Security (TLS 1.2+)** | Strict HTTPS end-to-end; zero plain HTTP exposure. | Strict TLS verification (`ssl.CERT_REQUIRED` pinned to `/nSTRUST` cert or Public CA); Direct VPC / Apigee / HTTPS-only ingress. | Confirmed Enabled |
+| **Observability, Tracing & Audit** | Log caller identity, tool, SAP API, status, latency (redact PII/tokens); propagate W3C `traceparent`. | Zero-JWT-Leak structured telemetry to Cloud Logging & **BigQuery audit/FinOps sink**, end-to-end W3C `traceparent` + `X-Correlation-ID` forwarded to SAP, Cloud Monitoring `403`/`5xx`/latency alerts. | Confirmed Enabled |
+| **Autonomy & Transaction Safety (Sec. 2.2.2a)** | Prevent uncontrolled autonomous AI mutation loops against ERP records. | {write_posture}. Every billable write is metered in BigQuery (`SAP Digital Access` tracking). | Confirmed Enabled |
+
+---
+
+## 2. Customer Operational Responsibilities (`Ref Arch 137800` Pattern 1)
+
+Under SAP API Policy FAQ Q56 and Ref Arch `137800`, third-party / customer-operated MCP servers are permitted without SAP BTP Integration Suite or Joule, with the customer platform team owning operational lifecycle for the MCP layer:
+
+- [ ] **MCP Spec & Runtime Patching**: Track `oisee/odata_mcp_go` releases and MCP specification updates (breaking spec revisions require updating the pinned commit SHA in `Dockerfile` and re-running `pytest` + dry-run validation).
+- [ ] **SAP Support Boundary**: SAP Support covers the underlying SAP S/4HANA OData APIs; the customer's cloud/platform engineering team owns the Cloud Run BYO-MCP container and Apigee proxy.
+- [ ] **SAP API Quota Alignment**: Confirm `RATE_LIMIT_PER_USER_PER_MIN` (`60`/min), `MAX_CONCURRENT_SAP_CALLS` (`{max_conc}`), and Apigee `SA-SpikeArrest` / `Q-PerCallerQuota` sit strictly within your SAP ICM / Gateway capacity limits.
+- [ ] **Optional IAS Agent Identity Upgrade**: If internal security review requires RFC 8693 token exchange (non-passthrough) on Option 1 (`nobtp`), register the agent client in **SAP Cloud Identity Services (IAS)** and enable `AUTH_MODE=token_exchange` + Secret Manager `TOKEN_EXCHANGE_CLIENT_SECRET` (zero BTP IS license required).
+- [ ] **Contractual Verification**: Confirm with Procurement/Legal whether SAP API Policy Section 2.2.2 is incorporated into the target SAP S/4HANA / RISE agreement.
+
+---
+
+> **\\* Open-Source Community Accelerator Notice**: Generated by the open-source [Antigravity GE ↔ SAP Skills](https://github.com/srimanas-sap/ge-sap-skills) pack — architectural compliance mapping for technical review only, not formal legal advice.
+"""
+

@@ -38,6 +38,7 @@ from enterprise_generators import (  # noqa: E402
     generate_apigee_mcp_bundle,
     generate_terraform_module,
     render_ecc_rfc_bapi_handoff,
+    render_sap_policy_137800_compliance,
 )
 
 SECRET_VALUE_PATTERNS = [
@@ -1085,6 +1086,9 @@ def render_deploy_commands(
             f"ODATA_SERVICES_MAP={odata_map}",
             f"MAX_CONCURRENT_SAP_CALLS={gcp.get('max_concurrent_sap_calls', 10)}",
             f"ODATA_MAX_ITEMS={gcp.get('odata_max_items', 50)}",
+            "RATE_LIMIT_PER_USER_PER_MIN=60",
+            "CIRCUIT_BREAKER_FAIL_THRESHOLD=5",
+            "CIRCUIT_BREAKER_OPEN_S=30",
         ]
         sap_client_val = str(auth.get("sap_client") or "").strip()
         if sap_client_val or opt in ("nobtp", "basic_sbx"):
@@ -1441,10 +1445,14 @@ def scaffold_from_params(
     (target_dir / "install_params.json").write_text(json.dumps(params, indent=2) + "\n", encoding="utf-8")
     generated_files.append("install_params.json")
 
-    # 2. SAP_BASIS_HANDOFF.md + TROUBLESHOOTING.md
+    # 2. SAP_BASIS_HANDOFF.md + SAP_POLICY_137800_COMPLIANCE.md + TROUBLESHOOTING.md
     handoff_md = render_basis_handoff(params)
     (target_dir / "SAP_BASIS_HANDOFF.md").write_text(handoff_md, encoding="utf-8")
     generated_files.append("SAP_BASIS_HANDOFF.md")
+
+    compliance_md = render_sap_policy_137800_compliance(params)
+    (target_dir / "SAP_POLICY_137800_COMPLIANCE.md").write_text(compliance_md, encoding="utf-8")
+    generated_files.append("SAP_POLICY_137800_COMPLIANCE.md")
 
     troubleshooting_md = render_troubleshooting_guide(params, dir_name)
     (target_dir / "TROUBLESHOOTING.md").write_text(troubleshooting_md, encoding="utf-8")

@@ -157,20 +157,28 @@ def test_enterprise_hardening_apigee_model_armor_and_hitl(tmp_path: pathlib.Path
     assert "sap-hitl-hmac-secret" in deploy_sh
     assert 'SAP_MCP_SKIP_CLOUD_RUN_IAM="true"' in deploy_sh
 
-    # Apigee routing preserved in frontdoor_config.json & valid XML policies generated
+    # Apigee routing preserved in frontdoor_config.json & valid XML policies generated (incl. Q-PerCallerQuota)
     assert res["frontdoor_config"]["mcp_cloud_run_url"] == "https://api.enterprise.example.com/sap-mcp"
     assert (target / "APIGEE_HANDOFF.md").is_file()
+    assert (target / "SAP_POLICY_137800_COMPLIANCE.md").is_file()
+    assert (target / "apigee-proxy" / "apiproxy" / "policies" / "Q-PerCallerQuota.xml").is_file()
+    compliance_md = (target / "SAP_POLICY_137800_COMPLIANCE.md").read_text(encoding="utf-8")
+    assert "Ref Arch `137800`" in compliance_md
+    assert "RFC 8693" in compliance_md
+    assert "Q-PerCallerQuota" in compliance_md
     xml_files = list((target / "apigee-proxy").rglob("*.xml"))
-    assert len(xml_files) >= 6
+    assert len(xml_files) >= 7
     for xf in xml_files:
         ET.fromstring(xf.read_text(encoding="utf-8"))
 
-    # Terraform includes Model Armor IAM and Apigee invoker
+    # Terraform & deploy_commands.sh include Model Armor IAM, Apigee invoker, and 137800 resilience envs
     iam_tf = (target / "terraform" / "iam.tf").read_text(encoding="utf-8")
     cr_tf = (target / "terraform" / "cloudrun.tf").read_text(encoding="utf-8")
     assert "roles/modelarmor.user" in iam_tf
     assert "apigee_invoker" in cr_tf
     assert "HITL_SIGNING_SECRET" in cr_tf
+    assert "RATE_LIMIT_PER_USER_PER_MIN" in cr_tf
+    assert "CIRCUIT_BREAKER_FAIL_THRESHOLD" in deploy_sh
 
 
 def test_reject_plaintext_secrets():

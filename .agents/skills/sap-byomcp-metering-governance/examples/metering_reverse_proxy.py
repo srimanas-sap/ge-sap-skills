@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from contextlib import asynccontextmanager
 import hashlib
 import hmac
@@ -119,6 +119,29 @@ MODEL_ARMOR_SCOPE = os.environ.get("MODEL_ARMOR_SCOPE", "mutations").strip().low
 MODEL_ARMOR_FAIL_CLOSED = os.environ.get("MODEL_ARMOR_FAIL_CLOSED", "false").strip().lower() == "true"
 MODEL_ARMOR_TIMEOUT_S = float(os.environ.get("MODEL_ARMOR_TIMEOUT_S", "4.0"))
 _MODEL_ARMOR_TEMPLATE_RE = re.compile(r"^projects/[^/]+/locations/([^/]+)/templates/[^/]+$")
+
+# SAP Ref Arch 137800 Pattern 1 Controls: Per-user rate limit, circuit breaker, anti-scraping, RFC 8693 Token Exchange
+RATE_LIMIT_PER_USER_PER_MIN = max(0, int(os.environ.get("RATE_LIMIT_PER_USER_PER_MIN", "60")))
+CIRCUIT_BREAKER_FAIL_THRESHOLD = max(0, int(os.environ.get("CIRCUIT_BREAKER_FAIL_THRESHOLD", "5")))
+CIRCUIT_BREAKER_OPEN_S = max(5.0, float(os.environ.get("CIRCUIT_BREAKER_OPEN_S", "30.0")))
+MAX_ODATA_TOP = max(1, int(os.environ.get("MAX_ODATA_TOP", os.environ.get("ODATA_MAX_ITEMS", "100"))))
+_DEFAULT_FILTER_ENTITIES = (
+    "A_JournalEntryItemBasic,A_OperationalAcctgDocItemCube,C_TRIALBALANCE,"
+    "C_TRIALBALANCEQ0001,A_MaterialDocumentItem,A_MaterialDocumentHeader,"
+    "A_BillingDocumentItem,A_SalesOrderItem"
+)
+REQUIRE_FILTER_ENTITIES: set[str] = {
+    e.strip().lower()
+    for e in os.environ.get("REQUIRE_FILTER_ENTITIES", _DEFAULT_FILTER_ENTITIES).split(",")
+    if e.strip()
+}
+TOKEN_EXCHANGE_TIMEOUT_S = float(os.environ.get("TOKEN_EXCHANGE_TIMEOUT_S", "15.0"))
+TOKEN_EXCHANGE_CACHE_TTL_S = max(0, int(os.environ.get("TOKEN_EXCHANGE_CACHE_TTL_S", "120")))
+_TRACEPARENT_RE = re.compile(r"^[0-9a-f]{2}-([0-9a-f]{32})-[0-9a-f]{16}-[0-9a-f]{2}$")
+
+_USER_RATE_BUCKETS: dict[str, deque[float]] = {}
+_CIRCUIT_STATE: dict[str, dict[str, Any]] = {}
+_TOKEN_EXCHANGE_CACHE: OrderedDict[str, tuple[str, float]] = OrderedDict()
 
 LOOPBACK_ALLOWED_HOSTS = tuple(
     h.strip()
@@ -327,10 +350,262 @@ async def _get_btp_service_token(
         return access_token
 
 
+def _resolve_trace_context(headers: Any) -> tuple[str, str, str]:
+    """Return (traceparent, trace_id, correlation_id) honoring inbound W3C TraceContext or minting fresh IDs."""
+    raw_tp = str(headers.get("traceparent") or "").strip().lower()
+    m = _TRACEPARENT_RE.match(raw_tp)
+    if m and m.group(1) != "0" * 32:
+        traceparent = raw_tp
+        trace_id = m.group(1)
+    else:
+        trace_id = secrets.token_hex(16)
+        span_id = secrets.token_hex(8)
+        traceparent = f"00-{trace_id}-{span_id}-01"
+    raw_corr = str(headers.get("x-correlation-id") or "").strip()
+    corr_id = re.sub(r"[^A-Za-z0-9._:-]", "", raw_corr)[:64] or f"sap-{trace_id[:16]}"
+    return traceparent, trace_id, corr_id
+
+
+def check_user_rate_limit(caller_ref: str) -> tuple[bool, int]:
+    """Per-user sliding 60-second rate limiter (SAP Ref Arch 137800). Returns (allowed, retry_after_s)."""
+    if RATE_LIMIT_PER_USER_PER_MIN <= 0:
+        return True, 0
+    now = time.monotonic()
+    cutoff = now - 60.0
+    bucket = _USER_RATE_BUCKETS.get(caller_ref)
+    if bucket is None:
+        if len(_USER_RATE_BUCKETS) > 2000:
+            # Prune idle buckets to keep memory strictly bounded
+            stale = [k for k, dq in _USER_RATE_BUCKETS.items() if not dq or dq[-1] < cutoff]
+            for k in stale:
+                _USER_RATE_BUCKETS.pop(k, None)
+        bucket = deque()
+        _USER_RATE_BUCKETS[caller_ref] = bucket
+    while bucket and bucket[0] < cutoff:
+        bucket.popleft()
+    if len(bucket) >= RATE_LIMIT_PER_USER_PER_MIN:
+        retry_after = max(1, int(60.0 - (now - bucket[0])) + 1)
+        return False, retry_after
+    bucket.append(now)
+    return True, 0
+
+
+def check_circuit_breaker(slug: str) -> tuple[bool, int]:
+    """Return (allowed, retry_after_s) for per-service automatic circuit breaker."""
+    if CIRCUIT_BREAKER_FAIL_THRESHOLD <= 0:
+        return True, 0
+    entry = _CIRCUIT_STATE.get(slug)
+    if not entry:
+        return True, 0
+    open_until = float(entry.get("open_until", 0.0))
+    now = time.monotonic()
+    if open_until > now:
+        return False, max(1, int(open_until - now) + 1)
+    return True, 0
+
+
+def record_circuit_result(slug: str, *, failed: bool) -> None:
+    if CIRCUIT_BREAKER_FAIL_THRESHOLD <= 0:
+        return
+    if not failed:
+        _CIRCUIT_STATE.pop(slug, None)
+        return
+    entry = _CIRCUIT_STATE.setdefault(slug, {"failures": 0, "open_until": 0.0})
+    entry["failures"] = int(entry.get("failures", 0)) + 1
+    if entry["failures"] >= CIRCUIT_BREAKER_FAIL_THRESHOLD:
+        entry["open_until"] = time.monotonic() + CIRCUIT_BREAKER_OPEN_S
+        entry["failures"] = 0
+
+
+def check_anti_scraping_mcp(tool_name: str, tool_args: Any) -> str | None:
+    """Block unfiltered scans or excessive $top on protected high-volume SAP entities (SAP API Policy Sec. 2.2.2b)."""
+    if not isinstance(tool_args, dict):
+        return None
+    action = str(tool_args.get("action") or "").strip().lower()
+    t_lower = (tool_name or "").strip().lower()
+    is_list_or_query = (
+        action in ("", "read", "list", "query", "search", "get")
+        or any(k in t_lower for k in ("read", "list", "query", "search", "odata", "get"))
+    )
+    if not is_list_or_query:
+        return None
+
+    # Enforce hard $top ceiling
+    for top_key in ("$top", "top", "limit", "max_items"):
+        raw_top = tool_args.get(top_key)
+        if raw_top is not None and str(raw_top).strip() != "":
+            try:
+                if int(raw_top) > MAX_ODATA_TOP:
+                    return f"Requested {top_key}={raw_top} exceeds MAX_ODATA_TOP={MAX_ODATA_TOP} anti-scraping ceiling."
+            except (TypeError, ValueError):
+                pass
+
+    if not REQUIRE_FILTER_ENTITIES:
+        return None
+
+    # Detect target entity in universal tool args or explicit tool name
+    target_candidates = [
+        str(tool_args.get("target") or ""),
+        str(tool_args.get("entity") or ""),
+        str(tool_args.get("entity_set") or ""),
+        str(tool_args.get("path") or ""),
+        tool_name or "",
+    ]
+    matched_entity = ""
+    for cand in target_candidates:
+        cand_l = cand.lower()
+        for ent in REQUIRE_FILTER_ENTITIES:
+            if ent in cand_l:
+                matched_entity = ent
+                break
+        if matched_entity:
+            break
+    if not matched_entity:
+        return None
+
+    # Single-entity key lookups (e.g. key={...} or entity('1234')) are allowed; parameterized CDS (/Results) still requires $filter
+    has_key = bool(tool_args.get("key") or tool_args.get("keys") or tool_args.get("id"))
+    if has_key and "/results" not in " ".join(target_candidates).lower():
+        return None
+
+    params_obj = tool_args.get("parameters") if isinstance(tool_args.get("parameters"), dict) else {}
+    filter_val = (
+        tool_args.get("$filter")
+        or tool_args.get("filter")
+        or params_obj.get("$filter")
+        or params_obj.get("filter")
+        or ""
+    )
+    if not str(filter_val).strip():
+        return (
+            f"Unfiltered query on high-volume SAP entity '{matched_entity}' blocked by SAP API Policy anti-scraping guard. "
+            "Provide an explicit OData $filter (e.g., Ledger, CompanyCode, FiscalYear, or PostingDate)."
+        )
+    return None
+
+
+def check_anti_scraping_egress(clean_path: str, q_items: list[tuple[str, str]]) -> str | None:
+    """Defense-in-depth egress anti-scraping check on raw SAP OData GET URLs."""
+    q_map = {k.lower(): v for k, v in q_items}
+    raw_top = q_map.get("$top", "").strip()
+    if raw_top:
+        try:
+            if int(raw_top) > MAX_ODATA_TOP:
+                return f"OData $top={raw_top} exceeds MAX_ODATA_TOP={MAX_ODATA_TOP} anti-scraping ceiling."
+        except ValueError:
+            pass
+
+    if not REQUIRE_FILTER_ENTITIES:
+        return None
+
+    segments = [seg for seg in clean_path.split("/") if seg]
+    if not segments:
+        return None
+    tail = segments[-1].lower()
+    if tail in ("$metadata", "$count", "$batch"):
+        return None
+
+    # Handle both direct collection (/A_JournalEntryItemBasic) and parameterized CDS (/C_TRIALBALANCE(...)/Results)
+    check_seg = segments[-2].lower() if (tail == "results" and len(segments) >= 2) else tail
+    base_entity = check_seg.split("(", 1)[0]
+    if base_entity not in REQUIRE_FILTER_ENTITIES:
+        return None
+
+    # Single-key direct entity read without /Results (e.g. A_SalesOrder('100001')) is permitted
+    if "(" in tail and tail != "results":
+        return None
+
+    if not q_map.get("$filter", "").strip():
+        return (
+            f"Unfiltered OData GET on high-volume SAP entity '{base_entity}' blocked by anti-scraping guard. "
+            "Include an explicit $filter parameter."
+        )
+    return None
+
+
+async def _exchange_rfc8693_token(incoming_auth_hdr: str) -> tuple[str, dict[str, str]]:
+    """
+    RFC 8693 OAuth 2.0 Token Exchange (SAP Ref Arch 137800 Agent Identity pattern without BTP IS).
+    Exchanges incoming user Bearer token against SAP Cloud Identity Services (IAS) or enterprise STS
+    using the registered agent client credentials, returning a narrowly scoped downstream SAP token
+    carrying both calling-agent identity and user context. Held strictly in ephemeral memory.
+    """
+    subject_token = incoming_auth_hdr.split(" ", 1)[1].strip()
+    te_url = os.environ.get("TOKEN_EXCHANGE_URL", "").strip()
+    te_client_id = os.environ.get("TOKEN_EXCHANGE_CLIENT_ID", "").strip()
+    te_client_secret = os.environ.get("TOKEN_EXCHANGE_CLIENT_SECRET", "").strip()
+    if not (te_url and te_client_id and te_client_secret):
+        raise RuntimeError(
+            "AUTH_MODE=token_exchange requires TOKEN_EXCHANGE_URL, TOKEN_EXCHANGE_CLIENT_ID, "
+            "and TOKEN_EXCHANGE_CLIENT_SECRET (via Secret Manager)."
+        )
+
+    cache_key = hashlib.sha256(f"{te_client_id}:{subject_token}".encode("utf-8")).hexdigest()
+    now = time.monotonic()
+    if TOKEN_EXCHANGE_CACHE_TTL_S > 0:
+        hit = _TOKEN_EXCHANGE_CACHE.get(cache_key)
+        if hit:
+            if hit[1] > now:
+                _TOKEN_EXCHANGE_CACHE.move_to_end(cache_key)
+                return hit[0], {}
+            _TOKEN_EXCHANGE_CACHE.pop(cache_key, None)
+
+    form_data: dict[str, str] = {
+        "grant_type": "urn:ietf:params:oauth:grant-type:token-exchange",
+        "subject_token": subject_token,
+        "subject_token_type": os.environ.get(
+            "TOKEN_EXCHANGE_SUBJECT_TYPE",
+            "urn:ietf:params:oauth:token-type:access_token",
+        ).strip(),
+        "requested_token_type": os.environ.get(
+            "TOKEN_EXCHANGE_REQUESTED_TYPE",
+            "urn:ietf:params:oauth:token-type:access_token",
+        ).strip(),
+    }
+    if os.environ.get("TOKEN_EXCHANGE_RESOURCE", "").strip():
+        form_data["resource"] = os.environ["TOKEN_EXCHANGE_RESOURCE"].strip()
+    if os.environ.get("TOKEN_EXCHANGE_AUDIENCE", "").strip():
+        form_data["audience"] = os.environ["TOKEN_EXCHANGE_AUDIENCE"].strip()
+    if os.environ.get("TOKEN_EXCHANGE_SCOPE", "").strip():
+        form_data["scope"] = os.environ["TOKEN_EXCHANGE_SCOPE"].strip()
+
+    client = _get_pooled_client("external")
+    resp = await client.post(
+        te_url,
+        data=form_data,
+        auth=(te_client_id, te_client_secret),
+        headers={"Accept": "application/json"},
+        timeout=TOKEN_EXCHANGE_TIMEOUT_S,
+    )
+    resp.raise_for_status()
+    payload = resp.json()
+    access_token = str(payload.get("access_token") or "").strip()
+    if not access_token:
+        raise RuntimeError("RFC 8693 token exchange response missing access_token.")
+    tok_type = str(payload.get("token_type") or "Bearer").strip()
+    resolved = f"{tok_type} {access_token}"
+
+    if TOKEN_EXCHANGE_CACHE_TTL_S > 0:
+        ttl = TOKEN_EXCHANGE_CACHE_TTL_S
+        if payload.get("expires_in") is not None:
+            try:
+                ttl = min(ttl, max(5, int(payload["expires_in"]) - 30))
+            except (TypeError, ValueError):
+                pass
+        _TOKEN_EXCHANGE_CACHE[cache_key] = (resolved, time.monotonic() + ttl)
+        _TOKEN_EXCHANGE_CACHE.move_to_end(cache_key)
+        while len(_TOKEN_EXCHANGE_CACHE) > BTP_USER_CACHE_MAX:
+            _TOKEN_EXCHANGE_CACHE.popitem(last=False)
+
+    return resolved, {}
+
+
 async def _resolve_sap_auth_header(incoming_auth_hdr: str) -> tuple[str, dict[str, str]]:
     """
     Resolve outbound SAP Authorization header:
     - AUTH_MODE=nobtp: Pass incoming SAP SOAUTH2 Bearer header directly.
+    - AUTH_MODE=token_exchange: Perform RFC 8693 OAuth 2.0 Token Exchange against SAP IAS / STS
+      so SAP receives an agent-attributed, tool-scoped user token (Ref Arch 137800, no BTP IS).
     - AUTH_MODE=basic_sbx (SBX/PoC only): Attach Secret-Manager-backed SAP Basic Auth strictly
       in ephemeral memory (zero disk/log storage; still enforces Cloud Run IAM + autonomy gates).
     - AUTH_MODE=btp_pp: Exchange incoming user XSUAA Bearer JWT against SAP BTP Destination
@@ -344,6 +619,9 @@ async def _resolve_sap_auth_header(incoming_auth_hdr: str) -> tuple[str, dict[st
             raise RuntimeError("AUTH_MODE=basic_sbx requires SAP_BASIC_USER and SAP_BASIC_PASSWORD (via Secret Manager).")
         b64 = base64.b64encode(f"{sbx_user}:{sbx_pass}".encode("utf-8")).decode("ascii")
         return f"Basic {b64}", {}
+
+    if AUTH_MODE == "token_exchange":
+        return await _exchange_rfc8693_token(incoming_auth_hdr)
 
     if AUTH_MODE != "btp_pp":
         return incoming_auth_hdr, {}
@@ -755,6 +1033,7 @@ async def proxy_mcp(request: Request) -> Response:
         return JSONResponse({"error": "Valid OAuth 2.0 Authorization Bearer token required."}, status_code=401)
 
     caller_ref = _hash_caller(auth_hdr)
+    traceparent, trace_id, corr_id = _resolve_trace_context(request.headers)
     raw_body = await request.body()
     try:
         rpc_json = json.loads(raw_body.decode("utf-8")) if raw_body else {}
@@ -764,6 +1043,83 @@ async def proxy_mcp(request: Request) -> Response:
     mcp_method, tool_name, crud_verb, da_category, is_mutating = _classify_mcp_call(slug, rpc_json)
     policy_decision = "ALLOWED"
     tool_args = (rpc_json.get("params") or {}).get("arguments")
+
+    # Gate 0A: Per-user sliding-window rate limiter (SAP Ref Arch 137800)
+    if mcp_method == "tools/call":
+        rl_ok, rl_retry = check_user_rate_limit(caller_ref)
+        if not rl_ok:
+            _emit_structured_telemetry({
+                "caller_hash": caller_ref,
+                "trace_id": trace_id,
+                "correlation_id": corr_id,
+                "service_slug": slug,
+                "mcp_method": mcp_method,
+                "tool_name": tool_name,
+                "crud_verb": crud_verb,
+                "digital_access_category": "BLOCKED_RATE_LIMIT",
+                "billable_items": 0,
+                "status_code": 429,
+                "latency_ms": 0.1,
+                "response_bytes": 0,
+                "estimated_llm_tokens": 0,
+                "policy_decision": "BLOCKED_RATE_LIMIT",
+            })
+            return JSONResponse(
+                {"error": f"Per-user SAP MCP rate limit ({RATE_LIMIT_PER_USER_PER_MIN}/min) exceeded. Retry in {rl_retry}s."},
+                status_code=429,
+                headers={"Retry-After": str(rl_retry), "X-Correlation-ID": corr_id},
+            )
+
+        # Gate 0B: Automatic per-service circuit breaker protecting SAP ICM
+        cb_ok, cb_retry = check_circuit_breaker(slug)
+        if not cb_ok:
+            _emit_structured_telemetry({
+                "caller_hash": caller_ref,
+                "trace_id": trace_id,
+                "correlation_id": corr_id,
+                "service_slug": slug,
+                "mcp_method": mcp_method,
+                "tool_name": tool_name,
+                "crud_verb": crud_verb,
+                "digital_access_category": "BLOCKED_CIRCUIT_OPEN",
+                "billable_items": 0,
+                "status_code": 503,
+                "latency_ms": 0.1,
+                "response_bytes": 0,
+                "estimated_llm_tokens": 0,
+                "policy_decision": "BLOCKED_CIRCUIT_OPEN",
+            })
+            return JSONResponse(
+                {"error": f"Circuit breaker open for SAP service '/mcp/{slug}' due to upstream failures. Retry in {cb_retry}s."},
+                status_code=503,
+                headers={"Retry-After": str(cb_retry), "X-Correlation-ID": corr_id},
+            )
+
+        # Gate 0C: Anti-scraping hard $filter & $top guard (SAP API Policy Sec. 2.2.2b)
+        if not is_mutating:
+            scrape_err = check_anti_scraping_mcp(tool_name, tool_args)
+            if scrape_err:
+                _emit_structured_telemetry({
+                    "caller_hash": caller_ref,
+                    "trace_id": trace_id,
+                    "correlation_id": corr_id,
+                    "service_slug": slug,
+                    "mcp_method": mcp_method,
+                    "tool_name": tool_name,
+                    "crud_verb": crud_verb,
+                    "digital_access_category": "BLOCKED_READ",
+                    "billable_items": 0,
+                    "status_code": 403,
+                    "latency_ms": 0.1,
+                    "response_bytes": 0,
+                    "estimated_llm_tokens": 0,
+                    "policy_decision": "BLOCKED_UNFILTERED_SCAN",
+                })
+                return JSONResponse(
+                    {"error": scrape_err},
+                    status_code=403,
+                    headers={"X-Correlation-ID": corr_id},
+                )
 
     if is_mutating:
         # Gate 1: Global read_only mode
@@ -920,12 +1276,16 @@ async def proxy_mcp(request: Request) -> Response:
 
     sap_auth_hdr = auth_hdr
     extra_sap_headers: dict[str, str] = {}
-    if AUTH_MODE in ("btp_pp", "basic_sbx") and mcp_method == "tools/call":
+    if AUTH_MODE in ("btp_pp", "basic_sbx", "token_exchange") and mcp_method == "tools/call":
         try:
             sap_auth_hdr, extra_sap_headers = await _resolve_sap_auth_header(auth_hdr)
         except Exception as exc:
             logging.getLogger("uvicorn.error").error("SAP upstream auth resolution (%s) failed: %s", AUTH_MODE, redact(exc))
-            return JSONResponse({"error": "SAP upstream authentication resolution failed."}, status_code=401)
+            return JSONResponse(
+                {"error": "SAP upstream authentication resolution failed."},
+                status_code=401,
+                headers={"X-Correlation-ID": corr_id},
+            )
 
     # Force application/json on POST so upstream odata_mcp_go returns immediate JSON-RPC responses
     upstream_accept = (
@@ -937,6 +1297,8 @@ async def proxy_mcp(request: Request) -> Response:
         "Authorization": sap_auth_hdr,
         "Content-Type": request.headers.get("content-type", "application/json"),
         "Accept": upstream_accept,
+        "traceparent": traceparent,
+        "X-Correlation-ID": corr_id,
         **extra_sap_headers,
     }
     if request.headers.get("mcp-session-id"):
@@ -954,15 +1316,17 @@ async def proxy_mcp(request: Request) -> Response:
                 timeout=MCP_UPSTREAM_TIMEOUT_S,
             )
     except (httpx.TimeoutException, httpx.RequestError) as exc:
+        record_circuit_result(slug, failed=True)
         latency_ms = round((time.perf_counter() - t0) * 1000.0, 1)
         is_timeout = isinstance(exc, httpx.TimeoutException)
         err_status = 504 if is_timeout else 502
         err_decision = "SAP_UPSTREAM_TIMEOUT" if is_timeout else "SAP_UPSTREAM_UNREACHABLE"
         logging.getLogger("uvicorn.error").warning(
-            "Upstream MCP %s on /mcp/%s (%s): %s",
+            "Upstream MCP %s on /mcp/%s (%s, corr=%s): %s",
             err_decision,
             slug,
             crud_verb,
+            corr_id,
             redact(f"{type(exc).__name__}: {exc}"),
         )
         if is_timeout and is_mutating:
@@ -983,6 +1347,8 @@ async def proxy_mcp(request: Request) -> Response:
         err_bytes = json.dumps(synthesized).encode("utf-8")
         _emit_structured_telemetry({
             "caller_hash": caller_ref,
+            "trace_id": trace_id,
+            "correlation_id": corr_id,
             "service_slug": slug,
             "mcp_method": mcp_method,
             "tool_name": tool_name,
@@ -995,7 +1361,11 @@ async def proxy_mcp(request: Request) -> Response:
             "estimated_llm_tokens": round(len(err_bytes) / 4),
             "policy_decision": err_decision,
         })
-        return Response(content=err_bytes, status_code=200, headers={"content-type": "application/json"})
+        return Response(
+            content=err_bytes,
+            status_code=200,
+            headers={"content-type": "application/json", "X-Correlation-ID": corr_id},
+        )
 
     latency_ms = round((time.perf_counter() - t0) * 1000.0, 1)
     resp_content = resp.content
@@ -1015,11 +1385,14 @@ async def proxy_mcp(request: Request) -> Response:
         }
         resp_content = json.dumps(synthesized).encode("utf-8")
 
+    record_circuit_result(slug, failed=effective_status >= 500)
     resp_bytes = len(resp_content)
     billable = 1 if (da_category == "BILLABLE_DOCUMENT_CREATE" and effective_status < 400) else 0
 
     _emit_structured_telemetry({
         "caller_hash": caller_ref,
+        "trace_id": trace_id,
+        "correlation_id": corr_id,
         "service_slug": slug,
         "mcp_method": mcp_method,
         "tool_name": tool_name,
@@ -1033,7 +1406,10 @@ async def proxy_mcp(request: Request) -> Response:
         "policy_decision": policy_decision,
     })
 
-    out_headers = {"content-type": resp.headers.get("content-type", "application/json")}
+    out_headers = {
+        "content-type": resp.headers.get("content-type", "application/json"),
+        "X-Correlation-ID": corr_id,
+    }
     if resp.headers.get("mcp-session-id"):
         out_headers["mcp-session-id"] = resp.headers["mcp-session-id"]
     return Response(content=resp_content, status_code=resp.status_code, headers=out_headers)
@@ -1193,8 +1569,16 @@ async def _loopback_sap_egress(request: Request) -> Response:
         clean_path.endswith("/$metadata") or is_service_doc
     )
     q_items = parse_qsl(str(request.url.query), keep_blank_values=True)
+    if request.method.upper() == "GET" and not is_schema_introspection:
+        egress_scrape_err = check_anti_scraping_egress(clean_path, q_items)
+        if egress_scrape_err:
+            return JSONResponse({"error": egress_scrape_err}, status_code=403)
+
     req_body = await request.body() if request.method.upper() not in ("GET", "HEAD") else None
     extra_req_hdrs: dict[str, str] = {}
+    for trace_hdr in ("traceparent", "x-correlation-id", "sap-passport"):
+        if request.headers.get(trace_hdr):
+            extra_req_hdrs[trace_hdr] = request.headers[trace_hdr]
     if not READ_ONLY_MODE:
         for hdr in ("content-type", "if-match", "x-csrf-token", "x-requested-with", "cookie"):
             if request.headers.get(hdr):

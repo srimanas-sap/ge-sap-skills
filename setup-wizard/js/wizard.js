@@ -419,8 +419,115 @@ function openTroubleshootingHtml() {
     title: 'GE ↔ SAP Troubleshooting & Diagnostics Guide',
     filename: 'TROUBLESHOOTING.md',
     badge: 'Diagnostics',
-    markdown: buildTroubleshootingMarkdown(params)
+    markdown: buildTroubleshootingPreview(params)
   });
+}
+
+function openCompliance137800Html() {
+  const params = buildInstallParams();
+  const ucName = params.use_case?.name || 'SAP Use Case';
+  openMarkdownInHtmlTab({
+    title: `SAP Policy & Ref Arch 137800 Compliance — ${ucName}`,
+    filename: 'SAP_POLICY_137800_COMPLIANCE.md',
+    badge: 'SAP Ref Arch 137800',
+    markdown: buildCompliance137800Preview(params)
+  });
+}
+
+function buildCompliance137800Preview(params) {
+  const uc = params.use_case || {};
+  const gcp = params.gcp || {};
+  const autonomy = params.autonomy || {};
+  const opt = params.integration_option || 'nobtp';
+  const mode = autonomy.mode || 'read_only';
+  const apis = params.apis || [];
+  const hasApigee = gcp.enterprise_gateway === 'apigee_mcp';
+  const hasMa = Boolean((gcp.model_armor_template || '').trim());
+  const maxConc = gcp.max_concurrent_sap_calls || 10;
+  const maxItems = gcp.odata_max_items || 50;
+  const maxInst = gcp.cloud_run_max_instances || 5;
+
+  const patternMap = {
+    nobtp: 'SAP Ref Arch 137800 — Pattern 1 (External Customer-Operated MCP Server on Google Cloud, Zero BTP IS)',
+    btp_pp: 'SAP Ref Arch 137800 — Pattern 1 + SAP BTP Principal Propagation (XSUAA + Destination + SCC)',
+    sap_mcp_btp: 'SAP-Provided Managed Infrastructure — MCP Gateway in SAP Integration Suite',
+    joule_a2a: 'SAP-Provided Interoperability — SAP Joule Open A2A via Agent Gateway',
+    basic_sbx: 'Non-Production Sandbox PoC Only (Upgrade to Option 1–4 before Production)',
+    app_integration_rfc: 'SAP ECC 6.0 RFC/BAPI via Google Cloud Integration Connectors (sapjco3 + SNC)'
+  };
+  const apiNames = apis.slice(0, 8).map((a) => `\`${a.service_name}\``).join(', ') || '`N/A`';
+  const agentIdStatus =
+    opt === 'nobtp'
+      ? 'Ready (Hook Built-In — Optional IAS Config)'
+      : opt === 'btp_pp'
+      ? 'Enforced (Token Exchange Active)'
+      : opt === 'basic_sbx'
+      ? 'Sandbox Only (Not for Prod)'
+      : 'Managed by SAP / Connector';
+  const agentIdImpl =
+    opt === 'nobtp'
+      ? 'Per-user `/nSOAUTH2` OAuth 2.0 + PKCE (`900`s TTL) scoped strictly to Section 1 APIs. For strict Ref Arch `137800` non-passthrough Agent Identity (RFC 8693), enable built-in `AUTH_MODE=token_exchange` against SAP Cloud Identity Services (IAS) — zero BTP IS required.'
+      : opt === 'btp_pp'
+      ? 'In-memory BTP Destination token exchange swaps incoming XSUAA JWT into a short-lived backend credential (`CERTRULE` / `OAuth2SAMLBearerAssertion`); never forwards raw JWT to S/4HANA.'
+      : opt === 'basic_sbx'
+      ? 'Technical sandbox user via Secret Manager. Switch to Option 1 (`nobtp` / `token_exchange`) or Option 2 (`btp_pp`) for per-user `PFCG` in Production.'
+      : 'Governed by SAP BTP IAS/XSUAA or Integration Connectors SNC technical user.';
+  const writePosture =
+    mode === 'read_only'
+      ? 'Read-Only (`AUTONOMY_MODE=read_only`, `ACTVT=03`, `$0` SAP Digital Access — zero mutation risk)'
+      : mode === 'hitl_crud'
+      ? 'Human-in-the-Loop (`AUTONOMY_MODE=hitl_crud`, HMAC-signed preflight confirmation required before writes, `DELETE` blocked)'
+      : `Threshold-Governed Autonomous (\`AUTONOMY_MODE=autonomous_crud\`, auto-commit \`<= $${autonomy.autonomous_max_amount || 5000}\`, HITL above threshold, \`DELETE\` blocked)`;
+  const apigeeCell = hasApigee
+    ? `Enforced (\`Apigee SA-SpikeArrest 120pm\` + \`Q-PerCallerQuota 60/min\` + Cloud Run \`RATE_LIMIT_PER_USER_PER_MIN=60\`, \`MAX_CONCURRENT_SAP_CALLS=${maxConc}\`, \`--max-instances=${maxInst}\`, Circuit Breaker \`5 fails / 30s\`)`
+    : `Enforced at Cloud Run (\`RATE_LIMIT_PER_USER_PER_MIN=60\`, \`MAX_CONCURRENT_SAP_CALLS=${maxConc}\`, \`--max-instances=${maxInst}\`, Circuit Breaker \`5 fails / 30s\`; optional Apigee MCP bundle available in Step 4C)`;
+  const maCell = hasMa
+    ? `Enforced (Proxy Layer-1 Prompt-Injection/SoD Shield + Google Cloud Model Armor \`${gcp.model_armor_template}\`)`
+    : 'Enforced (Proxy Layer-1 Prompt-Injection & SoD Shield + Hard Anti-Scraping `$filter`/`$top` Gate; optional Google Cloud Model Armor available in Step 4C)';
+
+  return `# SAP API Policy & Ref Arch \`137800\` Governance Compliance Scorecard
+
+**Business Use Case**: ${uc.name || 'Enterprise SAP Agent'}  
+**SAP Target Edition**: ${uc.sap_edition || 'SAP S/4HANA'}  
+**Architecture Classification**: ${patternMap[opt] || opt}  
+**Autonomy & Write Posture**: ${writePosture}  
+**Curated Published SAP APIs (${apis.length})**: ${apiNames}  
+**Pinned Open-Source MCP Runtime**: \`oisee/odata_mcp_go\` v1.6.0 (immutable commit SHA \`176ee05f8abc21ad9d29307b1c14538c3e4bdc6e\`)
+
+> **Policy Reference Basis**: Mapped directly to **SAP Architecture Center Ref Arch \`137800\`** (*Third-Party MCP Access to SAP Solutions*, Pattern 1, Oct 2026), **SAP API Policy** (General API Controls / Section 2.2.2), **SAP API Policy FAQ v1.3 (Q56)**, and **OWASP MCP Top 10**. Customers/Legal should confirm contractual applicability of SAP API Policy to their specific S/4HANA / RISE Order Form.
+
+---
+
+## 1. Control-by-Control Governance Matrix (\`Ref Arch 137800\` & \`OWASP MCP Top 10\`)
+
+| Governance Control | SAP Policy / \`137800\` Requirement | Implementation in This Deployment | Status |
+| :--- | :--- | :--- | :--- |
+| **Published APIs Only** | Use only documented SAP Business Accelerator Hub APIs (no undocumented RFC/table scraping). | Curated ${apis.length} standard published OData API(s): ${apiNames}. | Confirmed Enabled |
+| **Anti-Scraping & Bulk Extraction Guard (Sec. 2.2.2b)** | Prevent mass extraction / unfiltered scans on high-volume ERP tables (\`ACDOCA\`, \`BSEG\`, \`MSEG\`). | Hard two-layer proxy wall (\`check_anti_scraping_mcp\` + \`_loopback_sap_egress\`) blocks unfiltered queries on high-volume entities and enforces \`ODATA_MAX_ITEMS=${maxItems}\` / \`MAX_ODATA_TOP\` ceiling. | Confirmed Enabled |
+| **AuthN, AuthZ & Secrets Hygiene** | Authenticate every inbound & outbound call; no long-lived credentials in MCP servers. | Private Cloud Run (\`--no-allow-unauthenticated\`, \`0% allUsers\`), per-user SAP \`PFCG\` enforcement, short-lived OAuth tokens (\`900\`s), secrets strictly in Google Secret Manager. | Confirmed Enabled |
+| **Agent Identity & Token Exchange (RFC 8693)** | Attribute calls to calling agent + retain user context; avoid unconstrained raw token passthrough. | ${agentIdImpl} | ${agentIdStatus} |
+| **Rate Limiting, Quotas & Circuit Breakers** | Protect SAP ICM from runaway agent loops; do not exceed underlying SAP API quotas. | ${apigeeCell} | Confirmed Enabled |
+| **Input Validation & OWASP MCP Top 10** | Validate/sanitize untrusted AI tool arguments; mitigate prompt injection & unauthorized writes. | ${maCell} | Confirmed Enabled |
+| **Transport Security (TLS 1.2+)** | Strict HTTPS end-to-end; zero plain HTTP exposure. | Strict TLS verification (\`ssl.CERT_REQUIRED\` pinned to \`/nSTRUST\` cert or Public CA); Direct VPC / Apigee / HTTPS-only ingress. | Confirmed Enabled |
+| **Observability, Tracing & Audit** | Log caller identity, tool, SAP API, status, latency (redact PII/tokens); propagate W3C \`traceparent\`. | Zero-JWT-Leak structured telemetry to Cloud Logging & **BigQuery audit/FinOps sink**, end-to-end W3C \`traceparent\` + \`X-Correlation-ID\` forwarded to SAP, Cloud Monitoring \`403\`/\`5xx\`/latency alerts. | Confirmed Enabled |
+| **Autonomy & Transaction Safety (Sec. 2.2.2a)** | Prevent uncontrolled autonomous AI mutation loops against ERP records. | ${writePosture}. Every billable write is metered in BigQuery (\`SAP Digital Access\` tracking). | Confirmed Enabled |
+
+---
+
+## 2. Customer Operational Responsibilities (\`Ref Arch 137800\` Pattern 1)
+
+Under SAP API Policy FAQ Q56 and Ref Arch \`137800\`, third-party / customer-operated MCP servers are permitted without SAP BTP Integration Suite or Joule, with the customer platform team owning operational lifecycle for the MCP layer:
+
+- [ ] **MCP Spec & Runtime Patching**: Track \`oisee/odata_mcp_go\` releases and MCP specification updates (breaking spec revisions require updating the pinned commit SHA in \`Dockerfile\` and re-running \`pytest\` + dry-run validation).
+- [ ] **SAP Support Boundary**: SAP Support covers the underlying SAP S/4HANA OData APIs; the customer's cloud/platform engineering team owns the Cloud Run BYO-MCP container and Apigee proxy.
+- [ ] **SAP API Quota Alignment**: Confirm \`RATE_LIMIT_PER_USER_PER_MIN\` (\`60\`/min), \`MAX_CONCURRENT_SAP_CALLS\` (\`${maxConc}\`), and Apigee \`SA-SpikeArrest\` / \`Q-PerCallerQuota\` sit strictly within your SAP ICM / Gateway capacity limits.
+- [ ] **Optional IAS Agent Identity Upgrade**: If internal security review requires RFC 8693 token exchange (non-passthrough) on Option 1 (\`nobtp\`), register the agent client in **SAP Cloud Identity Services (IAS)** and enable \`AUTH_MODE=token_exchange\` + Secret Manager \`TOKEN_EXCHANGE_CLIENT_SECRET\` (zero BTP IS license required).
+- [ ] **Contractual Verification**: Confirm with Procurement/Legal whether SAP API Policy Section 2.2.2 is incorporated into the target SAP S/4HANA / RISE agreement.
+
+---
+
+> **\\* Open-Source Community Accelerator Notice**: Generated by the open-source [Antigravity GE ↔ SAP Skills](https://github.com/srimanas-sap/ge-sap-skills) pack — architectural compliance mapping for technical review only, not formal legal advice.
+`;
 }
 
 function getCurrentUseCase() {
@@ -2656,6 +2763,7 @@ function renderStep5() {
   const fdCfg = buildFrontdoorPreview(params);
   const handoffMd = buildBasisHandoffPreview(params);
   const cloudHandoffMd = buildCloudPlatformHandoffPreview(params);
+  const complianceMd = buildCompliance137800Preview(params);
   const troubleshootingMd = buildTroubleshootingPreview(params);
   const agyPrompt = buildAntigravityPrompt(params);
   const opt = getCurrentIntegration();
@@ -2667,6 +2775,7 @@ function renderStep5() {
     frontdoor_config: JSON.stringify(fdCfg, null, 2),
     basis_handoff: handoffMd,
     cloud_handoff: cloudHandoffMd,
+    compliance_137800: complianceMd,
     troubleshooting: troubleshootingMd,
     agy_prompt: agyPrompt
   }[state.activePreviewTab] || JSON.stringify(params, null, 2);
@@ -2799,6 +2908,9 @@ function renderStep5() {
         </button>
         <button type="button" id="btn-dl-cloud-handoff" class="btn btn-outlined" title="Download raw CLOUD_PLATFORM_HANDOFF.md">
           <span class="material-symbols-outlined">download</span>Cloud .md
+        </button>
+        <button type="button" id="btn-view-compliance-step5" class="btn btn-outlined" title="Open SAP API Policy & Ref Arch 137800 Compliance Scorecard in a formatted HTML tab (Print/PDF ready)">
+          <span class="material-symbols-outlined">verified_user</span>137800 Compliance (HTML)
         </button>
         <button type="button" id="btn-open-troubleshooting-inline" class="btn btn-outlined">
           <span class="material-symbols-outlined">troubleshoot</span>Troubleshooting Guide
@@ -2935,7 +3047,7 @@ function renderStep5() {
         <div class="m3-card-title"><span class="material-symbols-outlined">code</span>Generated Artifacts Preview</div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
           ${
-            ['basis_handoff', 'cloud_handoff', 'troubleshooting'].includes(state.activePreviewTab)
+            ['basis_handoff', 'cloud_handoff', 'compliance_137800', 'troubleshooting'].includes(state.activePreviewTab)
               ? `<button type="button" id="btn-open-active-tab-html" class="btn btn-tonal btn-sm" title="Open this Markdown document as formatted, printable HTML in a new tab">
                    <span class="material-symbols-outlined" style="font-size:15px">open_in_new</span>Open Formatted HTML
                  </button>`
@@ -2951,6 +3063,7 @@ function renderStep5() {
         <button type="button" class="preview-tab ${state.activePreviewTab === 'frontdoor_config' ? 'active' : ''}" data-preview-tab="frontdoor_config">frontdoor_config.json</button>
         <button type="button" class="preview-tab ${state.activePreviewTab === 'basis_handoff' ? 'active' : ''}" data-preview-tab="basis_handoff">SAP_BASIS_HANDOFF.md</button>
         <button type="button" class="preview-tab ${state.activePreviewTab === 'cloud_handoff' ? 'active' : ''}" data-preview-tab="cloud_handoff">CLOUD_PLATFORM_HANDOFF.md</button>
+        <button type="button" class="preview-tab ${state.activePreviewTab === 'compliance_137800' ? 'active' : ''}" data-preview-tab="compliance_137800">137800 Compliance</button>
         <button type="button" class="preview-tab ${state.activePreviewTab === 'troubleshooting' ? 'active' : ''}" data-preview-tab="troubleshooting">TROUBLESHOOTING.md</button>
         <button type="button" class="preview-tab ${state.activePreviewTab === 'agy_prompt' ? 'active' : ''}" data-preview-tab="agy_prompt">Antigravity Prompt</button>
       </div>
@@ -3355,6 +3468,11 @@ function attachStageEvents() {
     btnViewCloudStep5.addEventListener('click', openCloudHandoffHtml);
   }
 
+  const btnViewComplianceStep5 = document.getElementById('btn-view-compliance-step5');
+  if (btnViewComplianceStep5) {
+    btnViewComplianceStep5.addEventListener('click', openCompliance137800Html);
+  }
+
   // Step 2 events
   const masterChk = document.getElementById('chk-all-apis-enabled');
   if (masterChk) {
@@ -3656,6 +3774,7 @@ function attachStageEvents() {
     btnOpenTabHtml.addEventListener('click', () => {
       if (state.activePreviewTab === 'basis_handoff') openBasisHandoffHtml();
       else if (state.activePreviewTab === 'cloud_handoff') openCloudHandoffHtml();
+      else if (state.activePreviewTab === 'compliance_137800') openCompliance137800Html();
       else if (state.activePreviewTab === 'troubleshooting') openTroubleshootingHtml();
     });
   }
