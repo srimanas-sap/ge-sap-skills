@@ -367,3 +367,42 @@ def test_trial_balance_cfin_scaffold_and_hints(tmp_path: pathlib.Path):
     assert "GoogleTokenGenerationFailure" in ts_md
 
 
+def test_cloud_monitoring_6tile_cockpit_and_bq_only_mode(tmp_path: pathlib.Path):
+    # 1. Verify 6-tile Cloud Monitoring dashboard template & 4 BigQuery BI views
+    dash_path = (
+        REPO_ROOT / ".agents" / "skills" / "sap-byomcp-metering-governance" / "resources" / "cloud_monitoring_dashboard.json"
+    )
+    dash = json.loads(dash_path.read_text(encoding="utf-8"))
+    widgets = dash["gridLayout"]["widgets"]
+    assert len(widgets) == 6
+    assert any("logsPanel" in w for w in widgets)
+    dash_raw = dash_path.read_text(encoding="utf-8")
+    for tok in ("sap_byomcp_governance_events", "service_slug", "policy_decision", "digital_access", "ALIGN_PERCENTILE_50"):
+        assert tok in dash_raw
+
+    bq_sql = (
+        REPO_ROOT / ".agents" / "skills" / "sap-byomcp-metering-governance" / "resources" / "bigquery_metering_schema.sql"
+    ).read_text(encoding="utf-8")
+    assert "v_sap_byomcp_bi_flat_telemetry" in bq_sql
+    assert "v_monthly_sap_digital_access_audit" in bq_sql
+
+    # 2. Verify BigQuery-Sink-Only mode (provision_monitoring_dashboard=False)
+    target = tmp_path / "bq-only-sandbox"
+    params = _base_params("nobtp", metering={"bq_dataset": "sap_finops", "provision_monitoring_dashboard": False})
+    aip.scaffold_from_params(params, target_dir=target, allow_outside_repo=True)
+
+    deploy_sh = (target / "deploy_commands.sh").read_text(encoding="utf-8")
+    assert 'PROVISION_MONITORING_DASHBOARD="false"' in deploy_sh
+
+    mon_tf = (target / "terraform" / "monitoring_bq.tf").read_text(encoding="utf-8")
+    assert "google_logging_metric" in mon_tf
+    assert "var.enable_cloud_monitoring_dashboard" in mon_tf
+    tfvars = (target / "terraform" / "terraform.tfvars.example").read_text(encoding="utf-8")
+    assert "enable_cloud_monitoring_dashboard = false" in tfvars
+
+    cloud_md = (target / "CLOUD_PLATFORM_HANDOFF.md").read_text(encoding="utf-8")
+    assert "v_sap_byomcp_bi_flat_telemetry" in cloud_md
+    assert "BigQuery Sink & BI Views Only" in cloud_md
+
+
+

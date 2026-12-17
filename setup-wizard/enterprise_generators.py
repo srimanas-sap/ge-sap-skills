@@ -250,6 +250,11 @@ provider "google" {
   type        = string
   default     = ""
 }""",
+            """variable "enable_cloud_monitoring_dashboard" {
+  description = "Set false to provision only the BigQuery sink & views (for customers connecting their own Looker, Power BI, Tableau, Datadog, or Splunk dashboard)."
+  type        = bool
+  default     = true
+}""",
         ])
     elif opt == "app_integration_rfc":
         var_blocks.extend([
@@ -293,9 +298,10 @@ provider "google" {
             f"model_armor_template        = {_hcl_str(model_armor_tpl)}",
             f"model_armor_scope           = {_hcl_str(model_armor_scope)}",
             f"model_armor_fail_closed     = {'true' if model_armor_fail_closed else 'false'}",
-            f"bq_dataset_id               = {_hcl_str(bq_dataset)}",
-            f"bq_location                 = {_hcl_str(bq_location)}",
-            'apigee_runtime_sa_email     = ""',
+            f"bq_dataset_id                     = {_hcl_str(bq_dataset)}",
+            f"bq_location                       = {_hcl_str(bq_location)}",
+            f"enable_cloud_monitoring_dashboard = {'true' if metering.get('provision_monitoring_dashboard', True) else 'false'}",
+            'apigee_runtime_sa_email           = ""',
         ])
     elif opt == "app_integration_rfc":
         tfvars_lines.extend([
@@ -624,7 +630,7 @@ resource "google_cloud_run_v2_service_iam_member" "frontdoor_invoker" {{
 {apigee_invoker_block}
 """
 
-        # 7. monitoring_bq.tf (BigQuery dataset, Log Sink, Digital Access view, Dashboard)
+        # 7. monitoring_bq.tf (BigQuery dataset + Log Sink always on for BI/SIEM; optional 6-tile Cloud Monitoring Cockpit)
         dashboard_json = json.dumps(
             {
                 "displayName": dashboard_title,
@@ -632,23 +638,27 @@ resource "google_cloud_run_v2_service_iam_member" "frontdoor_invoker" {{
                     "columns": 12,
                     "tiles": [
                         {
+                            "xPos": 0,
+                            "yPos": 0,
                             "width": 6,
                             "height": 4,
                             "widget": {
-                                "title": "Cloud Run SAP BYO-MCP Request Count by Status",
+                                "title": "SAP Tool Calls by OData Service (service_slug)",
                                 "xyChart": {
                                     "dataSets": [
                                         {
+                                            "plotType": "STACKED_BAR",
                                             "timeSeriesQuery": {
                                                 "timeSeriesFilter": {
-                                                    "filter": 'resource.type="cloud_run_revision" AND metric.type="run.googleapis.com/request_count"',
+                                                    "filter": 'metric.type="logging.googleapis.com/user/sap_byomcp_governance_events" resource.type="cloud_run_revision"',
                                                     "aggregation": {
-                                                        "alignmentPeriod": "60s",
-                                                        "perSeriesAligner": "ALIGN_RATE",
+                                                        "alignmentPeriod": "300s",
+                                                        "perSeriesAligner": "ALIGN_SUM",
+                                                        "crossSeriesReducer": "REDUCE_SUM",
+                                                        "groupByFields": ["metric.label.service_slug"],
                                                     },
                                                 }
                                             },
-                                            "plotType": "LINE",
                                         }
                                     ]
                                 },
@@ -656,13 +666,83 @@ resource "google_cloud_run_v2_service_iam_member" "frontdoor_invoker" {{
                         },
                         {
                             "xPos": 6,
+                            "yPos": 0,
                             "width": 6,
                             "height": 4,
                             "widget": {
-                                "title": "Cloud Run SAP BYO-MCP Request Latency (p95)",
+                                "title": "Governance & Security Decisions (Allowed vs. Blocked / Rate-Limited)",
                                 "xyChart": {
                                     "dataSets": [
                                         {
+                                            "plotType": "STACKED_BAR",
+                                            "timeSeriesQuery": {
+                                                "timeSeriesFilter": {
+                                                    "filter": 'metric.type="logging.googleapis.com/user/sap_byomcp_governance_events" resource.type="cloud_run_revision"',
+                                                    "aggregation": {
+                                                        "alignmentPeriod": "300s",
+                                                        "perSeriesAligner": "ALIGN_SUM",
+                                                        "crossSeriesReducer": "REDUCE_SUM",
+                                                        "groupByFields": ["metric.label.policy_decision"],
+                                                    },
+                                                }
+                                            },
+                                        }
+                                    ]
+                                },
+                            },
+                        },
+                        {
+                            "xPos": 0,
+                            "yPos": 4,
+                            "width": 6,
+                            "height": 4,
+                            "widget": {
+                                "title": "SAP Digital Access License Meter (FREE_READ vs. Billable Creates)",
+                                "xyChart": {
+                                    "dataSets": [
+                                        {
+                                            "plotType": "STACKED_BAR",
+                                            "timeSeriesQuery": {
+                                                "timeSeriesFilter": {
+                                                    "filter": 'metric.type="logging.googleapis.com/user/sap_byomcp_governance_events" resource.type="cloud_run_revision"',
+                                                    "aggregation": {
+                                                        "alignmentPeriod": "300s",
+                                                        "perSeriesAligner": "ALIGN_SUM",
+                                                        "crossSeriesReducer": "REDUCE_SUM",
+                                                        "groupByFields": ["metric.label.digital_access"],
+                                                    },
+                                                }
+                                            },
+                                        }
+                                    ]
+                                },
+                            },
+                        },
+                        {
+                            "xPos": 6,
+                            "yPos": 4,
+                            "width": 6,
+                            "height": 4,
+                            "widget": {
+                                "title": "SAP OData MCP Request Latency (p50 vs. p95)",
+                                "xyChart": {
+                                    "dataSets": [
+                                        {
+                                            "legendTemplate": "p50 latency",
+                                            "plotType": "LINE",
+                                            "timeSeriesQuery": {
+                                                "timeSeriesFilter": {
+                                                    "filter": 'resource.type="cloud_run_revision" AND metric.type="run.googleapis.com/request_latencies"',
+                                                    "aggregation": {
+                                                        "alignmentPeriod": "60s",
+                                                        "perSeriesAligner": "ALIGN_PERCENTILE_50",
+                                                    },
+                                                }
+                                            },
+                                        },
+                                        {
+                                            "legendTemplate": "p95 latency",
+                                            "plotType": "LINE",
                                             "timeSeriesQuery": {
                                                 "timeSeriesFilter": {
                                                     "filter": 'resource.type="cloud_run_revision" AND metric.type="run.googleapis.com/request_latencies"',
@@ -672,9 +752,47 @@ resource "google_cloud_run_v2_service_iam_member" "frontdoor_invoker" {{
                                                     },
                                                 }
                                             },
+                                        },
+                                    ]
+                                },
+                            },
+                        },
+                        {
+                            "xPos": 0,
+                            "yPos": 8,
+                            "width": 6,
+                            "height": 4,
+                            "widget": {
+                                "title": "MCP HTTP Status Classes (2xx vs. 401/403/5xx)",
+                                "xyChart": {
+                                    "dataSets": [
+                                        {
                                             "plotType": "LINE",
+                                            "timeSeriesQuery": {
+                                                "timeSeriesFilter": {
+                                                    "filter": 'resource.type="cloud_run_revision" AND metric.type="run.googleapis.com/request_count"',
+                                                    "aggregation": {
+                                                        "alignmentPeriod": "60s",
+                                                        "perSeriesAligner": "ALIGN_RATE",
+                                                        "crossSeriesReducer": "REDUCE_SUM",
+                                                        "groupByFields": ["metric.label.response_code_class"],
+                                                    },
+                                                }
+                                            },
                                         }
                                     ]
+                                },
+                            },
+                        },
+                        {
+                            "xPos": 6,
+                            "yPos": 8,
+                            "width": 6,
+                            "height": 4,
+                            "widget": {
+                                "title": "Live Zero-JWT-Leak SAP Governance Audit Feed",
+                                "logsPanel": {
+                                    "filter": 'resource.type="cloud_run_revision" AND jsonPayload.event_type="sap_byomcp_telemetry"'
                                 },
                             },
                         },
@@ -688,7 +806,7 @@ resource "google_cloud_run_v2_service_iam_member" "frontdoor_invoker" {{
   dataset_id = var.bq_dataset_id
   location   = var.bq_location
 
-  description = "SAP BYO-MCP Digital Access, PFCG Authorization & FinOps Governance Telemetry"
+  description = "SAP BYO-MCP Digital Access, PFCG Authorization & FinOps Governance Telemetry (connect Looker, Power BI, Tableau, or SIEM)"
 
   depends_on = [google_project_service.enabled_apis]
 }}
@@ -712,11 +830,59 @@ resource "google_bigquery_dataset_iam_member" "sink_writer" {{
   member     = google_logging_project_sink.sap_byomcp_telemetry.writer_identity
 }}
 
+resource "google_logging_metric" "sap_byomcp_governance_events" {{
+  count       = var.enable_cloud_monitoring_dashboard ? 1 : 0
+  project     = var.project_id
+  name        = "sap_byomcp_governance_events"
+  description = "SAP BYO-MCP governance telemetry by OData service_slug, policy_decision, SAP Digital Access category, and CRUD verb."
+  filter      = "resource.type=\\"cloud_run_revision\\" AND jsonPayload.event_type=\\"sap_byomcp_telemetry\\""
+
+  metric_descriptor {{
+    metric_kind = "DELTA"
+    value_type  = "INT64"
+    unit        = "1"
+
+    labels {{
+      key         = "service_slug"
+      value_type  = "STRING"
+      description = "SAP OData service slug"
+    }}
+    labels {{
+      key         = "policy_decision"
+      value_type  = "STRING"
+      description = "Governance policy decision"
+    }}
+    labels {{
+      key         = "digital_access"
+      value_type  = "STRING"
+      description = "SAP Digital Access billing category"
+    }}
+    labels {{
+      key         = "crud_verb"
+      value_type  = "STRING"
+      description = "CRUD verb"
+    }}
+  }}
+
+  label_extractors = {{
+    "service_slug"    = "EXTRACT(jsonPayload.service_slug)"
+    "policy_decision" = "EXTRACT(jsonPayload.policy_decision)"
+    "digital_access"  = "EXTRACT(jsonPayload.digital_access_category)"
+    "crud_verb"       = "EXTRACT(jsonPayload.crud_verb)"
+  }}
+
+  depends_on = [google_project_service.enabled_apis]
+}}
+
 resource "google_monitoring_dashboard" "sap_byomcp_cockpit" {{
+  count          = var.enable_cloud_monitoring_dashboard ? 1 : 0
   project        = var.project_id
   dashboard_json = {_hcl_str(dashboard_json)}
 
-  depends_on = [google_project_service.enabled_apis]
+  depends_on = [
+    google_project_service.enabled_apis,
+    google_logging_metric.sap_byomcp_governance_events,
+  ]
 }}
 """
 
@@ -1411,6 +1577,8 @@ gcloud logging read \\
   --project={proj} --limit=5
 ```
 *(Query B MUST return **0 entries**.)*
+
+> **Connect Any Existing Enterprise BI / SIEM Tool**: Point **Looker Studio**, **Looker**, **Power BI**, **Tableau**, **Datadog**, or **Splunk** directly to the flat BI view **`{proj}.{bq_ds}.v_sap_byomcp_bi_flat_telemetry`** (or summary views `v_monthly_sap_digital_access_audit`, `v_pfcg_authorization_denials`, `v_mcp_latency_and_token_finops`) — zero nested JSON parsing required.
 
 ---
 

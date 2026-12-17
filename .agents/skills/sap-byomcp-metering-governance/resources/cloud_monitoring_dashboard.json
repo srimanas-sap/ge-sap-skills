@@ -4,10 +4,107 @@
     "columns": "2",
     "widgets": [
       {
-        "title": "MCP Tool Invocations by HTTP Status (2xx vs 401/403 PFCG Blocks)",
+        "title": "SAP Tool Calls by OData Service (service_slug)",
         "xyChart": {
           "dataSets": [
             {
+              "plotType": "STACKED_BAR",
+              "timeSeriesQuery": {
+                "timeSeriesFilter": {
+                  "filter": "metric.type=\"logging.googleapis.com/user/sap_byomcp_governance_events\" resource.type=\"cloud_run_revision\"",
+                  "aggregation": {
+                    "alignmentPeriod": "300s",
+                    "perSeriesAligner": "ALIGN_SUM",
+                    "crossSeriesReducer": "REDUCE_SUM",
+                    "groupByFields": ["metric.label.service_slug"]
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      {
+        "title": "Governance & Security Decisions (Allowed vs. Blocked / Rate-Limited / Errors)",
+        "xyChart": {
+          "dataSets": [
+            {
+              "plotType": "STACKED_BAR",
+              "timeSeriesQuery": {
+                "timeSeriesFilter": {
+                  "filter": "metric.type=\"logging.googleapis.com/user/sap_byomcp_governance_events\" resource.type=\"cloud_run_revision\"",
+                  "aggregation": {
+                    "alignmentPeriod": "300s",
+                    "perSeriesAligner": "ALIGN_SUM",
+                    "crossSeriesReducer": "REDUCE_SUM",
+                    "groupByFields": ["metric.label.policy_decision"]
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      {
+        "title": "SAP Digital Access License Meter (FREE_READ vs. Billable Document Creates)",
+        "xyChart": {
+          "dataSets": [
+            {
+              "plotType": "STACKED_BAR",
+              "timeSeriesQuery": {
+                "timeSeriesFilter": {
+                  "filter": "metric.type=\"logging.googleapis.com/user/sap_byomcp_governance_events\" resource.type=\"cloud_run_revision\"",
+                  "aggregation": {
+                    "alignmentPeriod": "300s",
+                    "perSeriesAligner": "ALIGN_SUM",
+                    "crossSeriesReducer": "REDUCE_SUM",
+                    "groupByFields": ["metric.label.digital_access"]
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      {
+        "title": "SAP OData MCP Request Latency (p50 vs. p95)",
+        "xyChart": {
+          "dataSets": [
+            {
+              "legendTemplate": "p50 latency",
+              "plotType": "LINE",
+              "timeSeriesQuery": {
+                "timeSeriesFilter": {
+                  "filter": "metric.type=\"run.googleapis.com/request_latencies\" resource.type=\"cloud_run_revision\"",
+                  "aggregation": {
+                    "alignmentPeriod": "60s",
+                    "perSeriesAligner": "ALIGN_PERCENTILE_50"
+                  }
+                }
+              }
+            },
+            {
+              "legendTemplate": "p95 latency",
+              "plotType": "LINE",
+              "timeSeriesQuery": {
+                "timeSeriesFilter": {
+                  "filter": "metric.type=\"run.googleapis.com/request_latencies\" resource.type=\"cloud_run_revision\"",
+                  "aggregation": {
+                    "alignmentPeriod": "60s",
+                    "perSeriesAligner": "ALIGN_PERCENTILE_95"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      {
+        "title": "MCP Tool Invocations by HTTP Status (2xx vs. 401/403 PFCG & 5xx)",
+        "xyChart": {
+          "dataSets": [
+            {
+              "plotType": "LINE",
               "timeSeriesQuery": {
                 "timeSeriesFilter": {
                   "filter": "metric.type=\"run.googleapis.com/request_count\" resource.type=\"cloud_run_revision\"",
@@ -24,21 +121,9 @@
         }
       },
       {
-        "title": "SAP OData MCP Request Latency (p50 / p95)",
-        "xyChart": {
-          "dataSets": [
-            {
-              "timeSeriesQuery": {
-                "timeSeriesFilter": {
-                  "filter": "metric.type=\"run.googleapis.com/request_latencies\" resource.type=\"cloud_run_revision\"",
-                  "aggregation": {
-                    "alignmentPeriod": "60s",
-                    "perSeriesAligner": "ALIGN_PERCENTILE_95"
-                  }
-                }
-              }
-            }
-          ]
+        "title": "Live Zero-JWT-Leak SAP Governance Audit Feed (Use BQ Views for Looker / Power BI / Tableau)",
+        "logsPanel": {
+          "filter": "resource.type=\"cloud_run_revision\" AND jsonPayload.event_type=\"sap_byomcp_telemetry\""
         }
       }
     ]

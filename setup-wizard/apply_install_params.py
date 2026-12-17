@@ -582,6 +582,12 @@ def render_cloud_platform_handoff(
         iam_lines.append(
             f"- **Cloud Run Runtime SA (`{runtime_sa}`)**: Auto-created by `--stage bootstrap` with `roles/secretmanager.secretAccessor` scoped strictly to mounted secrets{ma_note} (zero `allUsers` exposure; `--max-instances={gcp.get('cloud_run_max_instances') or 5}`; `roles/run.invoker` granted strictly to `{agent_sa if fd_pattern == 'adk_agent_engine' else 'Discovery Engine Service Agent'}`{gw_note})."
         )
+        bq_ds = (params.get("metering") or {}).get("bq_dataset") or "sap_mcp_governance"
+        dash_enabled = bool((params.get("metering") or {}).get("provision_monitoring_dashboard", True))
+        iam_lines.append(
+            f"- **Telemetry & BI/SIEM Integration**: Cloud Logging sink streams structured Zero-JWT-Leak telemetry into BigQuery (`{proj}.{bq_ds}.v_sap_byomcp_bi_flat_telemetry` — connect Looker Studio, Looker, Power BI, Tableau, Datadog, or Splunk). "
+            + ("Built-in 6-tile Cloud Monitoring Cockpit is **enabled**." if dash_enabled else "Built-in Cloud Monitoring dashboard is **skipped** (`BigQuery Sink & BI Views Only` mode).")
+        )
     iam_lines.append("- **Enterprise IaC Export**: A `terraform/` module (`versions.tf`, `variables.tf`, `main.tf`, `iam.tf`, `cloudrun.tf`, `monitoring_bq.tf`, `outputs.tf`) is included alongside `deploy_commands.sh` for GitOps / Terraform Enterprise promotion.")
 
     return f"""# Google Cloud Platform, Network & IAM Handoff Checklist
@@ -1180,6 +1186,7 @@ def render_deploy_commands(
             f'  DATASET="{metering.get("bq_dataset") or "sap_mcp_governance"}" \\',
             f'  SINK_NAME="{metering.get("sink_name") or "sap-byomcp-telemetry-sink"}" \\',
             f'  CLOUD_RUN_SERVICE="{cr_svc}" \\',
+            f'  PROVISION_MONITORING_DASHBOARD="{"true" if metering.get("provision_monitoring_dashboard", True) else "false"}" \\',
             f'  DASHBOARD_DISPLAY_NAME="{metering.get("dashboard_display_name") or "SAP BYO-MCP Governance, Latency & Digital Access Cockpit"}" \\',
             '  bash ../.agents/skills/sap-byomcp-metering-governance/scripts/provision_customer_metering.sh',
             "",

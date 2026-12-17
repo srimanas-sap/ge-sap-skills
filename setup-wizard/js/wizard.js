@@ -150,7 +150,8 @@ function createInitialState() {
       bq_dataset: '',
       bq_location: '',
       sink_name: '',
-      dashboard_display_name: ''
+      dashboard_display_name: '',
+      provision_monitoring_dashboard: true
     },
     recordDraft: {
       status: 'live',
@@ -680,7 +681,8 @@ function buildInstallParams() {
       bq_location: state.metering.bq_location || 'US',
       sink_name: state.metering.sink_name || 'sap-byomcp-telemetry-sink',
       dashboard_display_name:
-        state.metering.dashboard_display_name || 'SAP BYO-MCP Governance, Latency & Digital Access Cockpit'
+        state.metering.dashboard_display_name || 'SAP BYO-MCP Governance, Latency & Digital Access Cockpit',
+      provision_monitoring_dashboard: state.metering.provision_monitoring_dashboard !== false
     }
   };
 }
@@ -2492,6 +2494,15 @@ function renderStep4() {
                           </div>`
                        : ''
                    }
+                   <div style="margin-top:10px;padding-top:10px;border-top:1px dashed var(--md-sys-color-outline-variant)">
+                     <label class="checkbox-banner ${state.metering.provision_monitoring_dashboard !== false ? 'checked' : ''}" style="padding:10px 12px">
+                       <input type="checkbox" data-bind-bool="metering.provision_monitoring_dashboard" ${state.metering.provision_monitoring_dashboard !== false ? 'checked' : ''}>
+                       <div style="font-size:12px">
+                         <strong>Provision Built-In 6-Tile Cloud Monitoring Cockpit (Recommended)</strong>
+                         <div class="field-hint">Auto-creates SAP service usage, policy blocks, Digital Access meter, latency &amp; live audit log tiles. Uncheck for <strong>BigQuery Sink &amp; BI Views Only</strong> (connect your existing Looker, Power BI, Tableau, Datadog, or Splunk dashboard to <code>v_sap_byomcp_bi_flat_telemetry</code>).</div>
+                       </div>
+                     </label>
+                   </div>
                  </div>
                </details>
              </div>`
