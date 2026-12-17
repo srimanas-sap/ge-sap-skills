@@ -419,6 +419,68 @@ def test_anti_scraping_json_string_params_and_mcp_soft_error(monkeypatch):
     assert resp_hard.headers.get("X-Policy-Decision") == "BLOCKED_UNFILTERED_SCAN"
 
 
+def test_marshaljson_dropped_error_surfaces_exact_sap_404_not_pfcg(monkeypatch):
+    monkeypatch.setattr(mrp, "UPSTREAM_ROUTES", {"journal_items": "http://127.0.0.1:3002/mcp"})
+    monkeypatch.setattr(mrp, "SAP_EGRESS_INTERNAL_BASE", "http://127.0.0.1:3000")
+
+    sap_404_body = json.dumps({
+        "error": {
+            "code": "005056A509B11EE1B9A8FEC11C21D78E",
+            "message": {"lang": "en", "value": "Resource not found for the segment 'DebitCreditCode'."},
+        }
+    }).encode("utf-8")
+    extracted = mrp._extract_sap_error_message(sap_404_body, "application/json")
+    assert extracted == "Resource not found for the segment 'DebitCreditCode'."
+
+    mrp._record_sap_egress_error(
+        "",
+        "sap/opu/odata/sap/API_JOURNALENTRYITEMBASIC_SRV/A_JournalEntryItemBasic",
+        404,
+        extracted,
+    )
+
+    def _mock_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/_internal_last_error":
+            return httpx.Response(200, json={"status": 404, "message": extracted})
+        # Simulate upstream odata_mcp_go MarshalJSON crash (HTTP 200 with empty body)
+        return httpx.Response(200, content=b"", headers={"content-type": "application/json"})
+
+    jwt = _make_jwt({"sub": "cfo@corp.com"})
+    rpc_body = {
+        "jsonrpc": "2.0",
+        "id": 77,
+        "method": "tools/call",
+        "params": {
+            "name": "OData_for_API_JOUR",
+            "arguments": {
+                "action": "read",
+                "target": "A_JournalEntryItemBasic",
+                "params": json.dumps({"$filter": "CompanyCode eq '1710' and Ledger eq '0L'", "$top": 15}),
+            },
+        },
+    }
+
+    async def _exercise():
+        mock_client = httpx.AsyncClient(transport=httpx.MockTransport(_mock_handler))
+        monkeypatch.setattr(mrp, "_get_pooled_client", lambda kind: mock_client)
+        try:
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=mrp.app), base_url="http://test") as c:
+                return await c.post("/mcp/journal_items", headers={"Authorization": f"Bearer {jwt}"}, json=rpc_body)
+        finally:
+            await mock_client.aclose()
+
+    resp = _run(_exercise())
+    assert resp.status_code == 200
+    payload = resp.json()
+    assert payload["id"] == 77
+    assert payload["result"]["isError"] is True
+    txt = payload["result"]["content"][0]["text"]
+    assert "HTTP 404" in txt
+    assert "NOT an SAP PFCG/OAuth authorization failure" in txt
+    assert "DebitCreditCode" in txt
+    assert "action='info'" in txt
+
+
 def test_w3c_traceparent_and_correlation_id():
     valid_tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
     tp, tid, cid = mrp._resolve_trace_context({"traceparent": valid_tp, "x-correlation-id": "apigee-req-123"})

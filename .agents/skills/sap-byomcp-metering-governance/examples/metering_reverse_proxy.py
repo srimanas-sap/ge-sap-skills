@@ -113,6 +113,10 @@ SAP_WARMUP_TIMEOUT_S = float(os.environ.get("SAP_WARMUP_TIMEOUT_S", "180.0"))
 WORKER_HEALTH_TIMEOUT_S = float(os.environ.get("WORKER_HEALTH_TIMEOUT_S", "1.5"))
 SKIP_WORKER_HEALTH_PROBE = os.environ.get("SKIP_WORKER_HEALTH_PROBE", "false").strip().lower() == "true"
 SAP_EGRESS_HEALTH_URL = os.environ.get("SAP_EGRESS_HEALTH_URL", "").strip()
+SAP_EGRESS_INTERNAL_BASE = os.environ.get(
+    "SAP_EGRESS_INTERNAL_BASE",
+    f"http://{os.environ.get('SAP_EGRESS_HOST', '127.0.0.1')}:{os.environ.get('SAP_EGRESS_PORT', '3000')}",
+).rstrip("/")
 
 MODEL_ARMOR_TEMPLATE = os.environ.get("MODEL_ARMOR_TEMPLATE", "").strip()
 MODEL_ARMOR_SCOPE = os.environ.get("MODEL_ARMOR_SCOPE", "mutations").strip().lower()
@@ -196,6 +200,68 @@ def _format_egress_error_preview(body: bytes, content_type: str, limit: int = 24
     return redact(collapsed[:limit])
 
 
+def _extract_sap_error_message(body: bytes, content_type: str, limit: int = 260) -> str:
+    """Extract a clean, redacted SAP OData v2/v4 error message for self-healing MCP error reporting."""
+    raw = body[:16384].decode("utf-8", errors="replace").strip()
+    if raw.startswith("{"):
+        try:
+            parsed = json.loads(raw)
+            err = parsed.get("error") if isinstance(parsed, dict) else None
+            if isinstance(err, dict):
+                msg = err.get("message")
+                if isinstance(msg, dict) and msg.get("value"):
+                    return redact(str(msg["value"]).strip()[:limit])
+                if isinstance(msg, str) and msg.strip():
+                    return redact(msg.strip()[:limit])
+        except Exception:
+            pass
+    m_xml = re.search(r"<(?:[a-zA-Z0-9_]+:)?message[^>]*>(.*?)</(?:[a-zA-Z0-9_]+:)?message>", raw, re.IGNORECASE | re.DOTALL)
+    if m_xml and m_xml.group(1).strip():
+        return redact(re.sub(r"\s+", " ", m_xml.group(1)).strip()[:limit])
+    return _format_egress_error_preview(body, content_type, limit=limit)
+
+
+# Short-lived loopback error cache (keyed by corr_id / service path segment / '__latest__')
+# Allows proxy_mcp (port 8080) to recover SAP's exact redacted HTTP 400/404/401/403 message
+# when upstream odata_mcp_go v1.6.0 drops the JSON-RPC frame on MarshalJSON.
+_RECENT_SAP_EGRESS_ERRORS: dict[str, tuple[float, int, str, str]] = {}
+_RECENT_EGRESS_ERR_TTL_S = 20.0
+
+
+def _record_sap_egress_error(corr_id: str, clean_path: str, status: int, message: str) -> None:
+    now = time.monotonic()
+    stale = [k for k, v in _RECENT_SAP_EGRESS_ERRORS.items() if now - v[0] > _RECENT_EGRESS_ERR_TTL_S]
+    for k in stale:
+        _RECENT_SAP_EGRESS_ERRORS.pop(k, None)
+    entry = (now, int(status), redact(message[:260]), clean_path[:160])
+    if corr_id:
+        _RECENT_SAP_EGRESS_ERRORS[f"corr:{corr_id}"] = entry
+    for seg in clean_path.lower().split("/"):
+        if seg and (seg.startswith(("api_", "c_", "z")) or seg.endswith(("_srv", "_cds"))):
+            _RECENT_SAP_EGRESS_ERRORS[f"svc:{seg}"] = entry
+    _RECENT_SAP_EGRESS_ERRORS["__latest__"] = entry
+
+
+async def _fetch_last_sap_egress_error(corr_id: str, slug: str) -> tuple[int, str]:
+    """Query loopback sap_egress_app for the exact redacted SAP HTTP status & OData error message."""
+    if not SAP_EGRESS_INTERNAL_BASE:
+        return 0, ""
+    try:
+        client = _get_pooled_client("upstream_mcp")
+        resp = await client.get(
+            f"{SAP_EGRESS_INTERNAL_BASE}/_internal_last_error",
+            params={"corr_id": corr_id or "", "slug": slug or ""},
+            timeout=1.5,
+        )
+        if resp.status_code == 200:
+            data = resp.json()
+            if isinstance(data, dict) and data.get("status"):
+                return int(data["status"]), str(data.get("message") or "")
+    except Exception:
+        pass
+    return 0, ""
+
+
 class ZeroLeakFilter(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
         record.msg = redact(record.getMessage())
@@ -273,6 +339,7 @@ def reset_runtime_caches() -> None:
     global _GCP_METADATA_TOKEN_CACHE
     _BTP_SVC_TOKEN_CACHE.clear()
     _BTP_USER_DEST_CACHE.clear()
+    _RECENT_SAP_EGRESS_ERRORS.clear()
     _GCP_METADATA_TOKEN_CACHE = ("", 0.0)
 
 
@@ -1438,16 +1505,39 @@ async def proxy_mcp(request: Request) -> Response:
     resp_content = resp.content
     effective_status = resp.status_code
 
-    # Reconstruct valid JSON-RPC error if upstream odata_mcp_go v1.0.0 drops >=400 error frame
+    # Reconstruct self-healing MCP error if upstream odata_mcp_go drops >=400 error frame (MarshalJSON bug)
     if resp.status_code == 200 and len(resp_content) == 0 and mcp_method == "tools/call":
-        effective_status = 502
-        policy_decision = "SAP_UPSTREAM_ERROR"
+        sap_status, sap_msg = await _fetch_last_sap_egress_error(corr_id, slug)
+        if sap_status in (400, 404, 422):
+            effective_status = sap_status
+            policy_decision = "SAP_ODATA_QUERY_ERROR"
+            err_text = (
+                f"SAP OData HTTP {sap_status} query/schema error (NOT an SAP PFCG/OAuth authorization failure): "
+                f"{sap_msg or 'Invalid OData entity, segment, or property name'}. "
+                "Inspect the entity's exact properties and keys using action='info', then retry with valid OData parameters."
+            )
+        elif sap_status in (401, 403):
+            effective_status = sap_status
+            policy_decision = "SAP_AUTH_DENIED"
+            err_text = (
+                f"SAP Gateway HTTP {sap_status} authorization error: "
+                f"{sap_msg or 'Access denied by SAP Gateway'}. "
+                "Verify SAP OAuth scope (S_SCOPE) and backend PFCG permissions."
+            )
+        else:
+            effective_status = sap_status or 502
+            policy_decision = "SAP_UPSTREAM_ERROR"
+            err_text = (
+                f"SAP Gateway HTTP {effective_status} upstream error: "
+                f"{sap_msg or 'SAP Gateway returned an empty or malformed OData error frame'}. "
+                "Inspect entity schema with action='info' or check Cloud Run [egress] logs."
+            )
         synthesized = {
             "jsonrpc": "2.0",
             "id": rpc_json.get("id", 0),
-            "error": {
-                "code": -32603,
-                "message": "SAP Gateway rejected the OData request (verify SAP OAuth scope & PFCG authorization).",
+            "result": {
+                "isError": True,
+                "content": [{"type": "text", "text": err_text}],
             },
         }
         resp_content = json.dumps(synthesized).encode("utf-8")
@@ -1684,6 +1774,13 @@ async def _loopback_sap_egress(request: Request) -> Response:
         preview = ""
         if status >= 400 or "json" not in ct.lower():
             preview = f" body={_format_egress_error_preview(body, ct)}"
+        if status >= 400:
+            _record_sap_egress_error(
+                (request.headers.get("x-correlation-id") or "").strip(),
+                clean_path,
+                status,
+                _extract_sap_error_message(body, ct),
+            )
         www_diag = ""
         if status == 401 and safe_headers.get("www-authenticate"):
             www_diag = f" www_auth={redact(safe_headers['www-authenticate'][:140])}"
@@ -1695,6 +1792,31 @@ async def _loopback_sap_egress(request: Request) -> Response:
     for cookie_hdr in set_cookies:
         out_resp.headers.append("set-cookie", cookie_hdr)
     return out_resp
+
+
+async def _internal_last_error(request: Request) -> Response:
+    """Loopback-only endpoint returning the most recent redacted SAP HTTP >=400 error."""
+    now = time.monotonic()
+    corr_id = (request.query_params.get("corr_id") or "").strip()
+    slug = (request.query_params.get("slug") or "").strip().lower()
+
+    candidate = None
+    if corr_id:
+        candidate = _RECENT_SAP_EGRESS_ERRORS.get(f"corr:{corr_id}")
+    if not candidate and slug:
+        # Match service key containing slug tokens (e.g. journal_items -> api_journalentryitembasic_srv)
+        tokens = [t for t in slug.split("_") if len(t) >= 4]
+        for k, v in _RECENT_SAP_EGRESS_ERRORS.items():
+            if k.startswith("svc:") and now - v[0] <= _RECENT_EGRESS_ERR_TTL_S:
+                if any(t in k for t in tokens):
+                    if not candidate or v[0] > candidate[0]:
+                        candidate = v
+    if not candidate:
+        candidate = _RECENT_SAP_EGRESS_ERRORS.get("__latest__")
+
+    if candidate and (now - candidate[0] <= _RECENT_EGRESS_ERR_TTL_S):
+        return JSONResponse({"status": candidate[1], "message": candidate[2], "path": candidate[3]})
+    return JSONResponse({"status": 0, "message": ""})
 
 
 @asynccontextmanager
@@ -1719,6 +1841,7 @@ sap_egress_app = Starlette(
     routes=[
         Route("/_internal_ready", endpoint=_internal_ready, methods=["GET"]),
         Route("/_internal_warmup", endpoint=_internal_warmup, methods=["GET"]),
+        Route("/_internal_last_error", endpoint=_internal_last_error, methods=["GET"]),
         Route("/{sap_path:path}", endpoint=_loopback_sap_egress, methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"]),
     ],
     lifespan=_lifespan,
