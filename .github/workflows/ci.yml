@@ -43,6 +43,7 @@ jobs:
       - name: Validate Setup Studio JS syntax (node --input-type=module --check)
         run: |
           node --input-type=module --check < setup-wizard/js/catalog_data.js
+          node --input-type=module --check < setup-wizard/js/doc_viewer.js
           node --input-type=module --check < setup-wizard/js/wizard.js
 
   terraform-validate:
@@ -61,7 +62,7 @@ jobs:
         with:
           terraform_version: "1.9.8"
 
-      - name: Scaffold & Validate Terraform Modules (nobtp+Apigee, btp_pp, app_integration_rfc)
+      - name: Scaffold & Validate Terraform Modules (nobtp+Apigee, btp_pp, basic_sbx)
         run: |
           python3 - <<'PY'
           import pathlib, sys
@@ -74,7 +75,7 @@ jobs:
               "apis": [{"slug": "sales_order", "service_name": "API_SALES_ORDER_SRV", "odata_path": "/sap/opu/odata/sap/API_SALES_ORDER_SRV/", "oauth_scope": "ZAPI_SALES_ORDER_SRV_0001", "verbs": ["read", "create"], "selected": True}],
               "all_apis_enabled": True,
               "autonomy": {"mode": "hitl_crud", "autonomous_max_amount": 5000},
-              "auth": {"sap_base_url": "https://s4h.corp.local:44300", "sap_client": "100", "use_public_ca": True, "connection_name": "sap-ecc-conn"},
+              "auth": {"sap_base_url": "https://s4h.corp.local:44300", "sap_client": "100", "use_public_ca": True},
               "gcp": {"project_id": "ci-demo-proj", "region": "us-central1", "gemini_enterprise_engine_id": "ge-ci", "cloud_run_service": "sap-ci-mcp", "vpc_network": "default"},
               "metering": {"bq_dataset": "sap_mcp_governance"},
           }
@@ -82,7 +83,7 @@ jobs:
           cases = [
               ("nobtp_apigee", {**base, "integration_option": "nobtp", "gcp": {**base["gcp"], "enterprise_gateway": "apigee_mcp", "apigee_base_url": "https://api.example.com", "model_armor_template": "projects/ci-demo-proj/locations/us-central1/templates/sap-guard"}}),
               ("btp_pp", {**base, "integration_option": "btp_pp", "autonomy": {"mode": "read_only"}}),
-              ("app_integration_rfc", {**base, "integration_option": "app_integration_rfc", "autonomy": {"mode": "read_only"}}),
+              ("basic_sbx", {**base, "integration_option": "basic_sbx", "autonomy": {"mode": "read_only"}}),
           ]
           for name, cfg in cases:
               out = pathlib.Path(f"/tmp/tf-ci-{name}")

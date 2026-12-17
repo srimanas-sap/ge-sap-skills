@@ -49,9 +49,9 @@ SECRET_VALUE_PATTERNS = [
     re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
 ]
 
-VALID_OPTIONS = ("nobtp", "btp_pp", "sap_mcp_btp", "joule_a2a", "basic_sbx", "app_integration_rfc")
+VALID_OPTIONS = ("nobtp", "btp_pp", "sap_mcp_btp", "joule_a2a", "basic_sbx")
 BYO_MCP_OPTIONS = ("nobtp", "btp_pp", "basic_sbx")
-NO_OAUTH_OPTIONS = ("basic_sbx", "app_integration_rfc")
+NO_OAUTH_OPTIONS = ("basic_sbx",)
 VALID_AUTONOMY = ("read_only", "hitl_crud", "autonomous_crud")
 WIZARD_CERTS_DIR = REPO_ROOT / ".wizard_certs"
 
@@ -567,12 +567,10 @@ def render_cloud_platform_handoff(
 
     iam_lines = [
         f"- **Gemini Enterprise App (`{engine_id}`)**: Create once in **Cloud Console → AI Applications → Apps** (location `{ge_loc}`) if not yet provisioned.",
-        "- **Org Policy (Pattern A only)**: If using Direct Custom MCP Connector, verify `discoveryengine.managed.disableCustomMcpServerConnector` is not enforced.",
     ]
     if fd_pattern == "adk_agent_engine":
-        extra_roles = " + `roles/connectors.invoker`, `roles/integrations.integrationInvoker`" if opt == "app_integration_rfc" else ""
         iam_lines.append(
-            f"- **Agent Engine Runtime SA (`{agent_sa}`)**: Auto-created by `--stage bootstrap` with least-privilege roles: `roles/aiplatform.user`, `roles/aiplatform.sessionUser`, `roles/aiplatform.memoryUser`, `roles/logging.logWriter`, `roles/monitoring.metricWriter`, `roles/cloudtrace.agent`{extra_roles}, plus `roles/storage.objectViewer` on `{staging_bucket}`."
+            f"- **Agent Engine Runtime SA (`{agent_sa}`)**: Auto-created by `--stage bootstrap` with least-privilege roles: `roles/aiplatform.user`, `roles/aiplatform.sessionUser`, `roles/aiplatform.memoryUser`, `roles/logging.logWriter`, `roles/monitoring.metricWriter`, `roles/cloudtrace.agent`, plus `roles/storage.objectViewer` on `{staging_bucket}`."
         )
     if opt in BYO_MCP_OPTIONS:
         ma_note = f" + `roles/modelarmor.user` for Model Armor template `{gcp.get('model_armor_template')}`" if gcp.get("model_armor_template") else ""
@@ -651,12 +649,7 @@ def build_frontdoor_config(params: dict[str, Any]) -> dict[str, Any]:
     uc = params.get("use_case") or {}
     apis = _selected_apis(params)
 
-    if opt == "joule_a2a":
-        pattern = "joule_a2a"
-    elif opt == "app_integration_rfc":
-        pattern = "adk_agent_engine"
-    else:
-        pattern = gcp.get("frontdoor_pattern") or "adk_agent_engine"
+    pattern = "joule_a2a" if opt == "joule_a2a" else "adk_agent_engine"
 
     enterprise_gw = str(gcp.get("enterprise_gateway") or "direct_cloud_run").strip().lower()
     scopes = [s.strip() for s in (auth.get("oauth_scopes") or []) if str(s).strip()]
@@ -856,7 +849,7 @@ def render_deploy_commands(
     odata_map = _build_odata_services_map(apis, opt=opt)
     perms_map = _build_permissions_map(apis, autonomy_mode)
 
-    fd_pattern = "joule_a2a" if opt == "joule_a2a" else ("adk_agent_engine" if opt == "app_integration_rfc" else (gcp.get("frontdoor_pattern") or "adk_agent_engine"))
+    fd_pattern = "joule_a2a" if opt == "joule_a2a" else "adk_agent_engine"
     runtime_sa_name = f"{sanitize_slug(cr_svc, 'sap-mcp')[:24]}-sa"
     runtime_sa = f"{runtime_sa_name}@{proj}.iam.gserviceaccount.com"
     agent_sa_short = agent_sa.split("@", 1)[0] if "@" in agent_sa else "agent-engine-sa"
@@ -1534,20 +1527,10 @@ def scaffold_from_params(
     (target_dir / "CLOUD_PLATFORM_HANDOFF.md").write_text(cloud_handoff_md, encoding="utf-8")
     generated_files.append("CLOUD_PLATFORM_HANDOFF.md")
 
-    # 4B. SAP ECC 6.0 RFC/BAPI Handoff (for app_integration_rfc OR any SAP ECC 6.0 selection)
-    sap_edition = str((params.get("use_case") or {}).get("sap_edition") or "")
-    if opt == "app_integration_rfc" or "ECC" in sap_edition.upper():
-        (target_dir / "ECC_RFC_BAPI_HANDOFF.md").write_text(render_ecc_rfc_bapi_handoff(params), encoding="utf-8")
-        generated_files.append("ECC_RFC_BAPI_HANDOFF.md")
-
-    # 5. ADK Agent Engine files (Options 1, 2, 3, 5, 6 when Pattern B)
+    # 5. ADK Agent Engine files (Options 1, 2, 3, 5)
     if fd_cfg["frontdoor_pattern"] == "adk_agent_engine":
         adk_dir = SKILLS_ROOT / "sap-gemini-enterprise-frontdoor" / "examples" / "adk_sap_delegated_agent"
-        if opt == "app_integration_rfc":
-            ecc_adk_dir = SKILLS_ROOT / "sap-gemini-enterprise-frontdoor" / "examples" / "adk_sap_ecc_rfc_agent"
-            shutil.copy2(ecc_adk_dir / "agent.py", target_dir / "agent.py")
-        else:
-            shutil.copy2(adk_dir / "agent.py", target_dir / "agent.py")
+        shutil.copy2(adk_dir / "agent.py", target_dir / "agent.py")
         shutil.copy2(adk_dir / "deploy_to_agent_engine.py", target_dir / "deploy_to_agent_engine.py")
         generated_files.extend(["agent.py", "deploy_to_agent_engine.py"])
 

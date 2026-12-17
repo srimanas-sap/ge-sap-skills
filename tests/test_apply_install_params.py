@@ -95,7 +95,7 @@ def _base_params(opt: str = "nobtp", **overrides) -> dict:
     return params
 
 
-@pytest.mark.parametrize("opt", ["nobtp", "btp_pp", "sap_mcp_btp", "joule_a2a", "basic_sbx", "app_integration_rfc"])
+@pytest.mark.parametrize("opt", ["nobtp", "btp_pp", "sap_mcp_btp", "joule_a2a", "basic_sbx"])
 def test_scaffold_and_validate_all_options(tmp_path: pathlib.Path, opt: str):
     target = tmp_path / f"test-{opt}-sandbox"
     params = _base_params(opt)
@@ -111,6 +111,7 @@ def test_scaffold_and_validate_all_options(tmp_path: pathlib.Path, opt: str):
     assert (target / "terraform" / "main.tf").is_file()
     assert (target / "terraform" / "variables.tf").is_file()
     assert (target / "terraform" / "outputs.tf").is_file()
+    assert not (target / "ECC_RFC_BAPI_HANDOFF.md").exists()
 
     if opt in aip.BYO_MCP_OPTIONS:
         dockerfile = (target / "Dockerfile").read_text(encoding="utf-8")
@@ -121,13 +122,15 @@ def test_scaffold_and_validate_all_options(tmp_path: pathlib.Path, opt: str):
     else:
         assert not (target / "Dockerfile").exists()
 
-    if opt == "app_integration_rfc":
-        assert (target / "ECC_RFC_BAPI_HANDOFF.md").is_file()
-        agent_src = (target / "agent.py").read_text(encoding="utf-8")
-        assert "ApplicationIntegrationToolset" in agent_src
-        iam_tf = (target / "terraform" / "iam.tf").read_text(encoding="utf-8")
-        assert "roles/connectors.invoker" in iam_tf
-        assert res["frontdoor_config"]["connection_name"] == "sap-ecc-rfc-conn"
+
+def test_removed_paths_rejected_or_locked(tmp_path: pathlib.Path):
+    # Removed non-137800 Option 6 (app_integration_rfc) must be rejected
+    with pytest.raises(ValueError, match="integration_option"):
+        aip.scaffold_from_params(_base_params("app_integration_rfc"), target_dir=tmp_path / "bad-opt", allow_outside_repo=True)
+
+    # Legacy direct_custom_mcp Pattern A is cleanly coerced to adk_agent_engine
+    fd_cfg = aip.build_frontdoor_config(_base_params("nobtp", gcp={"frontdoor_pattern": "direct_custom_mcp"}))
+    assert fd_cfg["frontdoor_pattern"] == "adk_agent_engine"
 
 
 def test_enterprise_hardening_apigee_model_armor_and_hitl(tmp_path: pathlib.Path):
@@ -189,6 +192,8 @@ def test_enterprise_hardening_apigee_model_armor_and_hitl(tmp_path: pathlib.Path
     agent_src = (target / "agent.py").read_text(encoding="utf-8")
     assert "EXTENSION POINT" in agent_src
     assert "EXTRA_TOOLS" in agent_src
+    assert "STRICT ZERO-FABRICATION" in agent_src
+    assert "NEVER fabricate" in agent_src
 
     xml_files = list((target / "apigee-proxy").rglob("*.xml"))
     assert len(xml_files) >= 7
@@ -291,12 +296,6 @@ def test_basis_handoff_completeness_across_options():
     md_sbx = aip.render_basis_handoff(_base_params("basic_sbx"))
     assert "N/A — SBX Basic Auth" in md_sbx
     assert "ZAPI_SALES_ORDER_SRV_0001" not in md_sbx
-
-    # Option 6: ECC RFC/BAPI lists SE37 & S_RFC
-    md_rfc = aip.render_basis_handoff(_base_params("app_integration_rfc"))
-    assert "BAPI_SALESORDER_GETLIST" in md_rfc
-    assert "S_RFC" in md_rfc
-    assert "sapjco3.jar" in md_rfc
 
 
 def test_trial_balance_cfin_scaffold_and_hints(tmp_path: pathlib.Path):

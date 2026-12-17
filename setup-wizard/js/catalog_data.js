@@ -131,29 +131,6 @@ export const INTEGRATION_OPTIONS = [
     ],
     summary:
       'Fastest path for non-production Sandbox (SBX) PoCs before SAP Security provisions /nSOAUTH2 or BTP. Credentials stay strictly in Google Secret Manager and Cloud Run stays private (--no-allow-unauthenticated). Upgrade to Option 1–4 for per-user PFCG (sy-uname) in Production.'
-  },
-  {
-    id: 'app_integration_rfc',
-    label: 'Google Cloud Application Integration (SAP ECC 6.0 RFC / BAPI)',
-    shortLabel: 'ECC RFC / BAPI (App Int.)',
-    maturity: 'preview',
-    maturityLabel: 'Preview · Template',
-    badge: 'Zero ABAP /nSEGW · sapjco3 + SNC · Skips Cloud Run',
-    icon: 'cable',
-    defaultPattern: 'adk_agent_engine',
-    supportsDirectMcp: false,
-    usesCloudRun: false,
-    usesAdk: true,
-    usesOAuth: false,
-    flow: [
-      'Gemini Enterprise',
-      'ADK Agent Engine (ApplicationIntegrationToolset)',
-      'GCP Integration Connectors (SAP ERP / sapjco3)',
-      'Private VPC / SNC',
-      'SAP ECC 6.0 BAPI / RFC (S_RFC)'
-    ],
-    summary:
-      'Best for SAP ECC 6.0 landscapes without OData v2/v4 services where you want zero ABAP /nSEGW development. Calls existing BAPI_* & Z_* RFCs natively via Google Cloud SAP ERP Connector + SNC (uses technical S_RFC service user; Day-1 Read-Only recommended).'
   }
 ];
 
@@ -211,10 +188,10 @@ export const STEP_DOCS = {
         ]
       },
       {
-        heading: 'Front-Door Pattern A vs. Pattern B',
+        heading: 'Gemini Enterprise Front-Door Pattern',
         bullets: [
-          'Pattern B (ADK Agent Engine — Recommended): Adds private IAM dual-header auth, Vertex AI Memory Bank, and multi-API orchestration.',
-          'Pattern A (Direct Custom MCP Connector): Wires Discovery Engine directly to Cloud Run (requires Org Policy disableCustomMcpServerConnector = false).'
+          'ADK Agent Engine Specialist (Options 1, 2, 3, 5): Enforces Private Cloud Run dual-header IAM (0% allUsers), SAP-specific Zero-Fabrication & ALPHA-padding system prompting, Vertex AI Memory Bank, and multi-API orchestration.',
+          'Federated SAP Joule Open A2A (Option 4): Connects Gemini Enterprise directly to SAP Joule via /.well-known/agent.json.'
         ]
       }
     ]
@@ -427,7 +404,7 @@ export const INDUSTRY_USE_CASES = [
     summary:
       'Generate real-time Trial Balances (Opening, Debits, Credits, Ending) across ledgers, company codes, profit centers, and currencies on SAP S/4HANA / Central Finance (ACDOCA), with line-item flux drill-down.',
     ecc_equivalent:
-      'Wrap BAPI_GL_GETGLACCPERIODBALANCES, BAPI_GL_GETGLACCBALANCE, BAPI_GL_ACC_GETDETAIL, and BAPI_COMPANYCODE_GETLIST via /nSEGW or Application Integration RFC.',
+      'Wrap BAPI_GL_GETGLACCPERIODBALANCES, BAPI_GL_GETGLACCBALANCE, BAPI_GL_ACC_GETDETAIL, and BAPI_COMPANYCODE_GETLIST via /nSEGW OData services (full named-user PFCG).',
     customizing_notes: [
       "Prefer API_JOURNALENTRYITEMBASIC_SRV (A_JournalEntryItemBasic — ACDOCA Ledger View) filtered by CompanyCode + Ledger (e.g. '0L') + explicit $select and $top <= 50 for live multi-ledger balance aggregation, line-item flux drill-down, and Profit Center close triage.",
       'Enrich G/L Account names via API_GLACCOUNTINCHARTOFACCOUNTS_SRV (YCOA / ChartOfAccounts), Company Code metadata via API_COMPANYCODE_SRV, and Profit Center ownership via API_PROFITCENTER_SRV.',

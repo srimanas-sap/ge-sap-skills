@@ -208,6 +208,10 @@ function loadDraftFromLocal() {
       discoveryError: '',
       uploadedCertPem: ''
     };
+    if (!INTEGRATION_OPTIONS.some((o) => o.id === state.integrationOption)) {
+      state.integrationOption = 'nobtp';
+    }
+    state.frontdoorPattern = state.integrationOption === 'joule_a2a' ? 'joule_a2a' : 'adk_agent_engine';
   } catch {
     // ignore corrupt draft
   }
@@ -454,8 +458,7 @@ function buildCompliance137800Preview(params) {
     btp_pp: 'SAP Ref Arch 137800 — Pattern 1 + SAP BTP Principal Propagation (XSUAA + Destination + SCC)',
     sap_mcp_btp: 'SAP-Provided Managed Infrastructure — MCP Gateway in SAP Integration Suite',
     joule_a2a: 'SAP-Provided Interoperability — SAP Joule Open A2A via Agent Gateway',
-    basic_sbx: 'Non-Production Sandbox PoC Only (Upgrade to Option 1–4 before Production)',
-    app_integration_rfc: 'SAP ECC 6.0 RFC/BAPI via Google Cloud Integration Connectors (sapjco3 + SNC)'
+    basic_sbx: 'Non-Production Sandbox PoC Only (Upgrade to Option 1–4 before Production)'
   };
   const apiNames = apis.slice(0, 8).map((a) => `\`${a.service_name}\``).join(', ') || '`N/A`';
   const agentIdStatus =
@@ -670,12 +673,7 @@ function buildInstallParams() {
       staging_bucket: effectiveBucket,
       agent_engine_sa: effectiveAgentSa,
       agent_model: state.gcp.agent_model || 'gemini-3-flash-preview',
-      frontdoor_pattern:
-        state.integrationOption === 'joule_a2a'
-          ? 'joule_a2a'
-          : state.integrationOption === 'app_integration_rfc'
-          ? 'adk_agent_engine'
-          : state.frontdoorPattern
+      frontdoor_pattern: state.integrationOption === 'joule_a2a' ? 'joule_a2a' : 'adk_agent_engine'
     },
     metering: {
       bq_dataset: state.metering.bq_dataset || 'sap_mcp_governance',
@@ -692,8 +690,7 @@ function buildFrontdoorPreview(params) {
   const gcp = params.gcp;
   const auth = params.auth;
   const apis = params.apis;
-  const pattern =
-    opt === 'joule_a2a' ? 'joule_a2a' : opt === 'app_integration_rfc' ? 'adk_agent_engine' : gcp.frontdoor_pattern;
+  const pattern = opt === 'joule_a2a' ? 'joule_a2a' : 'adk_agent_engine';
 
   let mcpUrl = `https://${gcp.cloud_run_service || 'sap-odata-mcp'}-REPLACE.${gcp.region || 'us-central1'}.run.app`;
   let mcpPaths = apis.map((a) => `/mcp/${a.slug.replace(/[^a-zA-Z0-9_]/g, '_')}`);
@@ -706,9 +703,6 @@ function buildFrontdoorPreview(params) {
         return idx >= 0 ? u.slice(idx) : '/mcp';
       });
     }
-  } else if (opt === 'app_integration_rfc') {
-    mcpUrl = '';
-    mcpPaths = [];
   } else if (gcp.enterprise_gateway === 'apigee_mcp') {
     const apBase = (gcp.apigee_base_url || 'https://apigee.customer.example.com').replace(/\/+$/, '');
     const apBp = (gcp.apigee_proxy_basepath || '/sap-mcp').replace(/\/+$/, '');
@@ -797,32 +791,8 @@ function buildBasisHandoffPreview(params) {
   const notes = (uc.customizing_notes || []).map((n) => `- ${n}`).join('\n') || '- Verify org-level PFCG restrictions (`BUKRS`, `VKORG`, `WERKS`).';
   const eccNote = uc.ecc_equivalent || 'Wrap corresponding `BAPI_*` / RFC function modules in `/nSEGW` or `@OData.publish: true` CDS views.';
 
-  const extractBapis = () => {
-    const explicit = String(auth.ecc_bapi_actions || '')
-      .split(/[,;\n]+/)
-      .map((s) => s.trim())
-      .filter(Boolean);
-    if (explicit.length) return explicit;
-    const matched = (String(uc.ecc_equivalent || '').toUpperCase().match(/\b(?:BAPI|CSAP|RFC|Z_?BAPI|Z_?RFC)[A-Z0-9_]{3,}\b/g) || []);
-    return matched.length ? [...new Set(matched)] : ['BAPI_SALESORDER_GETLIST', 'BAPI_SALESORDER_GETSTATUS', 'BAPI_MATERIAL_AVAILABILITY'];
-  };
-
   let section1 = '';
-  if (opt === 'app_integration_rfc') {
-    const bapiRows = extractBapis()
-      .map((b) => {
-        const isRo = /(GET|READ|LIST|STATUS|SIMULATE|AVAILABILITY)/.test(b.toUpperCase());
-        return `| \`${b}\` | \`S_RFC\` (\`RFC_TYPE=FUNC\`, \`ACTVT=16\`, \`RFC_NAME=${b.slice(0, 18)}\`) | ${isRo ? 'Read-Only / Simulation' : 'Write — Review SoD'} |`;
-      })
-      .join('\n');
-    section1 = `## 1. Target SAP ECC RFC / BAPI Function Modules (\`/nSE37\` & \`S_RFC\`)
-
-Zero ABAP \`/nSEGW\` OData development is required for Option 6. Verify each RFC/BAPI below is RFC-enabled in **\`/nSE37\`** and allowlisted in \`S_RFC\`:
-
-| SAP Function Module (\`SE37\`) | Required \`S_RFC\` Authorization | Classification |
-| :--- | :--- | :--- |
-${bapiRows}`;
-  } else if (opt === 'joule_a2a') {
+  if (opt === 'joule_a2a') {
     section1 = `## 1. SAP Joule Managed Capabilities & Backend Connectivity
 
 Option 4 federates directly with **SAP Joule via Open A2A** — no customer-hosted Cloud Run OData MCP server or \`/nSOAUTH2\` OData scopes are required.
@@ -864,15 +834,7 @@ ${scopeNote}`;
   ].join('\n') || '   - Assign strictly `ACTVT = 03` (Display) across all services.';
 
   let section2 = '';
-  if (opt === 'app_integration_rfc') {
-    section2 = `## 2. SAP Role & Authorization Requirements (\`/nPFCG\` & \`/nSU01\`)
-
-1. **Dedicated RFC Communication User (\`/nSU01\` + \`/nPFCG\`)**:
-   - Create a dedicated System/Communication user (\`USTYP = C\` or \`B\`) for Google Cloud Integration Connectors.
-   - Assign a custom \`/nPFCG\` role granting **\`S_RFC\`** (\`ACTVT = 16\`, \`RFC_TYPE = FUNC\`) **strictly** for the function modules in Section 1 (never \`RFC_NAME = *\`), plus functional display authorizations (${pfcgSummary}) scoped to approved org levels (\`BUKRS\`, \`VKORG\`, \`WERKS\`).
-2. **Identity Model Disclosure**:
-   - Google Cloud's SAP ERP Connector authenticates via this technical \`S_RFC\` + SNC user rather than per-user \`sy-uname\` OAuth. Keep \`AUTONOMY_MODE=read_only\` on Day 1 or see \`ECC_RFC_BAPI_HANDOFF.md\` for \`/nSEGW\` per-user OAuth options.`;
-  } else if (opt === 'joule_a2a') {
+  if (opt === 'joule_a2a') {
     section2 = `## 2. SAP Role & Identity Requirements (\`IAS\` / \`/nPFCG\`)
 
 1. **Named Business User Access (\`IAS\` + SAP Joule + \`/nPFCG\`)**:
@@ -961,14 +923,6 @@ ${actvtBreakdown}${btpEmailLine}${metaLine}
     section5 = `- [ ] Confirmed SAP SBX **Base URL**, **SAP Client**, and **Cert CN** (\`SAP_VHOST\`)
 - [ ] Confirmed SBX technical **Username** (\`ACTVT = 03\` Display only) and exported \`/nSTRUST\` public \`.pem\` cert (if internal CA)
 - [ ] Confirmed SBX user password stored directly in **Google Secret Manager**`;
-  } else if (opt === 'app_integration_rfc') {
-    section3 = `### Path 6 — Google Cloud Application Integration (SAP ECC 6.0 RFC / BAPI Connector)
-> **Zero ABAP \`/nSEGW\` Required**: Invokes existing SAP ECC \`BAPI_*\` / RFC modules directly via Google Cloud Integration Connectors (\`sapjco3\` + SNC). See \`ECC_RFC_BAPI_HANDOFF.md\` for full setup & 3-path ECC matrix.
-1. **SAP Java Connector (\`sapjco3\`)**: Upload customer-licensed \`sapjco3.jar\` and Linux x86_64 \`libsapjco3.so\` from SAP Support Portal into your private GCS bucket.
-2. **SNC & Network**: Enable SAP SNC (\`snc/enable = 1\`) for QA/Prod encryption and bind to Integration Connectors SAP ERP Connection **\`${auth.connection_name || 'sap-ecc-rfc-conn'}\`** (location \`${auth.connection_location || gcp.region || 'us-central1'}\`).`;
-    section5 = `- [ ] Confirmed ECC **App/Message Server Host**, **System Number (\`SYSNR\`)**, **SAP Client**, and RFC port reachability
-- [ ] Uploaded licensed **\`sapjco3.jar\` + \`libsapjco3.so\`** to customer GCS bucket and shared SNC PSE details
-- [ ] Created dedicated \`S_RFC\` communication user (\`USTYP = C/B\`) allowlisted strictly to Section 1 BAPIs and stored password in **Secret Manager**`;
   } else {
     section3 = `### Path 4 — Federated SAP Joule (\`Open A2A\`)
 1. **SAP Joule A2A Agent Card**: Verify HTTPS Agent Card returns valid JSON: \`${auth.joule_agent_card_url || 'https://<joule-host>/.well-known/agent.json'}\`.
@@ -1023,8 +977,7 @@ function buildCloudPlatformHandoffPreview(params) {
   const opt = params.integration_option;
   const gcp = params.gcp;
   const auth = params.auth;
-  const fdPattern =
-    opt === 'joule_a2a' ? 'joule_a2a' : opt === 'app_integration_rfc' ? 'adk_agent_engine' : gcp.frontdoor_pattern;
+  const fdPattern = opt === 'joule_a2a' ? 'joule_a2a' : 'adk_agent_engine';
   const proj = gcp.project_id || '<PROJECT_ID>';
   const region = gcp.region || 'us-central1';
   const geLoc = gcp.ge_location || 'global';
@@ -1032,7 +985,7 @@ function buildCloudPlatformHandoffPreview(params) {
   const vpc = gcp.vpc_network || '<VPC_NETWORK>';
   const bucket = gcp.staging_bucket || `gs://${proj}-adk-staging`;
   const agentSa = gcp.agent_engine_sa || `agent-engine-sa@${proj}.iam.gserviceaccount.com`;
-  const noOAuth = opt === 'basic_sbx' || opt === 'app_integration_rfc';
+  const noOAuth = opt === 'basic_sbx';
   const isByoMcp = opt === 'nobtp' || opt === 'btp_pp' || opt === 'basic_sbx';
 
   const btpHasBundledMeta = opt === 'btp_pp' && hasUploadedMetadataForSelection();
@@ -1060,14 +1013,12 @@ function buildCloudPlatformHandoffPreview(params) {
       params.autonomy.hitl_signing_secret_gsm_name || 'sap-hitl-hmac-secret'
     ]);
   }
-  const secretRows =
-    secrets
-      .map(
-        ([label, name]) =>
-          `| \`${name}\` | ${label} | \`printf '%s' '<PASTE_REAL_SECRET>' \\| gcloud secrets create ${name} --data-file=- --project=${proj}\` |`
-      )
-      .join('\n') ||
-    '| *(Managed by Integration Connectors SAP ERP Connection)* | Technical RFC user password stored in Integration Connectors Secret Manager ref | See `ECC_RFC_BAPI_HANDOFF.md` |';
+  const secretRows = secrets
+    .map(
+      ([label, name]) =>
+        `| \`${name}\` | ${label} | \`printf '%s' '<PASTE_REAL_SECRET>' \\| gcloud secrets create ${name} --data-file=- --project=${proj}\` |`
+    )
+    .join('\n');
 
   const connLine =
     opt === 'nobtp'
@@ -1076,13 +1027,11 @@ function buildCloudPlatformHandoffPreview(params) {
       ? `Private Cloud Run reaching SBX host \`${auth.sap_base_url || '<SAP_SBX_BASE_URL>'}\` (Secret Manager Basic Auth, 0% allUsers).`
       : opt === 'btp_pp'
       ? `Cloud Run -> SAP BTP Destination Service -> SAP Cloud Connector (no direct VPC peering to SAP required; \`--max-instances=${gcp.cloud_run_max_instances || 5}\`).`
-      : opt === 'app_integration_rfc'
-      ? `Skips Cloud Run BYO-MCP; ADK Agent Engine calls Integration Connectors SAP ERP Connection \`${auth.connection_name || 'sap-ecc-rfc-conn'}\` (\`${auth.connection_location || region}\`) using \`sapjco3\` + SNC (see \`ECC_RFC_BAPI_HANDOFF.md\`).`
       : 'Managed SAP BTP / Joule HTTPS endpoint (no Cloud Run BYO-MCP deployment required).';
 
   const enterpriseExtras = [
     gcp.model_armor_template ? `Model Armor template \`${gcp.model_armor_template}\` (\`roles/modelarmor.user\`)` : '',
-    gcp.enterprise_gateway === 'apigee_mcp' ? 'Apigee MCP Proxy bundle (`apigee-proxy/` + `APIGEE_HANDOFF.md`)' : '',
+    gcp.enterprise_gateway === 'apigee_mcp' ? 'Apigee MCP Proxy bundle (`apigee-proxy/` + `deploy_apigee_proxy.sh` + `APIGEE_HANDOFF.md`)' : '',
     'Terraform IaC module (`terraform/`)'
   ]
     .filter(Boolean)
@@ -1107,7 +1056,7 @@ ${secretRows}
 
 ## 2. Network, IAM & Enterprise Artifacts Summary
 - **Connectivity**: ${connLine}
-- **Auto-Provisioned Day-0 Resources (\`--stage bootstrap\`)**: Enables required APIs, creates dedicated least-privilege Runtime SA + \`${agentSa}\` (\`aiplatform.user\`, \`aiplatform.sessionUser\`, \`aiplatform.memoryUser\`, \`logging.logWriter\`, \`monitoring.metricWriter\`, \`cloudtrace.agent\`${opt === 'app_integration_rfc' ? ', `connectors.invoker`, `integrations.integrationInvoker`' : ''}), and creates GCS staging bucket \`${bucket}\`.
+- **Auto-Provisioned Day-0 Resources (\`--stage bootstrap\`)**: Enables required APIs, creates dedicated least-privilege Runtime SA + \`${agentSa}\` (\`aiplatform.user\`, \`aiplatform.sessionUser\`, \`aiplatform.memoryUser\`, \`logging.logWriter\`, \`monitoring.metricWriter\`, \`cloudtrace.agent\`), and creates GCS staging bucket \`${bucket}\`.
 - **Enterprise Production Artifacts**: ${enterpriseExtras}.
 
 ## 3. Modular Team-by-Team Execution Commands
@@ -1249,7 +1198,7 @@ function detectMissingLiveFields(params) {
   if (!state.gcp.region) missing.push('GCP Region');
   if (!gcp.gemini_enterprise_engine_id) missing.push('Gemini Enterprise Engine (App) ID');
   if (!state.gcp.agent_display_name) missing.push('Agent Display Name');
-  const noOAuth = opt === 'basic_sbx' || opt === 'app_integration_rfc';
+  const noOAuth = opt === 'basic_sbx';
   if (!noOAuth && !state.gcp.ge_authorization_id) missing.push('Discovery Engine Authorization ID');
   if ((opt === 'nobtp' || opt === 'btp_pp' || opt === 'basic_sbx') && !state.gcp.cloud_run_service) {
     missing.push('Cloud Run Service Name');
@@ -1285,8 +1234,6 @@ function detectMissingLiveFields(params) {
     if (!auth.btp_mcp_server_urls) missing.push('Managed SAP BTP MCP Server URL(s)');
   } else if (opt === 'joule_a2a') {
     if (!auth.joule_agent_card_url) missing.push('SAP Joule A2A Agent Card URL');
-  } else if (opt === 'app_integration_rfc') {
-    if (!auth.connection_name) missing.push('Integration Connectors SAP ERP Connection Name');
   }
 
   if ((opt === 'nobtp' || opt === 'btp_pp' || opt === 'basic_sbx') && gcp.enterprise_gateway === 'apigee_mcp' && !gcp.apigee_base_url) {
@@ -1825,18 +1772,11 @@ function renderStep3() {
         </div>
         <div class="field">
           <label for="select-frontdoor-pattern">Gemini Enterprise Front-Door Pattern</label>
-          <select id="select-frontdoor-pattern" ${opt.id === 'joule_a2a' || opt.id === 'app_integration_rfc' ? 'disabled' : ''}>
+          <select id="select-frontdoor-pattern" disabled>
             ${
               opt.id === 'joule_a2a'
-                ? '<option value="joule_a2a" selected>Pattern C: Federated SAP Joule Agent (Open A2A)</option>'
-                : opt.id === 'app_integration_rfc'
-                ? '<option value="adk_agent_engine" selected>Pattern B: ADK Agent Engine (ApplicationIntegrationToolset — SAP ERP RFC/BAPI)</option>'
-                : `<option value="adk_agent_engine" ${
-                    state.frontdoorPattern === 'adk_agent_engine' ? 'selected' : ''
-                  }>Pattern B: ADK Agent Engine Specialist (Recommended — Private IAM + Memory Bank)</option>
-                   <option value="direct_custom_mcp" ${
-                     state.frontdoorPattern === 'direct_custom_mcp' ? 'selected' : ''
-                   }>Pattern A: Direct Custom MCP Connector</option>`
+                ? '<option value="joule_a2a" selected>Federated SAP Joule Agent (Open A2A)</option>'
+                : '<option value="adk_agent_engine" selected>ADK Agent Engine Specialist (Private IAM + Zero-Fabrication Prompt + Memory Bank)</option>'
             }
           </select>
         </div>
@@ -2217,47 +2157,6 @@ function renderStep4() {
           <span class="field-hint">Validated live by <code>register_ge_frontdoor.py</code> before wiring <code>a2aAgentDefinition</code> in Gemini Enterprise.</span>
         </div>
       </section>`;
-  } else if (opt.id === 'app_integration_rfc') {
-    const ucNow = getCurrentUseCase();
-    const suggestedBapis = (ucNow.ecc_equivalent || '').match(/\b(?:BAPI|CSAP|RFC)[A-Z0-9_]{3,}\b/g)?.join(', ') || 'BAPI_SALESORDER_GETLIST, BAPI_SALESORDER_GETSTATUS, BAPI_MATERIAL_AVAILABILITY';
-    card4A = `
-      <section class="m3-card">
-        <div class="m3-card-header">
-          <div class="m3-card-title"><span class="step-sub-badge">4A</span>Google Cloud Integration Connectors — SAP ECC RFC / BAPI</div>
-          <span class="pill-tag green">Zero ABAP /nSEGW · Skips Cloud Run</span>
-        </div>
-        <div class="info-banner amber">
-          <span class="material-symbols-outlined">shield</span>
-          <div>
-            <strong>Security Model Disclosure (SAP ERP Connector):</strong> Invokes existing ECC <code>BAPI_*</code> / RFC modules directly via <code>sapjco3</code> + SNC under a dedicated <code>S_RFC</code> technical user (not per-user <code>sy-uname</code> OAuth).
-            Keep <code>AUTONOMY_MODE=read_only</code> on Day 1 and follow <code>ECC_RFC_BAPI_HANDOFF.md</code> for <code>sapjco3</code> GCS staging &amp; least-privilege <code>S_RFC</code> scoping.
-          </div>
-        </div>
-        <div class="grid-2">
-          <div class="field">
-            <label>Integration Connectors SAP ERP Connection Name<span class="req-star">*</span></label>
-            <input type="text" class="mono" data-bind="auth.connection_name" value="${esc(state.auth.connection_name)}" placeholder="e.g. sap-ecc-rfc-conn">
-            <span class="field-hint">Where: <em>Cloud Console → Integration Connectors → Connections</em> (SAP ERP type).</span>
-          </div>
-          <div class="field">
-            <label>Connection Location (Optional — Defaults to GCP Region)</label>
-            <input type="text" class="mono" data-bind="auth.connection_location" value="${esc(state.auth.connection_location)}" placeholder="e.g. us-central1 (leave blank to use GCP Region)">
-            <span class="field-hint">Region where your Integration Connectors SAP ERP connection is deployed.</span>
-          </div>
-        </div>
-        <div class="field">
-          <label>Allowlisted SAP ECC BAPI / RFC Function Modules (Comma-Separated)</label>
-          <input type="text" class="mono" data-bind="auth.ecc_bapi_actions" value="${esc(state.auth.ecc_bapi_actions)}" placeholder="${esc(suggestedBapis)}">
-          <span class="field-hint">Leave blank to auto-derive from the selected use case (<code>${esc(suggestedBapis)}</code>). Mutating BAPIs are automatically filtered out in <code>read_only</code> mode.</span>
-        </div>
-        <label class="checkbox-banner ${state.auth.sap_snc_enabled ? 'checked' : ''}" style="padding:10px 14px">
-          <input type="checkbox" data-bind-bool="auth.sap_snc_enabled" ${state.auth.sap_snc_enabled ? 'checked' : ''}>
-          <div style="font-size:12.5px">
-            <strong>Enforce SAP SNC (Secure Network Communications) Encryption</strong>
-            <div class="field-hint">Recommended for QA/Prod RFC transport encryption (documented in <code>ECC_RFC_BAPI_HANDOFF.md</code>).</div>
-          </div>
-        </label>
-      </section>`;
   }
 
   // OAuth Quick Builder strip in 4B (skipped for btp_pp since it already sits at the top of 4A!)
@@ -2334,22 +2233,14 @@ function renderStep4() {
     ${card4A}
 
     ${
-      opt.id === 'basic_sbx' || opt.id === 'app_integration_rfc'
+      opt.id === 'basic_sbx'
         ? `<section class="m3-card">
              <div class="m3-card-header">
-               <div class="m3-card-title"><span class="step-sub-badge">4B</span>${
-                 opt.id === 'app_integration_rfc'
-                   ? 'OAuth 2.0 Identity (Handled via Integration Connectors S_RFC / SNC)'
-                   : 'OAuth 2.0 Identity (Skipped for SBX Basic Auth PoC)'
-               }</div>
-               <span class="pill-tag amber">${opt.id === 'app_integration_rfc' ? 'SAP ERP Connector Identity' : 'No /nSOAUTH2 or BTP Needed'}</span>
+               <div class="m3-card-title"><span class="step-sub-badge">4B</span>OAuth 2.0 Identity (Skipped for SBX Basic Auth PoC)</div>
+               <span class="pill-tag amber">No /nSOAUTH2 or BTP Needed</span>
              </div>
              <div class="field-hint">
-               ${
-                 opt.id === 'app_integration_rfc'
-                   ? 'Vertex AI Agent Engine calls your SAP ERP Integration Connector using Google IAM (<code>roles/connectors.invoker</code>) and your Secret-Manager-backed SNC / <code>S_RFC</code> connector profile. See <code>ECC_RFC_BAPI_HANDOFF.md</code> for per-user OAuth vs. technical RFC trade-offs.'
-                   : 'Gemini Enterprise connects directly to the ADK Agent Engine without a user OAuth popup; the private Cloud Run proxy injects your Secret-Manager-backed SBX Basic Auth header in memory. Switch to Option 1–4 when graduating beyond SBX PoC.'
-               }
+               Gemini Enterprise connects directly to the ADK Agent Engine without a user OAuth popup; the private Cloud Run proxy injects your Secret-Manager-backed SBX Basic Auth header in memory. Switch to Option 1–4 when graduating beyond SBX PoC.
              </div>
            </section>`
         : `<section class="m3-card">
@@ -2475,7 +2366,7 @@ function renderStep4() {
           <span class="field-hint">Where: <em>Cloud Console → AI Applications → Apps → ID column</em>.</span>
         </div>
         ${
-          opt.id !== 'basic_sbx' && opt.id !== 'app_integration_rfc'
+          opt.id !== 'basic_sbx'
             ? `<div class="field">
                  <label>Discovery Engine Authorization ID<span class="req-star">*</span></label>
                  <input type="text" class="mono" data-bind="gcp.ge_authorization_id" value="${esc(state.gcp.ge_authorization_id)}" placeholder="e.g. ${esc(suggested.ge_authorization_id)}">
@@ -4016,12 +3907,16 @@ function applyParamsSnapshot(parsed) {
   if (Array.isArray(parsed.apis) && parsed.apis.length) state.apis = parsed.apis;
   state.allApisEnabled = Boolean(parsed.all_apis_enabled);
   if (parsed.autonomy) state.autonomy = { ...state.autonomy, ...parsed.autonomy };
-  if (parsed.integration_option) state.integrationOption = parsed.integration_option;
+  if (parsed.integration_option) {
+    state.integrationOption = INTEGRATION_OPTIONS.some((o) => o.id === parsed.integration_option)
+      ? parsed.integration_option
+      : 'nobtp';
+  }
   if (parsed.auth) state.auth = { ...state.auth, ...parsed.auth };
   if (parsed.gcp) {
     state.gcp = { ...state.gcp, ...parsed.gcp };
-    if (parsed.gcp.frontdoor_pattern) state.frontdoorPattern = parsed.gcp.frontdoor_pattern;
   }
+  state.frontdoorPattern = state.integrationOption === 'joule_a2a' ? 'joule_a2a' : 'adk_agent_engine';
   if (parsed.metering) state.metering = { ...state.metering, ...parsed.metering };
   state.lastRunResult = null;
 }

@@ -10,16 +10,16 @@ Customer-owned **Antigravity Skills** and step-by-step OAuth 2.0 configuration g
 .
 ├── GEMINI.md                                 # Always-on onboarding router (routes newcomers & install_params.json)
 ├── setup-wizard/                             # GM3 Parameter-Driven Setup Studio UI (python3 setup-wizard/server.py)
-│   ├── index.html & css/ & js/               # 5-Step Material 3 UI (Use Case -> API Gate -> 6 Integration Options -> Params -> Validate)
+│   ├── index.html & css/ & js/               # 5-Step Material 3 UI (Use Case -> API Gate -> 5 Integration Options -> Params -> Validate)
 │   ├── server.py & auth_gate.py              # Zero-dependency local & Cloud Run HTTP server + controlled access gate
 │   ├── apply_install_params.py               # Deterministic CLI scaffolder & local validator reading install_params.json
-│   └── enterprise_generators.py              # Terraform IaC (`terraform/`), Apigee MCP Proxy (`apigee-proxy/`), and ECC RFC/BAPI handoffs
+│   └── enterprise_generators.py              # Terraform IaC (`terraform/`), Apigee X MCP Proxy (`apigee-proxy/` + `deploy_apigee_proxy.sh`), and 137800 compliance docs
 ├── tests/ & .github/workflows/ci.yml         # Offline pytest suite (proxy, scaffolder, discovery, auth) + CI Terraform validate
 ├── .agents/skills/
-│   ├── sap-usecase-api-advisor/              # Skill 0: Maps industry use cases -> SAP OData APIs / ECC BAPIs + generates SAP_BASIS_HANDOFF.md
+│   ├── sap-usecase-api-advisor/              # Skill 0: Maps industry use cases -> SAP OData APIs (or ECC /nSEGW wrappers) + generates SAP_BASIS_HANDOFF.md
 │   ├── sap-odata-mcp-go/                     # Skill 1: Scaffolds immutable SHA-pinned MIT oisee/odata_mcp_go (v1.6.0) on private Cloud Run
-│   ├── sap-byomcp-metering-governance/       # Skill 2: Pooled Zero-JWT-Leak reverse proxy, BTP token cache, Model Armor, 3 Autonomy Modes, BQ metering
-│   └── sap-gemini-enterprise-frontdoor/      # Skill 3: Preflight, Secret-Manager OAuth registrar, ADK (OData MCP + ECC RFC ApplicationIntegrationToolset), BTP MCP & Joule A2A
+│   ├── sap-byomcp-metering-governance/       # Skill 2: Pooled Zero-JWT-Leak reverse proxy, anti-scraping, BTP token cache, Model Armor, 3 Autonomy Modes, BQ metering
+│   └── sap-gemini-enterprise-frontdoor/      # Skill 3: Preflight, Secret-Manager OAuth registrar, ADK Agent Engine (OData MCP), BTP MCP & Joule A2A
 └── docs/
     └── GE_SAP_3_PATH_STEP_BY_STEP_GUIDE.md   # Complete Basis, BTP, OAuth 2.0 & Gemini Enterprise setup guide
 ```
@@ -28,12 +28,12 @@ Customer-owned **Antigravity Skills** and step-by-step OAuth 2.0 configuration g
 
 ## Key Capabilities & Modular Architecture
 
-- **Use-Case-First Onboarding (Zero SAP Jargon Required)**: Start from a business problem (*Automotive Vehicle Recall*, *AP/AR Duplicate Invoice Detection*, *OTIF Backorders*, *Plant Maintenance*, *Pharma Batch Quarantine*)—`sap-usecase-api-advisor` recommends the exact SAP S/4HANA OData APIs (or ECC 6.0 `BAPI_*` / `/nSEGW` equivalents), `ZAPI_*` scopes, `PFCG` objects, and generates shareable **`SAP_BASIS_HANDOFF.md`** and **`ECC_RFC_BAPI_HANDOFF.md`** checklists.
-- **6 Integration Paths (Including Zero-ABAP SAP ECC 6.0 RFC/BAPI)**: Choose between **OAuth Direct (No-BTP)**, **SAP BTP Principal Propagation**, **Managed SAP MCP on BTP**, **SAP Joule A2A**, **SBX Basic Auth PoC**, or **Google Cloud Application Integration (SAP ECC RFC/BAPI via `sapjco3` + `ApplicationIntegrationToolset`)**.
+- **Use-Case-First Onboarding (Zero SAP Jargon Required)**: Start from a business problem (*Trial Balance Report & Multi-Ledger Close Triage*, *AP/AR Duplicate Invoice Detection*, *OTIF Backorders*, *P2P Sourcing*, *Automotive Vehicle Recall*, *Plant Maintenance*, *Pharma Batch Quarantine*)—`sap-usecase-api-advisor` recommends the exact SAP S/4HANA OData APIs (or ECC 6.0 `/nSEGW` OData wrappers), `ZAPI_*` scopes (`CHAR 40`), `PFCG` objects, and generates formatted HTML/Markdown **`SAP_BASIS_HANDOFF.md`**, **`CLOUD_PLATFORM_HANDOFF.md`**, and **`SAP_POLICY_137800_COMPLIANCE.md`** checklists.
+- **5 Integration Paths (100% OData / MCP / A2A — SAP Ref Arch `137800` Aligned)**: Choose between **OAuth Direct (No-BTP)**, **SAP BTP Principal Propagation**, **Managed SAP MCP on BTP**, **SAP Joule A2A**, or **SBX Basic Auth PoC** (non-production only).
 - **Enterprise Production Hardening**:
-  - Immutable Git SHA pinning (`oisee/odata_mcp_go` **`v1.6.0`** / `176ee05f...`), pooled keep-alive HTTP clients, in-memory BTP XSUAA & per-user Destination token caching, stable JWT `sub`-claim audit hashing, mandatory Secret-Manager `HITL_SIGNING_SECRET` on write modes, bounded Cloud Run `--max-instances`, and active Go worker `/healthz` liveness probes.
+  - Immutable Git SHA pinning (`oisee/odata_mcp_go` **`v1.6.0`** / `176ee05f...`), pooled keep-alive HTTP clients, self-healing anti-scraping `$filter`/`$top` guard, per-user rate limiting, circuit breaker, W3C `traceparent`, optional RFC 8693 IAS token exchange, stable JWT `sub`-claim audit hashing, mandatory Secret-Manager `HITL_SIGNING_SECRET` on write modes, bounded Cloud Run `--max-instances`, and active Go worker `/healthz` liveness probes.
   - **Terraform IaC Export (`terraform/`)** emitted inside every scaffolded bundle alongside `deploy_commands.sh`.
-  - Optional **Google Cloud Model Armor** Layer-2 prompt-injection/PII screening (`MODEL_ARMOR_TEMPLATE`) and importable **Apigee MCP Proxy XML bundle (`apigee-proxy/` + `APIGEE_HANDOFF.md`)**.
+  - Optional **Google Cloud Model Armor** Layer-2 prompt-injection/PII screening (`MODEL_ARMOR_TEMPLATE`) and 1-command **Apigee X MCP Proxy (`apigee-proxy/` + `deploy_apigee_proxy.sh` + `APIGEE_HANDOFF.md`)**.
 - **100% Customer-Owned Runtime & Principal Propagation (`sy-uname`)**: Runs in your own Google Cloud project (`--no-allow-unauthenticated` Cloud Run + Vertex AI Agent Engine + Secret Manager + BigQuery), preserving per-user SAP `PFCG` permissions and `SM20` audit trails With or Without SAP BTP.
 - **Zero-JWT-Leak & Day-1 Read-Only Safety**: Enforces `--read-only` + `READ_ONLY_MODE=true` (`$0` SAP Digital Access document impact on Day-1 pilots), pins SAP ICM TLS certificates (`ssl.CERT_REQUIRED`), scrubs JWTs/cookies across all logs, and streams SAP Digital Access & FinOps telemetry into BigQuery.
 
@@ -50,9 +50,9 @@ python3 setup-wizard/server.py --open   # Opens http://127.0.0.1:8765
 ```
 1. **Pick Industry & Use Case** $\rightarrow$ review recommended SAP OData APIs / ECC BAPIs (or add custom `Z*` APIs) and download `SAP_BASIS_HANDOFF.md`.
 2. **Confirm API Enablement & Autonomy Mode** $\rightarrow$ check off activated SAP APIs (or leave unchecked for Offline Dry-Run) and choose `read_only`, `hitl_crud`, or `autonomous_crud`.
-3. **Select Integration Option** $\rightarrow$ `OAuth No BTP`, `BTP Principal Propagation`, `SAP MCP on BTP`, `SAP Joule A2A`, `Basic Auth (SBX PoC)`, or `ECC RFC / BAPI (App Integration)`.
-4. **Fill Dynamic Endpoints, Secret Manager Names & Optional Enterprise Hardening** $\rightarrow$ zero plaintext passwords; optionally attach a Google Cloud Model Armor template or Apigee MCP Proxy gateway.
-5. **Click "Scaffold & Validate Locally"** $\rightarrow$ generates `<usecase>-sandbox/` (`install_params.json`, `frontdoor_config.json`, `deploy_commands.sh`, `terraform/`, optional `apigee-proxy/`, `ECC_RFC_BAPI_HANDOFF.md`, `VALIDATION_REPORT.md`) and verifies all security/autonomy checks before running any billable cloud command.
+3. **Select Integration Option** $\rightarrow$ `OAuth No BTP`, `BTP Principal Propagation`, `SAP MCP on BTP`, `SAP Joule A2A`, or `Basic Auth (SBX PoC)`.
+4. **Fill Dynamic Endpoints, Secret Manager Names & Optional Enterprise Hardening** $\rightarrow$ zero plaintext passwords; optionally attach a Google Cloud Model Armor template or Apigee X MCP Proxy gateway.
+5. **Click "Validate Configuration" & Download Bundle** $\rightarrow$ generates `<usecase>-sandbox/` (`install_params.json`, `frontdoor_config.json`, `deploy_commands.sh`, `terraform/`, optional `apigee-proxy/` + `deploy_apigee_proxy.sh`, `SAP_POLICY_137800_COMPLIANCE.md`, `VALIDATION_REPORT.md`) and verifies all security/autonomy checks before running any billable cloud command.
 
 ### Option B — Conversational Quickstart in Google Antigravity
 
