@@ -240,11 +240,25 @@ AGENT_DESCRIPTION = os.environ.get(
     "Executes live, user-authorized SAP OData workflows alongside unstructured enterprise documents and BigQuery analytics inside Gemini Enterprise.",
 )
 
+# ==============================================================================
+# EXTENSION POINT: Plug in Non-SAP Data Stores or Peer Tools (Zero SAP Core Edits)
+# ==============================================================================
+# Keep SAP OData MCP tools cleanly isolated above. To ground your SAP agent with
+# unstructured close memos, contracts, policies (GCS/Drive/SharePoint), or
+# enterprise analytics (BigQuery / Snowflake / peer MCPs), append them here:
+#
+#   from google.adk.tools import VertexAiSearchTool
+#   EXTRA_TOOLS = [
+#       VertexAiSearchTool(data_store_id="projects/<PROJ>/locations/global/collections/default_collection/dataStores/<DS_ID>"),
+#   ]
+#
+EXTRA_TOOLS: list[Any] = []
+
 root_agent = LlmAgent(
     name=AGENT_NAME,
     model=Gemini(model=AGENT_MODEL, client_kwargs={"location": AGENT_MODEL_LOCATION}),
     description=AGENT_DESCRIPTION,
     instruction=SYSTEM_INSTRUCTION,
-    tools=sap_odata_toolsets,
+    tools=[*sap_odata_toolsets, *EXTRA_TOOLS],
 )
 

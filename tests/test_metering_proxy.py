@@ -350,6 +350,75 @@ def test_anti_scraping_filter_and_top_guard(monkeypatch):
     ) is None
 
 
+def test_anti_scraping_json_string_params_and_mcp_soft_error(monkeypatch):
+    monkeypatch.setattr(mrp, "MAX_ODATA_TOP", 50)
+    monkeypatch.setattr(mrp, "UPSTREAM_ROUTES", {"journal_items": "http://127.0.0.1:3002/mcp"})
+
+    # 1. odata_mcp_go universal tool sends query options as a JSON-encoded string under `params`
+    assert mrp.check_anti_scraping_mcp(
+        "OData_for_API_JOUR",
+        {
+            "action": "read",
+            "target": "A_JournalEntryItemBasic",
+            "params": json.dumps({"$filter": "CompanyCode eq '1710' and Ledger eq '0L'", "$top": 25}),
+        },
+    ) is None
+
+    # 2. Excessive $top inside JSON-encoded `params` must still be blocked
+    err_str_top = mrp.check_anti_scraping_mcp(
+        "OData_for_API_JOUR",
+        {
+            "action": "read",
+            "target": "A_JournalEntryItemBasic",
+            "params": json.dumps({"$filter": "CompanyCode eq '1710'", "$top": 500}),
+        },
+    )
+    assert err_str_top is not None and "MAX_ODATA_TOP" in err_str_top
+
+    # 3. Universal tool metadata/schema discovery (`action="info"`) must NEVER be blocked
+    assert mrp.check_anti_scraping_mcp(
+        "OData_for_API_JOUR",
+        {"action": "info", "target": "A_JournalEntryItemBasic"},
+    ) is None
+
+    # 4. ASGI self-healing MCP response (default ANTI_SCRAPING_MCP_SOFT_ERROR=True): HTTP 200 + result.isError=True
+    jwt = _make_jwt({"sub": "finance_analyst@corp.com"})
+    unfiltered_rpc = {
+        "jsonrpc": "2.0",
+        "id": 42,
+        "method": "tools/call",
+        "params": {
+            "name": "OData_for_API_JOUR",
+            "arguments": {"action": "read", "target": "A_JournalEntryItemBasic"},
+        },
+    }
+
+    async def _post_rpc():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=mrp.app), base_url="http://test") as c:
+            return await c.post(
+                "/mcp/journal_items",
+                headers={"Authorization": f"Bearer {jwt}"},
+                json=unfiltered_rpc,
+            )
+
+    monkeypatch.setattr(mrp, "ANTI_SCRAPING_MCP_SOFT_ERROR", True)
+    resp_soft = _run(_post_rpc())
+    assert resp_soft.status_code == 200
+    assert resp_soft.headers.get("X-Policy-Decision") == "BLOCKED_UNFILTERED_SCAN"
+    payload = resp_soft.json()
+    assert payload["id"] == 42
+    assert payload["result"]["isError"] is True
+    err_txt = payload["result"]["content"][0]["text"]
+    assert "NOT an SAP PFCG/OAuth failure" in err_txt
+    assert "a_journalentryitembasic" in err_txt.lower()
+
+    # 5. Legacy hard HTTP 403 mode still works when ANTI_SCRAPING_MCP_SOFT_ERROR=False
+    monkeypatch.setattr(mrp, "ANTI_SCRAPING_MCP_SOFT_ERROR", False)
+    resp_hard = _run(_post_rpc())
+    assert resp_hard.status_code == 403
+    assert resp_hard.headers.get("X-Policy-Decision") == "BLOCKED_UNFILTERED_SCAN"
+
+
 def test_w3c_traceparent_and_correlation_id():
     valid_tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
     tp, tid, cid = mrp._resolve_trace_context({"traceparent": valid_tp, "x-correlation-id": "apigee-req-123"})

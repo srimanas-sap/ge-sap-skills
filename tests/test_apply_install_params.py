@@ -157,15 +157,39 @@ def test_enterprise_hardening_apigee_model_armor_and_hitl(tmp_path: pathlib.Path
     assert "sap-hitl-hmac-secret" in deploy_sh
     assert 'SAP_MCP_SKIP_CLOUD_RUN_IAM="true"' in deploy_sh
 
-    # Apigee routing preserved in frontdoor_config.json & valid XML policies generated (incl. Q-PerCallerQuota)
+    # Apigee X routing preserved in frontdoor_config.json & valid XML policies generated (incl. Q-PerCallerQuota)
     assert res["frontdoor_config"]["mcp_cloud_run_url"] == "https://api.enterprise.example.com/sap-mcp"
     assert (target / "APIGEE_HANDOFF.md").is_file()
+    assert (target / "deploy_apigee_proxy.sh").is_file()
     assert (target / "SAP_POLICY_137800_COMPLIANCE.md").is_file()
     assert (target / "apigee-proxy" / "apiproxy" / "policies" / "Q-PerCallerQuota.xml").is_file()
+
+    # Apigee X proxies/default.xml must omit legacy Apigee Edge <VirtualHost>
+    default_proxy_xml = (target / "apigee-proxy" / "apiproxy" / "proxies" / "default.xml").read_text(encoding="utf-8")
+    assert "<VirtualHost>" not in default_proxy_xml
+
+    # Auto-generated deploy_apigee_proxy.sh must pass bash -n and bind gcp-sa-apigee Token Creator IAM
+    import subprocess
+    apigee_sh = (target / "deploy_apigee_proxy.sh").read_text(encoding="utf-8")
+    assert "gcp-sa-apigee.iam.gserviceaccount.com" in apigee_sh
+    assert "roles/iam.serviceAccountTokenCreator" in apigee_sh
+    assert "iamcredentials.googleapis.com" in apigee_sh
+    subprocess.run(["bash", "-n", str(target / "deploy_apigee_proxy.sh")], check=True)
+
+    apigee_handoff = (target / "APIGEE_HANDOFF.md").read_text(encoding="utf-8")
+    assert "VerifyAPIKey" in apigee_handoff
+    assert "Internal-Only Apigee PSC" in apigee_handoff
+
     compliance_md = (target / "SAP_POLICY_137800_COMPLIANCE.md").read_text(encoding="utf-8")
     assert "Ref Arch `137800`" in compliance_md
     assert "RFC 8693" in compliance_md
     assert "Q-PerCallerQuota" in compliance_md
+    assert "Shared Responsibility Matrix" in compliance_md
+
+    agent_src = (target / "agent.py").read_text(encoding="utf-8")
+    assert "EXTENSION POINT" in agent_src
+    assert "EXTRA_TOOLS" in agent_src
+
     xml_files = list((target / "apigee-proxy").rglob("*.xml"))
     assert len(xml_files) >= 7
     for xf in xml_files:
@@ -205,7 +229,7 @@ def test_basis_handoff_completeness_across_options():
                 "slug": "supplier_invoice",
                 "service_name": "API_SUPPLIERINVOICE_PROCESS_SRV",
                 "odata_path": "/sap/opu/odata/sap/API_SUPPLIERINVOICE_PROCESS_SRV/",
-                "oauth_scope": "ZAPI_SUPPLIERINVOICE_PROCESS_0001",
+                "oauth_scope": "ZAPI_SUPPLIERINVOICE_PROCESS_SRV_0001",
                 "pfcg_objects": "M_RECH_BUK, M_RECH_WRK",
                 "verbs": ["read", "create", "update"],
                 "selected": True,
@@ -227,6 +251,9 @@ def test_basis_handoff_completeness_across_options():
     for token in (
         "/n/IWFND/MAINT_SERVICE",
         "/nSICF",
+        "/IWFND/R_OAUTH_SCOPES",
+        "/IWFND/CL_SODATA_HTTP_HANDLER",
+        "OA2_SD_SC",
         "M_RECH_BUK",
         "F_BKPF_BUK",
         "`ACTVT 01/02/03`",
@@ -301,7 +328,7 @@ def test_trial_balance_cfin_scaffold_and_hints(tmp_path: pathlib.Path):
                 "slug": "journal_items",
                 "service_name": "API_JOURNALENTRYITEMBASIC_SRV",
                 "odata_path": "/sap/opu/odata/sap/API_JOURNALENTRYITEMBASIC_SRV/",
-                "oauth_scope": "ZAPI_JOURNALENTRYITEMBASIC_0001",
+                "oauth_scope": "ZAPI_JOURNALENTRYITEMBASIC_SRV_0001",
                 "pfcg_objects": "F_BKPF_BUK, F_FAGL_LDR",
                 "verbs": ["read"],
                 "selected": True,
@@ -317,5 +344,9 @@ def test_trial_balance_cfin_scaffold_and_hints(tmp_path: pathlib.Path):
     basis_md = (target / "SAP_BASIS_HANDOFF.md").read_text(encoding="utf-8")
     assert "C_TRIALBALANCE_CDS" in basis_md
     assert "S_RS_COMP" in basis_md
+    ts_md = (target / "TROUBLESHOOTING.md").read_text(encoding="utf-8")
+    assert "/IWFND/CL_SODATA_HTTP_HANDLER" in ts_md
+    assert "/IWFND/R_OAUTH_SCOPES" in ts_md
+    assert "GoogleTokenGenerationFailure" in ts_md
 
 

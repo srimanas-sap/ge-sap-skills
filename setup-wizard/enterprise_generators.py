@@ -10,6 +10,7 @@ Modular generators for enterprise production artifacts emitted by Setup Studio:
 from __future__ import annotations
 
 import json
+import os
 import pathlib
 import re
 from typing import Any
@@ -825,7 +826,6 @@ def generate_apigee_mcp_bundle(
   </PreFlow>
   <HTTPProxyConnection>
     <BasePath>{xml_escape(apigee_proxy_path)}</BasePath>
-    <VirtualHost>secure</VirtualHost>
   </HTTPProxyConnection>
   <RouteRule name="cloudrun-mcp-route">
     <TargetEndpoint>cloudrun-mcp</TargetEndpoint>
@@ -905,36 +905,161 @@ def generate_apigee_mcp_bundle(
         fp.write_text(xml_body, encoding="utf-8")
         written.append(f"apigee-proxy/apiproxy/{rel_path}")
 
+    deploy_apigee_sh = f"""#!/usr/bin/env bash
+set -euo pipefail
+
+# One-command Apigee X MCP Proxy Deployment ({proxy_name})
+# Usage:
+#   bash deploy_apigee_proxy.sh                     # uses APIGEE_ENV=eval & auto-discovers CLOUD_RUN_URL
+#   APIGEE_ENV=prod bash deploy_apigee_proxy.sh     # deploy to a specific Apigee X environment
+
+PROJECT_ID="${{PROJECT_ID:-{proj}}}"
+REGION="${{REGION:-{region}}}"
+CR_SVC="${{CR_SVC:-{cr_svc}}}"
+PROXY_NAME="${{PROXY_NAME:-{proxy_name}}}"
+APIGEE_ENV="${{APIGEE_ENV:-eval}}"
+APIGEE_SA_NAME="${{APIGEE_SA_NAME:-apigee-sap-mcp-sa}}"
+APIGEE_SA="${{APIGEE_SA_NAME}}@${{PROJECT_ID}}.iam.gserviceaccount.com"
+APIGEE_BASE_URL="${{APIGEE_BASE_URL:-{apigee_base}}}"
+APIGEE_PROXY_PATH="${{APIGEE_PROXY_PATH:-{apigee_proxy_path}}}"
+
+echo "🔍 [1/5] Resolving live Cloud Run URL for '${{CR_SVC}}'..."
+CR_URL="${{1:-$(gcloud run services describe "${{CR_SVC}}" --project="${{PROJECT_ID}}" --region="${{REGION}}" --format="value(status.url)")}}"
+if [[ -z "${{CR_URL}}" ]]; then
+  echo "❌ Could not resolve Cloud Run URL. Run 'bash deploy_commands.sh --stage mcp' first." >&2
+  exit 1
+fi
+echo "   ✅ Cloud Run target: ${{CR_URL}}"
+
+echo "🛠️  [2/5] Updating apigee-proxy/apiproxy/targets/cloudrun-mcp.xml..."
+python3 - "${{CR_URL}}" <<'PY'
+import pathlib, re, sys
+url = sys.argv[1].rstrip("/")
+t = pathlib.Path("apigee-proxy/apiproxy/targets/cloudrun-mcp.xml")
+txt = t.read_text(encoding="utf-8")
+txt = re.sub(r"<URL>.*?</URL>", f"<URL>{{url}}</URL>", txt)
+txt = re.sub(r"<Audience>.*?</Audience>", f"<Audience>{{url}}</Audience>", txt)
+t.write_text(txt, encoding="utf-8")
+PY
+
+echo "🔐 [3/5] Ensuring Apigee Runtime SA, Cloud Run Invoker & gcp-sa-apigee Token Creator IAM..."
+gcloud services enable iamcredentials.googleapis.com --project="${{PROJECT_ID}}" --quiet
+if ! gcloud iam service-accounts describe "${{APIGEE_SA}}" --project="${{PROJECT_ID}}" >/dev/null 2>&1; then
+  gcloud iam service-accounts create "${{APIGEE_SA_NAME}}" \\
+    --display-name="Apigee SAP MCP Runtime SA" \\
+    --project="${{PROJECT_ID}}"
+fi
+
+PROJECT_NUMBER="$(gcloud projects describe "${{PROJECT_ID}}" --format='value(projectNumber)')"
+gcloud iam service-accounts add-iam-policy-binding "${{APIGEE_SA}}" \\
+  --project="${{PROJECT_ID}}" \\
+  --member="serviceAccount:service-${{PROJECT_NUMBER}}@gcp-sa-apigee.iam.gserviceaccount.com" \\
+  --role="roles/iam.serviceAccountTokenCreator" \\
+  --quiet >/dev/null
+
+gcloud run services add-iam-policy-binding "${{CR_SVC}}" \\
+  --project="${{PROJECT_ID}}" \\
+  --region="${{REGION}}" \\
+  --member="serviceAccount:${{APIGEE_SA}}" \\
+  --role="roles/run.invoker" \\
+  --quiet >/dev/null
+
+echo "📦 [4/5] Zipping, importing & deploying '${{PROXY_NAME}}' to Apigee env '${{APIGEE_ENV}}'..."
+rm -f "${{PROXY_NAME}}.zip"
+(cd apigee-proxy && zip -q -r "../${{PROXY_NAME}}.zip" apiproxy)
+
+TOKEN="$(gcloud auth print-access-token)"
+REV="$(curl -sS -X POST \\
+  -H "Authorization: Bearer ${{TOKEN}}" \\
+  -F "file=@${{PROXY_NAME}}.zip" \\
+  "https://apigee.googleapis.com/v1/organizations/${{PROJECT_ID}}/apis?name=${{PROXY_NAME}}&action=import" \\
+  | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('revision') or '')")"
+if [[ -z "${{REV}}" ]]; then
+  echo "❌ Apigee proxy import failed. Verify Apigee org '${{PROJECT_ID}}' is active." >&2
+  exit 1
+fi
+echo "   ✅ Imported revision: ${{REV}}"
+
+curl -fsS -X POST \\
+  -H "Authorization: Bearer ${{TOKEN}}" \\
+  "https://apigee.googleapis.com/v1/organizations/${{PROJECT_ID}}/environments/${{APIGEE_ENV}}/apis/${{PROXY_NAME}}/revisions/${{REV}}/deployments?override=true&serviceAccount=${{APIGEE_SA}}"
+echo ""
+
+echo "⏳ [5/5] Waiting 20s for Apigee deployment & IAM propagation, then running smoke checks..."
+sleep 20
+HEALTH_CODE="$(curl -s -o /tmp/apigee_health.json -w "%{{http_code}}" "${{APIGEE_BASE_URL}}${{APIGEE_PROXY_PATH}}/health" || true)"
+UNAUTH_CODE="$(curl -s -o /dev/null -w "%{{http_code}}" -X POST "${{APIGEE_BASE_URL}}${{APIGEE_PROXY_PATH}}/mcp/healthcheck" || true)"
+echo "   GET  ${{APIGEE_BASE_URL}}${{APIGEE_PROXY_PATH}}/health -> HTTP ${{HEALTH_CODE}}"
+echo "   POST ${{APIGEE_BASE_URL}}${{APIGEE_PROXY_PATH}}/mcp/healthcheck (unauth) -> HTTP ${{UNAUTH_CODE}} (expect 401/404)"
+if [[ "${{HEALTH_CODE}}" == "200" ]]; then
+  echo "✅ Apigee X MCP Proxy is LIVE! Next: run 'bash deploy_commands.sh --stage agent && bash deploy_commands.sh --stage frontdoor'"
+else
+  echo "⚠️  Health returned HTTP ${{HEALTH_CODE}}. If Apigee managed TLS cert or IAM is still propagating, wait 30s and re-run:"
+  echo "    curl -i ${{APIGEE_BASE_URL}}${{APIGEE_PROXY_PATH}}/health"
+fi
+"""
+    apigee_sh_path = target_dir / "deploy_apigee_proxy.sh"
+    apigee_sh_path.write_text(deploy_apigee_sh, encoding="utf-8")
+    os.chmod(apigee_sh_path, 0o755)
+    written.append("deploy_apigee_proxy.sh")
+
     handoff = f"""# Apigee MCP Governance Handoff — `{proxy_name}`
 
-This deployment is configured to front private Cloud Run (`{cr_svc}`) with **Google Cloud Apigee** as the centralized enterprise MCP gateway (`enterprise_gateway=apigee_mcp`), aligned to **SAP Architecture Center Ref Arch `137800` Pattern 1**.
+This deployment is configured to front private Cloud Run (`{cr_svc}`) with **Google Cloud Apigee X** as the centralized enterprise MCP gateway (`enterprise_gateway=apigee_mcp`), aligned to **SAP Architecture Center Ref Arch `137800` Pattern 1**.
 
 ## Architecture Flow
 1. **Gemini Enterprise / ADK Agent Engine** calls `{apigee_base}{apigee_proxy_path}/mcp/<service_slug>` carrying the logged-in user's delegated SAP OAuth 2.0 `Authorization: Bearer ...` header.
-2. **Apigee Proxy (`{proxy_name}`)** enforces `SA-SpikeArrest` (120/min global) + `Q-PerCallerQuota` (60/min per caller), injects `X-Correlation-ID` (`{{messageid}}`) while preserving W3C `traceparent` & StreamableHTTP streaming, keeps the user's SAP `Authorization` header intact, and mints a Google OIDC ID token into **`X-Serverless-Authorization`** (`<GoogleIDToken>`) using the Apigee deployment Service Account.
+2. **Apigee X Proxy (`{proxy_name}`)** enforces `SA-SpikeArrest` (120/min global) + `Q-PerCallerQuota` (60/min per caller), injects `X-Correlation-ID` (`{{messageid}}`) while preserving W3C `traceparent` & StreamableHTTP streaming, keeps the user's SAP `Authorization` header intact, and mints a Google OIDC ID token into **`X-Serverless-Authorization`** (`<GoogleIDToken>`) using the Apigee deployment Service Account.
 3. **Private Cloud Run (`{cr_svc}`, `--no-allow-unauthenticated`)** validates the Apigee `X-Serverless-Authorization` IAM token, enforces Per-User Rate Limiting, Automatic Circuit Breaker, Anti-Scraping `$filter` Guard, Autonomy/SoD/Model Armor/Metering, and calls SAP (`sy-uname` / `PFCG`).
 
-## Deployment Steps (Apigee Platform Team)
+## One-Command Deployment (Recommended — Zero `apigeecli` Required)
+After running `bash deploy_commands.sh --stage bootstrap && bash deploy_commands.sh --stage mcp`:
+
+```bash
+# Automatically patches CLOUD_RUN_URL, enables iamcredentials.googleapis.com,
+# grants roles/iam.serviceAccountTokenCreator to service-<PROJECT_NUMBER>@gcp-sa-apigee.iam.gserviceaccount.com
+# (prevents GoogleTokenGenerationFailure), grants roles/run.invoker, deploys via Apigee REST API, and smoke-tests /health:
+APIGEE_ENV=eval bash deploy_apigee_proxy.sh
+```
+
+Then finish deploying ADK Agent Engine & Gemini Enterprise Front Door:
+```bash
+bash deploy_commands.sh --stage agent
+bash deploy_commands.sh --stage frontdoor
+```
+
+## Manual Deployment Steps (Apigee Platform Team / `apigeecli`)
 1. **Deploy Private Cloud Run First** (`bash deploy_commands.sh --stage mcp` or `terraform apply`) and note the exact `CLOUD_RUN_URL`.
-2. **Update Target URL**: Replace `{cloud_run_target}` in `apigee-proxy/apiproxy/targets/cloudrun-mcp.xml` (both `<URL>` and `<Audience>`) with your exact `CLOUD_RUN_URL`.
-3. **Grant Private Cloud Run IAM to Apigee Runtime SA** (`0% allUsers`):
+2. **Update Target URL**: Replace `{cloud_run_target}` in `apigee-proxy/apiproxy/targets/cloudrun-mcp.xml` (both `<URL>` and `<Audience>`) with your exact `CLOUD_RUN_URL`. Note: `proxies/default.xml` intentionally omits legacy Apigee Edge `<VirtualHost>` so Apigee X binds cleanly to your Environment Group.
+3. **Grant Required IAM Bindings (`0% allUsers` + `GoogleIDToken` Minting)**:
    ```bash
+   PROJECT_NUMBER="$(gcloud projects describe "{proj}" --format='value(projectNumber)')"
+   gcloud services enable iamcredentials.googleapis.com --project="{proj}"
+   gcloud iam service-accounts add-iam-policy-binding "apigee-sap-mcp-sa@{proj}.iam.gserviceaccount.com" \\
+     --project="{proj}" \\
+     --member="serviceAccount:service-${{PROJECT_NUMBER}}@gcp-sa-apigee.iam.gserviceaccount.com" \\
+     --role="roles/iam.serviceAccountTokenCreator"
    gcloud run services add-iam-policy-binding "{cr_svc}" \\
      --project="{proj}" --region="{region}" \\
-     --member="serviceAccount:<APIGEE_RUNTIME_SA>@{proj}.iam.gserviceaccount.com" \\
+     --member="serviceAccount:apigee-sap-mcp-sa@{proj}.iam.gserviceaccount.com" \\
      --role="roles/run.invoker"
    ```
 4. **Zip & Deploy Proxy Bundle via `apigeecli` (or Cloud Console → Apigee → Proxies)**:
    ```bash
    (cd apigee-proxy && zip -r ../{proxy_name}.zip apiproxy)
    apigeecli apis create bundle -o "{proj}" -n "{proxy_name}" -p "{proxy_name}.zip" --default-token
-   apigeecli apis deploy -o "{proj}" -e "<APIGEE_ENV>" -n "{proxy_name}" -s "<APIGEE_RUNTIME_SA>@{proj}.iam.gserviceaccount.com" --ovr --default-token
+   apigeecli apis deploy -o "{proj}" -e "<APIGEE_ENV>" -n "{proxy_name}" -s "apigee-sap-mcp-sa@{proj}.iam.gserviceaccount.com" --ovr --default-token
    ```
-5. **Optional — SAP Ref Arch `137800` Agent Identity (RFC 8693 Token Exchange via SAP IAS, Zero BTP IS)**:
+5. **Production CISO Hardening (Northbound Apigee Edge Protection)**:
+   - While Private Cloud Run strictly rejects unauthenticated requests (`HTTP 401` without a valid SAP OAuth token), **Production deployments should also lock down Apigee's northbound ingress** using one or more of:
+     - **Private / Internal-Only Apigee PSC + Internal HTTPS Load Balancer** (zero public internet exposure — preferred for Fortune 500 production).
+     - **Apigee `VerifyAPIKey` / `VerifyJWT` policy** (in `PreFlow` before `SA-SpikeArrest`) so only authorized Vertex AI Agent Engine apps can invoke `{apigee_proxy_path}` (pass via `X-API-Key` custom header from `agent.py`).
+     - **Google Cloud Armor** IP allowlist & WAF rules on the External HTTPS Load Balancer fronting Apigee.
+6. **Optional — SAP Ref Arch `137800` Agent Identity (RFC 8693 Token Exchange via SAP IAS, Zero BTP IS)**:
    - To eliminate raw token passthrough and attach explicit calling-agent identity alongside user context, either:
      - **Option A (Cloud Run Proxy Native)**: Set `AUTH_MODE=token_exchange`, `TOKEN_EXCHANGE_URL=https://<tenant>.accounts.ondemand.com/oauth2/token`, `TOKEN_EXCHANGE_CLIENT_ID=<IAS_AGENT_CLIENT_ID>`, and mount Secret Manager `TOKEN_EXCHANGE_CLIENT_SECRET` on `{cr_svc}` (already built into `metering_reverse_proxy.py`!), **or**
      - **Option B (Apigee Edge ServiceCallout)**: Add a `ServiceCallout` policy before `AM-ForwardSapAuth` POSTing `grant_type=urn:ietf:params:oauth:grant-type:token-exchange` with `subject_token` to SAP IAS and replacing the outbound `Authorization` header with the exchanged token.
-6. **Register in Google Cloud API Hub / Apigee MCP Catalog** *(optional)* for centralized tool discovery, quota policies, and enterprise API governance.
+7. **Register in Google Cloud API Hub / Apigee MCP Catalog** *(optional)* for centralized tool discovery, quota policies, and enterprise API governance.
 """
     (target_dir / "APIGEE_HANDOFF.md").write_text(handoff, encoding="utf-8")
     written.append("APIGEE_HANDOFF.md")
@@ -1097,23 +1222,33 @@ def render_sap_policy_137800_compliance(params: dict[str, Any]) -> str:
 | Governance Control | SAP Policy / `137800` Requirement | Implementation in This Deployment | Status |
 | :--- | :--- | :--- | :--- |
 | **Published APIs Only** | Use only documented SAP Business Accelerator Hub APIs (no undocumented RFC/table scraping). | Curated {len(apis)} standard published OData API(s): {api_names}. | Confirmed Enabled |
-| **Anti-Scraping & Bulk Extraction Guard (Sec. 2.2.2b)** | Prevent mass extraction / unfiltered scans on high-volume ERP tables (`ACDOCA`, `BSEG`, `MSEG`). | Hard two-layer proxy wall (`check_anti_scraping_mcp` + `_loopback_sap_egress`) blocks unfiltered queries on high-volume entities and enforces `ODATA_MAX_ITEMS={max_items}` / `MAX_ODATA_TOP` ceiling. | Confirmed Enabled |
-| **AuthN, AuthZ & Secrets Hygiene** | Authenticate every inbound & outbound call; no long-lived credentials in MCP servers. | Private Cloud Run (`--no-allow-unauthenticated`, `0% allUsers`), per-user SAP `PFCG` enforcement, short-lived OAuth tokens (`900`s), secrets strictly in Google Secret Manager. | Confirmed Enabled |
+| **Anti-Scraping & Bulk Extraction Guard (Sec. 2.2.2b)** | Prevent mass extraction / unfiltered scans on high-volume ERP tables (`ACDOCA`, `BSEG`, `MSEG`). | Two-layer proxy wall: self-healing MCP JSON-RPC `isError: true` guidance (`check_anti_scraping_mcp`, supporting stringified `params` & universal discovery) + hard HTTP `403` egress enforcement (`_loopback_sap_egress`) with `ODATA_MAX_ITEMS={max_items}` / `MAX_ODATA_TOP` ceiling. | Confirmed Enabled |
+| **AuthN, AuthZ & Secrets Hygiene** | Authenticate every inbound & outbound call; no long-lived credentials in MCP servers. | Private Cloud Run (`--no-allow-unauthenticated`, `0% allUsers`), per-user SAP `PFCG` enforcement, short-lived OAuth tokens (`900`s), secrets strictly in Google Secret Manager.{' For Prod Apigee ingress, add `VerifyAPIKey`/Cloud Armor or Internal PSC (see `APIGEE_HANDOFF.md`).' if has_apigee else ''} | Confirmed Enabled |
 | **Agent Identity & Token Exchange (RFC 8693)** | Attribute calls to calling agent + retain user context; avoid unconstrained raw token passthrough. | {agent_id_impl} | {agent_id_status} |
 | **Rate Limiting, Quotas & Circuit Breakers** | Protect SAP ICM from runaway agent loops; do not exceed underlying SAP API quotas. | {apigee_cell} | Confirmed Enabled |
 | **Input Validation & OWASP MCP Top 10** | Validate/sanitize untrusted AI tool arguments; mitigate prompt injection & unauthorized writes. | {ma_cell} | Confirmed Enabled |
 | **Transport Security (TLS 1.2+)** | Strict HTTPS end-to-end; zero plain HTTP exposure. | Strict TLS verification (`ssl.CERT_REQUIRED` pinned to `/nSTRUST` cert or Public CA); Direct VPC / Apigee / HTTPS-only ingress. | Confirmed Enabled |
-| **Observability, Tracing & Audit** | Log caller identity, tool, SAP API, status, latency (redact PII/tokens); propagate W3C `traceparent`. | Zero-JWT-Leak structured telemetry to Cloud Logging & **BigQuery audit/FinOps sink**, end-to-end W3C `traceparent` + `X-Correlation-ID` forwarded to SAP, Cloud Monitoring `403`/`5xx`/latency alerts. | Confirmed Enabled |
+| **Observability, Tracing & Audit** | Log caller identity, tool, SAP API, status, latency (redact PII/tokens); propagate W3C `traceparent`. | Zero-JWT-Leak structured telemetry to Cloud Logging & **BigQuery audit/FinOps sink**, end-to-end W3C `traceparent` + `X-Correlation-ID` forwarded to SAP (correlating Gemini Enterprise → Apigee → BigQuery → SAP `SM20`), Cloud Monitoring `403`/`5xx`/latency alerts. | Confirmed Enabled |
 | **Autonomy & Transaction Safety (Sec. 2.2.2a)** | Prevent uncontrolled autonomous AI mutation loops against ERP records. | {write_posture}. Every billable write is metered in BigQuery (`SAP Digital Access` tracking). | Confirmed Enabled |
 
 ---
 
-## 2. Customer Operational Responsibilities (`Ref Arch 137800` Pattern 1)
+## 2. Shared Responsibility Matrix (ARB & CISO Sign-Off)
+
+| Architectural Layer | Managed By | Support & Governance Scope |
+| :--- | :--- | :--- |
+| **Gemini Enterprise, Vertex AI Agent Engine, Apigee X, Cloud Run, Secret Manager, BigQuery** | **Google Cloud** | Managed cloud runtime SLA, IAM/OIDC enforcement, VPC networking, and Cloud KMS encryption. |
+| **BYO-MCP Container (`oisee/odata_mcp_go` + `metering_reverse_proxy.py`) & Apigee Proxy XML** | **Customer Platform / AI Engineering** | Customer-operated OSS workload (Ref Arch `137800` Pattern 1): version pinning, security patching, quota tuning, northbound Apigee `VerifyAPIKey`/PSC policy. |
+| **SAP S/4HANA / ECC OData APIs, `/nSOAUTH2`, `/nPFCG`, `/nSTRUST`, `/nSICF`, `SM20`** | **Customer SAP Basis & Security (backed by SAP Support)** | Underlying SAP OData API lifecycle, per-user `PFCG` authorization boundaries, TLS cert renewal, and SAP licensing/Order Form compliance. |
+
+---
+
+## 3. Customer Operational Responsibilities (`Ref Arch 137800` Pattern 1)
 
 Under SAP API Policy FAQ Q56 and Ref Arch `137800`, third-party / customer-operated MCP servers are permitted without SAP BTP Integration Suite or Joule, with the customer platform team owning operational lifecycle for the MCP layer:
 
 - [ ] **MCP Spec & Runtime Patching**: Track `oisee/odata_mcp_go` releases and MCP specification updates (breaking spec revisions require updating the pinned commit SHA in `Dockerfile` and re-running `pytest` + dry-run validation).
-- [ ] **SAP Support Boundary**: SAP Support covers the underlying SAP S/4HANA OData APIs; the customer's cloud/platform engineering team owns the Cloud Run BYO-MCP container and Apigee proxy.
+- [ ] **Apigee Northbound Prod Lock-Down**: Before Production, add `VerifyAPIKey` / `VerifyJWT`, Cloud Armor IP allowlist, or Internal-Only Apigee PSC so `/sap-mcp` is unreachable from untrusted internet callers.
 - [ ] **SAP API Quota Alignment**: Confirm `RATE_LIMIT_PER_USER_PER_MIN` (`60`/min), `MAX_CONCURRENT_SAP_CALLS` (`{max_conc}`), and Apigee `SA-SpikeArrest` / `Q-PerCallerQuota` sit strictly within your SAP ICM / Gateway capacity limits.
 - [ ] **Optional IAS Agent Identity Upgrade**: If internal security review requires RFC 8693 token exchange (non-passthrough) on Option 1 (`nobtp`), register the agent client in **SAP Cloud Identity Services (IAS)** and enable `AUTH_MODE=token_exchange` + Secret Manager `TOKEN_EXCHANGE_CLIENT_SECRET` (zero BTP IS license required).
 - [ ] **Contractual Verification**: Confirm with Procurement/Legal whether SAP API Policy Section 2.2.2 is incorporated into the target SAP S/4HANA / RISE agreement.

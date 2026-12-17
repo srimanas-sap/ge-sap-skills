@@ -1,13 +1,30 @@
 /**
- * Industry-Indexed SAP Use-Case -> OData API Catalog & 4 Integration Options
+ * Industry-Indexed SAP Use-Case -> OData API Catalog & Integration Options
  * Synchronized with .agents/skills/sap-usecase-api-advisor/references/sap_usecase_api_catalog.md
  */
+
+/**
+ * Derive the deterministic SAP Gateway CHAR 40 OAuth 2.0 Scope ID (`/IWFND/MED_MDL_SRG_IDENTIFIER`).
+ * Format: `Z<base[:34]>_<ver4>` (or `<base[:35]>_<ver4>` if already Z-prefixed).
+ */
+export function deriveSapOAuthScope(serviceName) {
+  const raw = String(serviceName || '').trim().toUpperCase();
+  if (!raw) return '';
+  const [basePart, verPart = '0001'] = raw.split(';V=');
+  const cleanBase = basePart.replace(/[^A-Z0-9_]/g, '');
+  const cleanVer = (verPart.replace(/[^0-9]/g, '') || '0001').padStart(4, '0').slice(-4);
+  const prefix = cleanBase.startsWith('Z') ? '' : 'Z';
+  const maxBase = 35 - prefix.length;
+  return `${prefix}${cleanBase.slice(0, maxBase)}_${cleanVer}`;
+}
 
 export const INTEGRATION_OPTIONS = [
   {
     id: 'nobtp',
     label: 'OAuth 2.0 Direct (No SAP BTP)',
     shortLabel: 'OAuth No BTP',
+    maturity: 'verified',
+    maturityLabel: 'Live-Verified (S/4HANA + Apigee)',
     badge: 'Cloud Run BYO-MCP · Native ABAP SOAUTH2 · $0 BTP',
     icon: 'bolt',
     defaultPattern: 'adk_agent_engine',
@@ -28,6 +45,8 @@ export const INTEGRATION_OPTIONS = [
     id: 'btp_pp',
     label: 'SAP BTP Principal Propagation (XSUAA + Destination + Cloud Connector)',
     shortLabel: 'BTP Principal Propagation',
+    maturity: 'verified',
+    maturityLabel: 'Live-Verified (BTP PP)',
     badge: 'Cloud Run BYO-MCP · AUTH_MODE=btp_pp · SCC CERTRULE',
     icon: 'verified_user',
     defaultPattern: 'adk_agent_engine',
@@ -48,6 +67,8 @@ export const INTEGRATION_OPTIONS = [
     id: 'sap_mcp_btp',
     label: 'Managed SAP MCP Gateway on SAP BTP',
     shortLabel: 'SAP MCP on BTP',
+    maturity: 'preview',
+    maturityLabel: 'Preview · Template',
     badge: 'BTP-Hosted MCP · Skips Cloud Run · ADK or Direct Connector',
     icon: 'hub',
     defaultPattern: 'adk_agent_engine',
@@ -68,6 +89,8 @@ export const INTEGRATION_OPTIONS = [
     id: 'joule_a2a',
     label: 'Open Agent2Agent (A2A) Federation with SAP Joule',
     shortLabel: 'SAP Joule A2A',
+    maturity: 'preview',
+    maturityLabel: 'Preview · Template',
     badge: 'Open A2A (/.well-known/agent.json) · Skips Cloud Run & ADK',
     icon: 'swap_horiz',
     defaultPattern: 'joule_a2a',
@@ -89,6 +112,8 @@ export const INTEGRATION_OPTIONS = [
     id: 'basic_sbx',
     label: 'SAP Basic Auth — Sandbox / PoC Only (No SOAUTH2 / No BTP)',
     shortLabel: 'Basic Auth (SBX PoC)',
+    maturity: 'verified',
+    maturityLabel: 'Live-Verified (SBX Only)',
     badge: 'SBX / PoC Only · Non-Prod · Fastest 15-Min Demo',
     icon: 'science',
     defaultPattern: 'adk_agent_engine',
@@ -111,6 +136,8 @@ export const INTEGRATION_OPTIONS = [
     id: 'app_integration_rfc',
     label: 'Google Cloud Application Integration (SAP ECC 6.0 RFC / BAPI)',
     shortLabel: 'ECC RFC / BAPI (App Int.)',
+    maturity: 'preview',
+    maturityLabel: 'Preview · Template',
     badge: 'Zero ABAP /nSEGW · sapjco3 + SNC · Skips Cloud Run',
     icon: 'cable',
     defaultPattern: 'adk_agent_engine',
@@ -328,6 +355,7 @@ export const INDUSTRY_USE_CASES = [
     id: 'finance_duplicate_invoice',
     industry: 'Finance & Procurement (AP / AR)',
     name: 'Duplicate Invoice Detection & 3-Way Match Audit',
+    maturity: 'verified',
     icon: 'receipt_long',
     summary:
       'Detect potential duplicate supplier invoices across MM (MIRO) and FI (FB60), verify 3-way PO/GR match, and check supplier Double-Invoice flags before F110 payment runs.',
@@ -347,7 +375,7 @@ export const INDUSTRY_USE_CASES = [
         slug: 'supplier_invoice',
         service_name: 'API_SUPPLIERINVOICE_PROCESS_SRV',
         odata_path: '/sap/opu/odata/sap/API_SUPPLIERINVOICE_PROCESS_SRV/',
-        oauth_scope: 'ZAPI_SUPPLIERINVOICE_PROCESS_0001',
+        oauth_scope: 'ZAPI_SUPPLIERINVOICE_PROCESS_SRV_0001',
         pfcg_objects: 'M_RECH_BUK, M_RECH_WRK',
         entities: 'A_SupplierInvoice, A_SuplrInvcItemPurOrdRef',
         default_verbs: ['read', 'create', 'update']
@@ -365,7 +393,7 @@ export const INDUSTRY_USE_CASES = [
         slug: 'purchase_order',
         service_name: 'API_PURCHASEORDER_PROCESS_SRV',
         odata_path: '/sap/opu/odata/sap/API_PURCHASEORDER_PROCESS_SRV/',
-        oauth_scope: 'ZAPI_PURCHASEORDER_PROCESS_0001',
+        oauth_scope: 'ZAPI_PURCHASEORDER_PROCESS_SRV_0001',
         pfcg_objects: 'M_BEST_BUK, M_BEST_EKG, M_BEST_EKO',
         entities: 'A_PurchaseOrder, A_PurchaseOrderItem',
         default_verbs: ['read']
@@ -394,15 +422,16 @@ export const INDUSTRY_USE_CASES = [
     id: 'finance_trial_balance_cfin',
     industry: 'Finance & Record-to-Report (FI-GL / CFIN)',
     name: 'Trial Balance Report & Multi-Ledger Close Triage',
+    maturity: 'verified',
     icon: 'account_balance',
     summary:
       'Generate real-time Trial Balances (Opening, Debits, Credits, Ending) across ledgers, company codes, profit centers, and currencies on SAP S/4HANA / Central Finance (ACDOCA), with line-item flux drill-down.',
     ecc_equivalent:
       'Wrap BAPI_GL_GETGLACCPERIODBALANCES, BAPI_GL_GETGLACCBALANCE, BAPI_GL_ACC_GETDETAIL, and BAPI_COMPANYCODE_GETLIST via /nSEGW or Application Integration RFC.',
     customizing_notes: [
-      "Always pass P_FromPostingDate + P_ToPostingDate, filter by Ledger (e.g. '0L') + CompanyCode, and specify an explicit $select list on C_TRIALBALANCE_CDS (StartingBalanceAmtInCoCodeCrcy, DebitAmountInCoCodeCrcy, CreditAmountInCoCodeCrcy, EndingBalanceAmtInCoCodeCrcy, and *InGlobalCrcy) to prevent HANA memory overflows.",
-      'Use API_JOURNALENTRYITEMBASIC_SRV (ACDOCA Ledger View) — not BSEG Entry View — for line-item drill-downs so parallel-ledger, FX valuation, and CFIN adjustments reconcile to the penny with C_TRIALBALANCE_CDS.',
-      'For C_TRIALBALANCE_CDS (Fiori F0996A / C_TRIALBALANCEQ0001), grant S_RS_COMP (ACTVT 03, 16), verify fiscal year balance carryforward (FAGLGVTR) is complete, and pad numeric GLAccount and ProfitCenter keys to 10 characters (ALPHA).'
+      "Prefer API_JOURNALENTRYITEMBASIC_SRV (A_JournalEntryItemBasic — ACDOCA Ledger View) filtered by CompanyCode + Ledger (e.g. '0L') + explicit $select and $top <= 50 for live multi-ledger balance aggregation, line-item flux drill-down, and Profit Center close triage.",
+      'Enrich G/L Account names via API_GLACCOUNTINCHARTOFACCOUNTS_SRV (YCOA / ChartOfAccounts), Company Code metadata via API_COMPANYCODE_SRV, and Profit Center ownership via API_PROFITCENTER_SRV.',
+      'For pre-activated CDS views like C_TRIALBALANCE_CDS (Fiori F0996A), run /nSA38 -> /IWFND/R_OAUTH_SCOPES if ZC_TRIALBALANCE_CDS_0001 is missing in /nSOAUTH2, grant S_RS_COMP (ACTVT 03, 16), and pad numeric GLAccount/ProfitCenter keys to 10 chars (ALPHA).'
     ],
     future_plugins: [
       'Account reconciliation & close-task platforms (e.g. BlackLine)',
@@ -423,7 +452,7 @@ export const INDUSTRY_USE_CASES = [
         slug: 'journal_items',
         service_name: 'API_JOURNALENTRYITEMBASIC_SRV',
         odata_path: '/sap/opu/odata/sap/API_JOURNALENTRYITEMBASIC_SRV/',
-        oauth_scope: 'ZAPI_JOURNALENTRYITEMBASIC_0001',
+        oauth_scope: 'ZAPI_JOURNALENTRYITEMBASIC_SRV_0001',
         pfcg_objects: 'F_BKPF_BUK, F_BKPF_KOA, F_FAGL_LDR, K_PCA',
         entities: 'A_JournalEntryItemBasic (ACDOCA Ledger View Drill-Down)',
         default_verbs: ['read']
@@ -432,7 +461,7 @@ export const INDUSTRY_USE_CASES = [
         slug: 'gl_accounts',
         service_name: 'API_GLACCOUNTINCHARTOFACCOUNTS_SRV',
         odata_path: '/sap/opu/odata/sap/API_GLACCOUNTINCHARTOFACCOUNTS_SRV/',
-        oauth_scope: 'ZAPI_GLACCOUNTINCHARTOFAC_0001',
+        oauth_scope: 'ZAPI_GLACCOUNTINCHARTOFACCOUNTS_SRV_0001',
         pfcg_objects: 'F_SKA1_BUK, F_SKA1_KTP',
         entities: 'A_GLAccountInChartOfAccounts, A_GLAccountText, A_GLAccountInCompanyCode',
         default_verbs: ['read']
@@ -461,6 +490,7 @@ export const INDUSTRY_USE_CASES = [
     id: 'retail_otif_backorder',
     industry: 'Retail & Consumer Goods (CPG)',
     name: 'OTIF Backorder, ATP & Sales Allocation Triage',
+    maturity: 'verified',
     icon: 'inventory_2',
     summary:
       'Identify at-risk sales orders, check real-time plant unrestricted stock, run $0 Digital Access ATP/pricing simulations, and inspect outbound deliveries.',
@@ -488,7 +518,7 @@ export const INDUSTRY_USE_CASES = [
         slug: 'order_sim',
         service_name: 'API_SALES_ORDER_SIMULATION_SRV',
         odata_path: '/sap/opu/odata/sap/API_SALES_ORDER_SIMULATION_SRV/',
-        oauth_scope: 'ZAPI_SALES_ORDER_SIMULATION_0001',
+        oauth_scope: 'ZAPI_SALES_ORDER_SIMULATION_SRV_0001',
         pfcg_objects: 'V_VBAK_VKO',
         entities: 'A_SalesOrderSimulation ($0 ATP Check)',
         default_verbs: ['read', 'create']
@@ -517,6 +547,7 @@ export const INDUSTRY_USE_CASES = [
     id: 'procurement_p2p_sourcing',
     industry: 'Procurement & Supply Chain (P2P)',
     name: 'Purchase Requisition, PO & Product Sourcing Specialist',
+    maturity: 'verified',
     icon: 'shopping_cart_checkout',
     summary:
       'Track pending Purchase Requisitions (BANF), inspect open Purchase Orders and delivery schedules, and cross-check Product Master plant lead times and material groups.',
@@ -691,7 +722,7 @@ export const INDUSTRY_USE_CASES = [
         slug: 'purchase_order',
         service_name: 'API_PURCHASEORDER_PROCESS_SRV',
         odata_path: '/sap/opu/odata/sap/API_PURCHASEORDER_PROCESS_SRV/',
-        oauth_scope: 'ZAPI_PURCHASEORDER_PROCESS_0001',
+        oauth_scope: 'ZAPI_PURCHASEORDER_PROCESS_SRV_0001',
         pfcg_objects: 'M_BEST_EKO',
         entities: 'A_PurchaseOrderItem, A_PurchaseOrderScheduleLine',
         default_verbs: ['read', 'update']

@@ -135,6 +135,7 @@ REQUIRE_FILTER_ENTITIES: set[str] = {
     for e in os.environ.get("REQUIRE_FILTER_ENTITIES", _DEFAULT_FILTER_ENTITIES).split(",")
     if e.strip()
 }
+ANTI_SCRAPING_MCP_SOFT_ERROR = os.environ.get("ANTI_SCRAPING_MCP_SOFT_ERROR", "true").strip().lower() != "false"
 TOKEN_EXCHANGE_TIMEOUT_S = float(os.environ.get("TOKEN_EXCHANGE_TIMEOUT_S", "15.0"))
 TOKEN_EXCHANGE_CACHE_TTL_S = max(0, int(os.environ.get("TOKEN_EXCHANGE_CACHE_TTL_S", "120")))
 _TRACEPARENT_RE = re.compile(r"^[0-9a-f]{2}-([0-9a-f]{32})-[0-9a-f]{16}-[0-9a-f]{2}$")
@@ -423,22 +424,47 @@ def check_anti_scraping_mcp(tool_name: str, tool_args: Any) -> str | None:
         return None
     action = str(tool_args.get("action") or "").strip().lower()
     t_lower = (tool_name or "").strip().lower()
-    is_list_or_query = (
-        action in ("", "read", "list", "query", "search", "get")
-        or any(k in t_lower for k in ("read", "list", "query", "search", "odata", "get"))
-    )
-    if not is_list_or_query:
+    if action:
+        # Never block universal metadata/discovery actions (info, help, describe, schema, metadata)
+        if action not in ("read", "list", "query", "search", "filter", "get"):
+            return None
+    elif not any(k in t_lower for k in ("read", "list", "query", "search", "odata", "get")):
         return None
 
-    # Enforce hard $top ceiling
-    for top_key in ("$top", "top", "limit", "max_items"):
-        raw_top = tool_args.get(top_key)
-        if raw_top is not None and str(raw_top).strip() != "":
-            try:
-                if int(raw_top) > MAX_ODATA_TOP:
-                    return f"Requested {top_key}={raw_top} exceeds MAX_ODATA_TOP={MAX_ODATA_TOP} anti-scraping ceiling."
-            except (TypeError, ValueError):
-                pass
+    # Recursively walk nested dicts AND JSON-encoded string dicts (e.g. Vertex/Gemini stringified `params`)
+    def _walk_dicts(obj: Any, depth: int = 0) -> list[dict[str, Any]]:
+        if depth > 4:
+            return []
+        if isinstance(obj, str):
+            s = obj.strip()
+            if s.startswith("{") and s.endswith("}"):
+                try:
+                    parsed = json.loads(s)
+                    if isinstance(parsed, dict):
+                        return _walk_dicts(parsed, depth + 1)
+                except Exception:
+                    return []
+            return []
+        if not isinstance(obj, dict):
+            return []
+        found = [obj]
+        for v in obj.values():
+            if isinstance(v, (dict, str)):
+                found.extend(_walk_dicts(v, depth + 1))
+        return found
+
+    containers = _walk_dicts(tool_args)
+
+    # Enforce hard $top ceiling across top-level & nested containers
+    for box in containers:
+        for top_key in ("$top", "top", "limit", "max_items"):
+            raw_top = box.get(top_key)
+            if raw_top is not None and str(raw_top).strip() != "":
+                try:
+                    if int(raw_top) > MAX_ODATA_TOP:
+                        return f"Requested {top_key}={raw_top} exceeds MAX_ODATA_TOP={MAX_ODATA_TOP} anti-scraping ceiling."
+                except (TypeError, ValueError):
+                    pass
 
     if not REQUIRE_FILTER_ENTITIES:
         return None
@@ -451,6 +477,7 @@ def check_anti_scraping_mcp(tool_name: str, tool_args: Any) -> str | None:
         str(tool_args.get("path") or ""),
         tool_name or "",
     ]
+    joined_targets = " ".join(target_candidates).lower()
     matched_entity = ""
     for cand in target_candidates:
         cand_l = cand.lower()
@@ -463,23 +490,44 @@ def check_anti_scraping_mcp(tool_name: str, tool_args: Any) -> str | None:
     if not matched_entity:
         return None
 
-    # Single-entity key lookups (e.g. key={...} or entity('1234')) are allowed; parameterized CDS (/Results) still requires $filter
-    has_key = bool(tool_args.get("key") or tool_args.get("keys") or tool_args.get("id"))
-    if has_key and "/results" not in " ".join(target_candidates).lower():
+    # Single-entity key lookups and parameterized CDS key predicates (e.g. P_FromPostingDate) are allowed;
+    # parameterized CDS collection navigation (/Results) still requires $filter
+    has_key = any(
+        box.get(k) for box in containers for k in ("key", "keys", "id")
+    ) or any(
+        str(k).lower().startswith("p_") and str(v or "").strip()
+        for box in containers
+        for k, v in box.items()
+    )
+    if has_key and "/results" not in joined_targets:
         return None
 
-    params_obj = tool_args.get("parameters") if isinstance(tool_args.get("parameters"), dict) else {}
-    filter_val = (
-        tool_args.get("$filter")
-        or tool_args.get("filter")
-        or params_obj.get("$filter")
-        or params_obj.get("filter")
-        or ""
-    )
-    if not str(filter_val).strip():
+    filter_val = ""
+    for box in containers:
+        for fk in ("$filter", "filter", "where", "search"):
+            if str(box.get(fk) or "").strip():
+                filter_val = str(box.get(fk)).strip()
+                break
+        if filter_val:
+            break
+
+    if not filter_val:
+        raw_p = tool_args.get("params")
+        p_info = (
+            sorted(raw_p.keys())
+            if isinstance(raw_p, dict)
+            else f"type={type(raw_p).__name__},len={len(str(raw_p or ''))}"
+        )
+        sys.stderr.write(
+            f"[anti-scrape] blocked tool={tool_name} action={action} target={target_candidates[0]!r} "
+            f"keys={sorted(tool_args.keys())} params={p_info}\n"
+        )
+        sys.stderr.flush()
         return (
-            f"Unfiltered query on high-volume SAP entity '{matched_entity}' blocked by SAP API Policy anti-scraping guard. "
-            "Provide an explicit OData $filter (e.g., Ledger, CompanyCode, FiscalYear, or PostingDate)."
+            f"Query validation error (NOT an SAP PFCG/OAuth failure): unfiltered query on high-volume SAP entity "
+            f"'{matched_entity}' was blocked by the SAP API Policy anti-scraping guard. "
+            "Retry the tool call with an explicit OData filter (e.g., CompanyCode eq '1710' and Ledger eq '0L') "
+            f"and top <= {MAX_ODATA_TOP}."
         )
     return None
 
@@ -1115,10 +1163,29 @@ async def proxy_mcp(request: Request) -> Response:
                     "estimated_llm_tokens": 0,
                     "policy_decision": "BLOCKED_UNFILTERED_SCAN",
                 })
+                if ANTI_SCRAPING_MCP_SOFT_ERROR and rpc_json.get("jsonrpc") == "2.0" and rpc_json.get("id") is not None:
+                    return JSONResponse(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": rpc_json["id"],
+                            "result": {
+                                "isError": True,
+                                "content": [{"type": "text", "text": scrape_err}],
+                            },
+                        },
+                        status_code=200,
+                        headers={
+                            "X-Correlation-ID": corr_id,
+                            "X-Policy-Decision": "BLOCKED_UNFILTERED_SCAN",
+                        },
+                    )
                 return JSONResponse(
                     {"error": scrape_err},
                     status_code=403,
-                    headers={"X-Correlation-ID": corr_id},
+                    headers={
+                        "X-Correlation-ID": corr_id,
+                        "X-Policy-Decision": "BLOCKED_UNFILTERED_SCAN",
+                    },
                 )
 
     if is_mutating:
@@ -1490,7 +1557,14 @@ async def _fetch_sap_upstream(
     # forward x-csrf-token AND Set-Cookie ONLY when CRUD writes are explicitly enabled so SAP Gateway CSRF
     # validation succeeds on POST/PATCH/PUT (still scrubbed from all logs by ZeroLeakFilter).
     safe_headers: dict[str, str] = {}
-    allowed_resp_hdrs = ["content-type", "dataserviceversion", "odata-version", "etag", "sap-metadata-last-modified"]
+    allowed_resp_hdrs = [
+        "content-type",
+        "dataserviceversion",
+        "odata-version",
+        "etag",
+        "sap-metadata-last-modified",
+        "www-authenticate",
+    ]
     set_cookies: list[str] = []
     if not READ_ONLY_MODE:
         allowed_resp_hdrs.append("x-csrf-token")
@@ -1610,8 +1684,11 @@ async def _loopback_sap_egress(request: Request) -> Response:
         preview = ""
         if status >= 400 or "json" not in ct.lower():
             preview = f" body={_format_egress_error_preview(body, ct)}"
+        www_diag = ""
+        if status == 401 and safe_headers.get("www-authenticate"):
+            www_diag = f" www_auth={redact(safe_headers['www-authenticate'][:140])}"
         sys.stderr.write(
-            f"[egress] {request.method} /{clean_path} -> HTTP {status} ct={ct} bytes={len(body)}{preview}\n"
+            f"[egress] {request.method} /{clean_path} -> HTTP {status} ct={ct} bytes={len(body)}{www_diag}{preview}\n"
         )
         sys.stderr.flush()
     out_resp = Response(content=body, status_code=status, headers=safe_headers)

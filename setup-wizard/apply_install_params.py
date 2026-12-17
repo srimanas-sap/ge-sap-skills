@@ -291,7 +291,12 @@ Option 4 federates directly with **SAP Joule via Open A2A** — no customer-host
             else ("OAuth Scope *(if `SOAUTH2`)*" if opt == "btp_pp" else "OAuth Scope")
         )
         if opt == "nobtp":
-            scope_note = "> **SAP `SOAUTH2` Scope Note**: When activating OData v2 services in `/n/IWFND/MAINT_SERVICE`, check **\"Enable OAuth for Service\"** so SAP generates the OAuth 2.0 scope. Confirm the exact generated scope IDs in `/nSOAUTH2` → *OAuth 2.0 Scopes* (some S/4HANA systems register standard services as `API_*_0001` without a `Z` prefix or truncate long service names to 30 chars + `_0001`)."
+            scope_note = (
+                "> **SAP `SOAUTH2` & `/nSICF` Notes (Live S/4HANA Verified)**:\n"
+                "> 1. **Exact Scope Naming (`CHAR 40`)**: Check **\"Enable OAuth for Service\"** in `/n/IWFND/MAINT_SERVICE` so SAP registers `Z<ServiceName[:34]>_<ver>` (max 40 chars) in `OA2_SD_SC`. Confirm exact IDs in `/nSOAUTH2` → *Scope Assignment*.\n"
+                "> 2. **Pre-Activated `*_CDS` Services**: If a pre-activated CDS view (e.g. `C_TRIALBALANCE_CDS`) does not appear in `/nSOAUTH2`, run **`/nSA38` → `/IWFND/R_OAUTH_SCOPES`** (`Service Doc. Identifier = ZC_TRIALBALANCE_CDS_0001`, *Create OAuth scope for service*, Package `$TMP`).\n"
+                "> 3. **`/nSICF` `Altern. Name` Gotcha (>15-char services)**: If a newly activated service gets an auto-generated ICF Service Name (e.g. `S4H1000...` with `Altern. Name: api_companycode_srv`) and returns `HTTP 401 authentication_failed` even with valid scopes in `OA2_SR_CTX_SC`, open `/nSICF` → **Handler List** and switch `/IWFND/CL_SODATA_HTTP_HNDL_OAT` to **`/IWFND/CL_SODATA_HTTP_HANDLER`** so the parent `/sap/opu/odata` OAuth handler resolves the external URL cleanly."
+            )
         elif opt == "btp_pp":
             scope_note = "> **SAP BTP Principal Propagation Note**: Activate each OData service in `/n/IWFND/MAINT_SERVICE` (v2) or `/n/IWFND/V4_ADMIN` (v4) and confirm `/nSICF` is **Active**. If propagating users via Cloud Connector X.509 (`CERTRULE`), S/4HANA enforces `S_SERVICE` + functional `PFCG` objects (no NetWeaver `/nSOAUTH2` `S_SCOPE` needed). `S_SCOPE` is only required if your BTP Destination uses `OAuth2SAMLBearerAssertion` directly against S/4HANA `/nSOAUTH2`."
         elif opt == "basic_sbx":
@@ -772,6 +777,9 @@ gcloud logging read \\
 
 | Symptom / Log Signature | Root Cause | Exact Fix |
 | :--- | :--- | :--- |
+| **`[egress] ... -> HTTP 401`** with **`error="authentication_failed"`** on >15-char `API_*` services (while other services return `200`) | Newly activated >15-char OData services get an auto-generated `/nSICF` Service Name (`S4H1000...`) with an `Altern. Name`. Under `/IWFND/CL_SODATA_HTTP_HNDL_OAT`, `IF_OAUTH2_CONSUMER` can fail `TADIR` lookup on the short name even when `OA2_SR_CTX_SC` has all scopes granted. | Open **`/nSICF`** → navigate to `/sap/opu/odata/sap/<service>` → **Change** → **Handler List** tab → change row 1 from `/IWFND/CL_SODATA_HTTP_HNDL_OAT` to **`/IWFND/CL_SODATA_HTTP_HANDLER`** → **Save**. |
+| **OAuth Scope Missing in `/nSOAUTH2`** for pre-activated CDS views (`C_*_CDS`) | Pre-activated SAP Fiori/CDS views (e.g. `C_TRIALBALANCE_CDS`) were activated during system install without creating an `OA2_SD_SC` OAuth scope object. | Run **`/nSA38`** → Program **`/IWFND/R_OAUTH_SCOPES`** → enter `Service Doc. Identifier` (e.g. `ZC_TRIALBALANCE_CDS_0001`) + Description → select **Create OAuth scope for service** → Execute, then assign in `/nSOAUTH2`. |
+| **Apigee X `HTTP 500 GoogleTokenGenerationFailure`** | Apigee's service agent (`service-<PROJECT_NUMBER>@gcp-sa-apigee.iam.gserviceaccount.com`) lacks `roles/iam.serviceAccountTokenCreator` on your Apigee runtime SA, or `iamcredentials.googleapis.com` is disabled. | Run `bash deploy_apigee_proxy.sh` (automatically enables `iamcredentials.googleapis.com` and binds `roles/iam.serviceAccountTokenCreator` + `roles/run.invoker`). |
 | **`[egress] ... -> HTTP 401`** with **`Anmeldung fehlgeschlagen`** / **`Logon failed`** (`text/html`) | Request **reached SAP S/4HANA ABAP ICF**, but logon failed due to: **(1)** your SAP `SU01` user email doesn't match the BTP/IAS email propagated by Cloud Connector (`CERTRULE`), or **(2)** `SAP_CLIENT` (`{sap_client}`) does not match the target SAP client. | 1. Verify your `SU01` email in SAP S/4HANA matches the exact BTP/IAS email you signed in with.<br>2. If BTP Destination already injects `sap-client`, clear `SAP_CLIENT`:<br>`gcloud run services update {cr_svc} --project={proj} --region={region} --update-env-vars="SAP_CLIENT="` |
 | **`502 SAP_UPSTREAM_ERROR`** or `odata-mcp` **`Error encoding response: ... MarshalJSON`** | SAP Gateway / APIM returned an HTTP `>=400` or non-JSON body. Upstream `odata-mcp` drops malformed error frames, so the proxy synthesizes a safe `502`. | Run the `[egress]` log command in Section 1 to see the exact HTTP code (`401`/`403`/`404`/`500`/`503`) and redacted SAP error body. |
 | **`HTTP 401`** with `SAP upstream auth resolution (btp_pp) failed` | BTP Destination Service (`{dest_name}`) rejected the token exchange — usually because Secret Manager still holds a placeholder value instead of the real BTP `clientsecret`, or the XSUAA service key lacks Destination scope. | Add the real `clientsecret` as a new Secret Manager version (`printf '%s' 'REAL_SECRET' \\| gcloud secrets versions add <SECRET_NAME> --project={proj} --data-file=-`), then redeploy (`bash deploy_commands.sh --stage mcp`). |
@@ -1182,9 +1190,9 @@ def render_deploy_commands(
         ])
         if enterprise_gw == "apigee_mcp":
             lines.extend([
-                '  echo "🛡️ Apigee MCP Gateway selected: keeping Apigee base URL in frontdoor_config.json."',
-                '  echo "   Update apigee-proxy/apiproxy/targets/cloudrun-mcp.xml target URL to: ${CLOUD_RUN_URL}"',
-                '  echo "   See APIGEE_HANDOFF.md to deploy the proxy bundle and grant roles/run.invoker to your Apigee runtime SA."',
+                '  echo "🛡️ Apigee X MCP Gateway selected: keeping Apigee base URL in frontdoor_config.json."',
+                '  echo "   Live Cloud Run URL: ${CLOUD_RUN_URL}"',
+                "  echo \"   Run 'APIGEE_ENV=eval bash deploy_apigee_proxy.sh' before '--stage agent' (see APIGEE_HANDOFF.md).\"",
                 "",
             ])
         else:

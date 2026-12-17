@@ -1,4 +1,4 @@
-import { AUTONOMY_MODES, INDUSTRY_USE_CASES, INTEGRATION_OPTIONS, STEP_DOCS } from './catalog_data.js';
+import { AUTONOMY_MODES, INDUSTRY_USE_CASES, INTEGRATION_OPTIONS, STEP_DOCS, deriveSapOAuthScope } from './catalog_data.js';
 import { buildStandaloneHtmlFile } from './doc_viewer.js';
 
 const REDIRECT_URI = 'https://vertexaisearch.cloud.google.com/oauth-redirect';
@@ -144,6 +144,8 @@ function createInitialState() {
       reasoning_engine_id: ''
     },
     enterpriseHardeningOpen: false,
+    step5ChecklistOpen: false,
+    step5ArtifactsOpen: false,
     metering: {
       bq_dataset: '',
       bq_location: '',
@@ -503,23 +505,33 @@ function buildCompliance137800Preview(params) {
 | Governance Control | SAP Policy / \`137800\` Requirement | Implementation in This Deployment | Status |
 | :--- | :--- | :--- | :--- |
 | **Published APIs Only** | Use only documented SAP Business Accelerator Hub APIs (no undocumented RFC/table scraping). | Curated ${apis.length} standard published OData API(s): ${apiNames}. | Confirmed Enabled |
-| **Anti-Scraping & Bulk Extraction Guard (Sec. 2.2.2b)** | Prevent mass extraction / unfiltered scans on high-volume ERP tables (\`ACDOCA\`, \`BSEG\`, \`MSEG\`). | Hard two-layer proxy wall (\`check_anti_scraping_mcp\` + \`_loopback_sap_egress\`) blocks unfiltered queries on high-volume entities and enforces \`ODATA_MAX_ITEMS=${maxItems}\` / \`MAX_ODATA_TOP\` ceiling. | Confirmed Enabled |
-| **AuthN, AuthZ & Secrets Hygiene** | Authenticate every inbound & outbound call; no long-lived credentials in MCP servers. | Private Cloud Run (\`--no-allow-unauthenticated\`, \`0% allUsers\`), per-user SAP \`PFCG\` enforcement, short-lived OAuth tokens (\`900\`s), secrets strictly in Google Secret Manager. | Confirmed Enabled |
+| **Anti-Scraping & Bulk Extraction Guard (Sec. 2.2.2b)** | Prevent mass extraction / unfiltered scans on high-volume ERP tables (\`ACDOCA\`, \`BSEG\`, \`MSEG\`). | Two-layer proxy wall: self-healing MCP JSON-RPC \`isError: true\` guidance (\`check_anti_scraping_mcp\`, supporting stringified \`params\` & universal discovery) + hard HTTP \`403\` egress enforcement (\`_loopback_sap_egress\`) with \`ODATA_MAX_ITEMS=${maxItems}\` / \`MAX_ODATA_TOP\` ceiling. | Confirmed Enabled |
+| **AuthN, AuthZ & Secrets Hygiene** | Authenticate every inbound & outbound call; no long-lived credentials in MCP servers. | Private Cloud Run (\`--no-allow-unauthenticated\`, \`0% allUsers\`), per-user SAP \`PFCG\` enforcement, short-lived OAuth tokens (\`900\`s), secrets strictly in Google Secret Manager.${hasApigee ? ' For Prod Apigee ingress, add `VerifyAPIKey`/Cloud Armor or Internal PSC (see `APIGEE_HANDOFF.md`).' : ''} | Confirmed Enabled |
 | **Agent Identity & Token Exchange (RFC 8693)** | Attribute calls to calling agent + retain user context; avoid unconstrained raw token passthrough. | ${agentIdImpl} | ${agentIdStatus} |
 | **Rate Limiting, Quotas & Circuit Breakers** | Protect SAP ICM from runaway agent loops; do not exceed underlying SAP API quotas. | ${apigeeCell} | Confirmed Enabled |
 | **Input Validation & OWASP MCP Top 10** | Validate/sanitize untrusted AI tool arguments; mitigate prompt injection & unauthorized writes. | ${maCell} | Confirmed Enabled |
 | **Transport Security (TLS 1.2+)** | Strict HTTPS end-to-end; zero plain HTTP exposure. | Strict TLS verification (\`ssl.CERT_REQUIRED\` pinned to \`/nSTRUST\` cert or Public CA); Direct VPC / Apigee / HTTPS-only ingress. | Confirmed Enabled |
-| **Observability, Tracing & Audit** | Log caller identity, tool, SAP API, status, latency (redact PII/tokens); propagate W3C \`traceparent\`. | Zero-JWT-Leak structured telemetry to Cloud Logging & **BigQuery audit/FinOps sink**, end-to-end W3C \`traceparent\` + \`X-Correlation-ID\` forwarded to SAP, Cloud Monitoring \`403\`/\`5xx\`/latency alerts. | Confirmed Enabled |
+| **Observability, Tracing & Audit** | Log caller identity, tool, SAP API, status, latency (redact PII/tokens); propagate W3C \`traceparent\`. | Zero-JWT-Leak structured telemetry to Cloud Logging & **BigQuery audit/FinOps sink**, end-to-end W3C \`traceparent\` + \`X-Correlation-ID\` forwarded to SAP (correlating Gemini Enterprise → Apigee → BigQuery → SAP \`SM20\`), Cloud Monitoring \`403\`/\`5xx\`/latency alerts. | Confirmed Enabled |
 | **Autonomy & Transaction Safety (Sec. 2.2.2a)** | Prevent uncontrolled autonomous AI mutation loops against ERP records. | ${writePosture}. Every billable write is metered in BigQuery (\`SAP Digital Access\` tracking). | Confirmed Enabled |
 
 ---
 
-## 2. Customer Operational Responsibilities (\`Ref Arch 137800\` Pattern 1)
+## 2. Shared Responsibility Matrix (ARB & CISO Sign-Off)
+
+| Architectural Layer | Managed By | Support & Governance Scope |
+| :--- | :--- | :--- |
+| **Gemini Enterprise, Vertex AI Agent Engine, Apigee X, Cloud Run, Secret Manager, BigQuery** | **Google Cloud** | Managed cloud runtime SLA, IAM/OIDC enforcement, VPC networking, and Cloud KMS encryption. |
+| **BYO-MCP Container (\`oisee/odata_mcp_go\` + \`metering_reverse_proxy.py\`) & Apigee Proxy XML** | **Customer Platform / AI Engineering** | Customer-operated OSS workload (Ref Arch \`137800\` Pattern 1): version pinning, security patching, quota tuning, northbound Apigee \`VerifyAPIKey\`/PSC policy. |
+| **SAP S/4HANA / ECC OData APIs, \`/nSOAUTH2\`, \`/nPFCG\`, \`/nSTRUST\`, \`/nSICF\`, \`SM20\`** | **Customer SAP Basis & Security (backed by SAP Support)** | Underlying SAP OData API lifecycle, per-user \`PFCG\` authorization boundaries, TLS cert renewal, and SAP licensing/Order Form compliance. |
+
+---
+
+## 3. Customer Operational Responsibilities (\`Ref Arch 137800\` Pattern 1)
 
 Under SAP API Policy FAQ Q56 and Ref Arch \`137800\`, third-party / customer-operated MCP servers are permitted without SAP BTP Integration Suite or Joule, with the customer platform team owning operational lifecycle for the MCP layer:
 
 - [ ] **MCP Spec & Runtime Patching**: Track \`oisee/odata_mcp_go\` releases and MCP specification updates (breaking spec revisions require updating the pinned commit SHA in \`Dockerfile\` and re-running \`pytest\` + dry-run validation).
-- [ ] **SAP Support Boundary**: SAP Support covers the underlying SAP S/4HANA OData APIs; the customer's cloud/platform engineering team owns the Cloud Run BYO-MCP container and Apigee proxy.
+- [ ] **Apigee Northbound Prod Lock-Down**: Before Production, add \`VerifyAPIKey\` / \`VerifyJWT\`, Cloud Armor IP allowlist, or Internal-Only Apigee PSC so \`/sap-mcp\` is unreachable from untrusted internet callers.
 - [ ] **SAP API Quota Alignment**: Confirm \`RATE_LIMIT_PER_USER_PER_MIN\` (\`60\`/min), \`MAX_CONCURRENT_SAP_CALLS\` (\`${maxConc}\`), and Apigee \`SA-SpikeArrest\` / \`Q-PerCallerQuota\` sit strictly within your SAP ICM / Gateway capacity limits.
 - [ ] **Optional IAS Agent Identity Upgrade**: If internal security review requires RFC 8693 token exchange (non-passthrough) on Option 1 (\`nobtp\`), register the agent client in **SAP Cloud Identity Services (IAS)** and enable \`AUTH_MODE=token_exchange\` + Secret Manager \`TOKEN_EXCHANGE_CLIENT_SECRET\` (zero BTP IS license required).
 - [ ] **Contractual Verification**: Confirm with Procurement/Legal whether SAP API Policy Section 2.2.2 is incorporated into the target SAP S/4HANA / RISE agreement.
@@ -827,7 +839,7 @@ Option 4 federates directly with **SAP Joule via Open A2A** — no customer-host
         : 'OAuth Scope';
     const scopeNote =
       opt === 'nobtp'
-        ? '> **SAP `SOAUTH2` Scope Note**: When activating OData v2 services in `/n/IWFND/MAINT_SERVICE`, check **"Enable OAuth for Service"** so SAP generates the OAuth 2.0 scope. Confirm the exact generated scope IDs in `/nSOAUTH2` → *OAuth 2.0 Scopes* (some S/4HANA systems register standard services as `API_*_0001` without a `Z` prefix or truncate long service names to 30 chars + `_0001`).'
+        ? '> **SAP `SOAUTH2` & `/nSICF` Notes (Live S/4HANA Verified)**:\n> 1. **Exact Scope Naming (`CHAR 40`)**: Check **"Enable OAuth for Service"** in `/n/IWFND/MAINT_SERVICE` so SAP registers `Z<ServiceName[:34]>_<ver>` (max 40 chars) in `OA2_SD_SC`. Confirm exact IDs in `/nSOAUTH2` → *Scope Assignment*.\n> 2. **Pre-Activated `*_CDS` Services**: If a pre-activated CDS view (e.g. `C_TRIALBALANCE_CDS`) does not appear in `/nSOAUTH2`, run **`/nSA38` → `/IWFND/R_OAUTH_SCOPES`** (`Service Doc. Identifier = ZC_TRIALBALANCE_CDS_0001`, *Create OAuth scope for service*, Package `$TMP`).\n> 3. **`/nSICF` `Altern. Name` Gotcha (>15-char services)**: If a newly activated service gets an auto-generated ICF Service Name (e.g. `S4H1000...` with `Altern. Name: api_companycode_srv`) and returns `HTTP 401 authentication_failed` even with valid scopes in `OA2_SR_CTX_SC`, open `/nSICF` → **Handler List** and switch `/IWFND/CL_SODATA_HTTP_HNDL_OAT` to **`/IWFND/CL_SODATA_HTTP_HANDLER`** so the parent `/sap/opu/odata` OAuth handler resolves the external URL cleanly.'
         : opt === 'btp_pp'
         ? '> **SAP BTP Principal Propagation Note**: Activate each OData service in `/n/IWFND/MAINT_SERVICE` (v2) or `/n/IWFND/V4_ADMIN` (v4) and confirm `/nSICF` is **Active**. If propagating users via Cloud Connector X.509 (`CERTRULE`), S/4HANA enforces `S_SERVICE` + functional `PFCG` objects (no NetWeaver `/nSOAUTH2` `S_SCOPE` needed). `S_SCOPE` is only required if your BTP Destination uses `OAuth2SAMLBearerAssertion` directly against S/4HANA `/nSOAUTH2`.'
         : opt === 'basic_sbx'
@@ -1126,27 +1138,33 @@ function buildCloudShellCommands(params, targetDirRel, mode) {
   const dir = targetDirRel || `${params.use_case.id.replace(/[^a-zA-Z0-9_-]/g, '-')}-sandbox`;
   const bundle = `${dir}-cloudshell-bundle.tar.gz`;
   const opt = params.integration_option;
+  const usesCr = opt === 'nobtp' || opt === 'btp_pp' || opt === 'basic_sbx';
+  const hasApigee = usesCr && params.gcp?.enterprise_gateway === 'apigee_mcp';
   const baseSetup = [
     `mkdir -p ~/ge-sap-deploy && tar -xzf ~/${bundle} -C ~/ge-sap-deploy`,
     `cd ~/ge-sap-deploy/${dir}`,
     `gcloud config set project ${proj}`
   ];
 
-  if (mode === 'modular') {
+  if (mode === 'modular' || hasApigee) {
     const stages = [
       '',
-      '# Stage 1 — Cloud Platform / IAM Team (add --skip-secret-check if running before SAP Basis hands over passwords):',
+      '# Stage 1 — Cloud Platform / IAM (add --skip-secret-check if running before SAP Basis hands over secrets):',
       'bash deploy_commands.sh --stage bootstrap'
     ];
-    if (opt === 'nobtp' || opt === 'btp_pp') {
-      stages.push('', '# Stage 2 — Integration Team (Private Cloud Run BYO-MCP + BigQuery Metering & Monitoring):');
+    if (usesCr) {
+      stages.push('', '# Stage 2 — Private Cloud Run BYO-MCP + BigQuery Metering & Cloud Monitoring:');
       stages.push('bash deploy_commands.sh --stage mcp');
     }
+    if (hasApigee) {
+      stages.push('', '# Stage 2B — Apigee X MCP Proxy (patches CLOUD_RUN_URL, binds Token Creator IAM, deploys & smoke-tests /health):');
+      stages.push('APIGEE_ENV=eval bash deploy_apigee_proxy.sh');
+    }
     if (opt !== 'joule_a2a') {
-      stages.push('', '# Stage 3 — AI Team (Preflight + Vertex AI Agent Engine ADK Specialist + Memory Bank):');
+      stages.push('', '# Stage 3 — Vertex AI Agent Engine (ADK Specialist + Memory Bank):');
       stages.push('bash deploy_commands.sh --stage agent');
     }
-    stages.push('', '# Stage 4 — Gemini Enterprise Admin (OAuth 2.0 Authorization + Front-Door Agent Registration):');
+    stages.push('', '# Stage 4 — Gemini Enterprise Front-Door (OAuth 2.0 Authorization + Agent Registration):');
     stages.push('bash deploy_commands.sh --stage frontdoor');
     return [...baseSetup, ...stages].join('\n');
   }
@@ -1201,6 +1219,9 @@ gcloud logging read \\
   --project=${proj} --limit=25 --format="value(timestamp,severity,textPayload,jsonPayload)"
 
 ## 2. Common Fixes
+- HTTP 401 "error=authentication_failed" on >15-char OData services (while other services return 200): In /nSICF -> /sap/opu/odata/sap/<service> -> Change -> Handler List, switch /IWFND/CL_SODATA_HTTP_HNDL_OAT to /IWFND/CL_SODATA_HTTP_HANDLER -> Save.
+- OAuth Scope missing in /nSOAUTH2 for pre-activated *_CDS views (e.g. C_TRIALBALANCE_CDS): Run /nSA38 -> /IWFND/R_OAUTH_SCOPES (Create OAuth scope for service), then assign in /nSOAUTH2.
+- Apigee X HTTP 500 GoogleTokenGenerationFailure: Run 'APIGEE_ENV=eval bash deploy_apigee_proxy.sh' (enables iamcredentials.googleapis.com and binds roles/iam.serviceAccountTokenCreator to service-<PROJECT_NUMBER>@gcp-sa-apigee.iam.gserviceaccount.com).
 - HTTP 401 "Anmeldung fehlgeschlagen" / "Logon failed": Request reached SAP S/4HANA ABAP ICF! Confirm your SU01 email matches your BTP/IAS login (CERTRULE), or clear SAP_CLIENT (${sapClient}) if BTP Destination already injects it:
   gcloud run services update ${crSvc} --project=${proj} --region=${region} --update-env-vars="SAP_CLIENT="
 - 502 SAP_UPSTREAM_ERROR / MarshalJSON: Run the [egress] command above to see the underlying HTTP 401/403/404/500/503 status from SAP/APIM.
@@ -1370,11 +1391,18 @@ function renderStep1() {
           hasLive ? `Live (${existing.length})` : `Recorded (${existing.length})`
         }</span>`
       : '';
+    const verifiedPill =
+      item.maturity === 'verified'
+        ? '<span class="pill-tag green" title="Tested end-to-end against live SAP S/4HANA 2022 & Gemini Enterprise">Live-Verified</span>'
+        : item.id !== 'custom_sap_usecase'
+        ? '<span class="pill-tag amber" title="Catalog blueprint — verify SAP OData API activation in your landscape">Preview</span>'
+        : '';
     return `
       <button type="button" class="choice-card ${item.id === state.useCaseId ? 'selected' : ''}" data-select-uc="${item.id}">
         <div class="choice-card-top">
           <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
             <span class="pill-tag blue">${esc(item.industry)}</span>
+            ${verifiedPill}
             ${regPill}
           </div>
           <span class="material-symbols-outlined" style="color:var(--md-sys-color-primary)">${esc(item.icon)}</span>
@@ -1399,7 +1427,11 @@ function renderStep1() {
           ${a.reason ? `<div class="api-reason">↳ ${esc(a.reason)}</div>` : ''}
         </td>
         <td><code>${esc(a.odata_path)}</code></td>
-        <td><code>${esc(a.oauth_scope)}</code></td>
+        <td>
+          <input type="text" class="mono" data-edit-api-scope="${idx}" value="${esc(a.oauth_scope || '')}"
+            title="Editable SAP OAuth 2.0 Scope ID (CHAR 40 default: Z<Service[:34]>_0001)"
+            style="width:100%;min-width:210px;padding:4px 8px;font-size:12px;border:1px solid var(--md-sys-color-outline-variant);border-radius:6px;background:var(--md-sys-color-surface)">
+        </td>
         <td>
           <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
             ${
@@ -1588,7 +1620,7 @@ function renderStep1() {
         <div class="field">
           <label>OAuth Scope (S_SCOPE)</label>
           <div style="display:flex;gap:8px">
-            <input type="text" id="new-api-scope" class="mono" placeholder="ZZAPI_WARRANTY_0001">
+            <input type="text" id="new-api-scope" class="mono" placeholder="ZAPI_WARRANTY_SRV_0001">
             <button type="button" id="btn-add-custom-api" class="btn btn-outlined btn-sm" style="white-space:nowrap">+ Add</button>
           </div>
         </div>
@@ -1766,7 +1798,10 @@ function renderStep3() {
           <span class="choice-card-title">${esc(o.shortLabel)}</span>
           <span class="material-symbols-outlined" style="color:var(--md-sys-color-primary)">${esc(o.icon)}</span>
         </div>
-        <span class="pill-tag ${o.isNonProd ? 'amber' : 'blue'}" style="width:fit-content">${esc(o.badge)}</span>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+          <span class="pill-tag ${o.maturity === 'verified' ? 'green' : 'amber'}" style="width:fit-content">${esc(o.maturityLabel || (o.maturity === 'verified' ? 'Live-Verified' : 'Preview'))}</span>
+          <span class="pill-tag ${o.isNonProd ? 'amber' : 'blue'}" style="width:fit-content">${esc(o.badge)}</span>
+        </div>
         <div class="choice-card-desc">${esc(o.summary)}</div>
       </button>`
   ).join('');
@@ -1869,19 +1904,32 @@ function renderCertControl() {
                 ? `<div class="cert-chip-row"><span class="field-hint" style="font-weight:600">Detected in workspace:</span>${certChips}</div>`
                 : ''
             }
-             ${
-               activeMeta
-                 ? `<div class="info-banner green" style="padding:8px 12px">
+             ${(() => {
+               if (!activeMeta) {
+                 return `<div class="field">
+                      <label>Or Enter Relative Workspace Cert Path</label>
+                      <input type="text" class="mono" data-bind="auth.sap_ca_cert_file" value="${esc(state.auth.sap_ca_cert_file)}" placeholder="e.g. sap_icm_cert.pem">
+                    </div>`;
+               }
+               let expiryWarnHtml = '';
+               if (activeMeta.not_after) {
+                 const parsedExp = Date.parse(activeMeta.not_after);
+                 if (!Number.isNaN(parsedExp)) {
+                   const daysLeft = Math.floor((parsedExp - Date.now()) / 86400000);
+                   if (daysLeft < 0) {
+                     expiryWarnHtml = `<div class="info-banner error" style="padding:8px 12px;margin-top:6px"><span class="material-symbols-outlined" style="font-size:17px">event_busy</span><div><strong>SAP ICM Certificate Expired (${Math.abs(daysLeft)} day(s) ago):</strong> Export a renewed SSL Server Standard certificate from <code>/nSTRUST</code> before deploying to avoid TLS handshake failures.</div></div>`;
+                   } else if (daysLeft <= 45) {
+                     expiryWarnHtml = `<div class="info-banner amber" style="padding:8px 12px;margin-top:6px"><span class="material-symbols-outlined" style="font-size:17px">schedule</span><div><strong>Certificate Expiring Soon (${daysLeft} day(s) remaining):</strong> Plan <code>/nSTRUST</code> renewal before Production cutover.</div></div>`;
+                   }
+                 }
+               }
+               return `<div class="info-banner green" style="padding:8px 12px">
                       <span class="material-symbols-outlined" style="font-size:17px">lock</span>
                       <div><strong>Verified Public X.509 Cert:</strong> <code>${esc(activeMeta.path || state.auth.sap_ca_cert_file)}</code>
                       ${activeMeta.cn ? ` · Subject CN=<code>${esc(activeMeta.cn)}</code>` : ''}
                       ${activeMeta.not_after ? ` · Expires <code>${esc(activeMeta.not_after)}</code>` : ''}</div>
-                    </div>`
-                 : `<div class="field">
-                      <label>Or Enter Relative Workspace Cert Path</label>
-                      <input type="text" class="mono" data-bind="auth.sap_ca_cert_file" value="${esc(state.auth.sap_ca_cert_file)}" placeholder="e.g. sap_icm_cert.pem">
-                    </div>`
-             }`
+                    </div>${expiryWarnHtml}`;
+             })()}`
           : `<div class="info-banner green" style="padding:8px 12px">
                <span class="material-symbols-outlined" style="font-size:17px">public</span>
                <div>Public Trusted CA enabled — Cloud Run container will validate SAP TLS strictly against the system CA trust store (<code>TLSv1.2 + CERT_REQUIRED</code>).</div>
@@ -2847,24 +2895,26 @@ function renderStep5() {
     }
   }
 
+  const hasApigeeGw = (opt.id === 'nobtp' || opt.id === 'btp_pp' || opt.id === 'basic_sbx') && params.gcp?.enterprise_gateway === 'apigee_mcp';
   return `
     <div class="hero-header">
       <div>
-        <div class="hero-kicker">Step 5 of 5 · Parameter-Driven Package, Cross-Team Checklist &amp; Launch</div>
-        <h2 class="hero-title">Review Configuration, Validate &amp; Launch in Cloud Shell</h2>
-        <p class="hero-desc">Everything below is generated purely from your parameters with zero hardcoded values. Validate all guardrails, download your Cloud Shell bundle (<code>.tar.gz</code>), and record the deployment in your Agent Registry.</p>
+        <div class="hero-kicker">Step 5 of 5 · Validate &amp; Launch</div>
+        <h2 class="hero-title">Validate Configuration &amp; Launch in Cloud Shell</h2>
+        <p class="hero-desc">Run security &amp; guardrail validation, share formatted handoff docs if needed, and download your Cloud Shell deployment bundle.</p>
       </div>
     </div>
-
-    ${renderStepDoc(5)}
 
     ${readinessBanner}
 
     <section class="m3-card">
       <div class="grid-3">
         <div class="choice-card" style="cursor:default">
-          <span class="pill-tag ${opt.isNonProd ? 'amber' : 'blue'}" style="width:fit-content">Integration Path</span>
-          <div class="choice-card-title">${esc(opt.shortLabel)}</div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+            <span class="pill-tag ${opt.isNonProd ? 'amber' : 'blue'}" style="width:fit-content">Integration Path</span>
+            <span class="pill-tag ${opt.maturity === 'verified' ? 'green' : 'amber'}" style="width:fit-content">${esc(opt.maturity === 'verified' ? 'Live-Verified' : 'Preview')}</span>
+          </div>
+          <div class="choice-card-title">${esc(opt.shortLabel)}${hasApigeeGw ? ' + Apigee X' : ''}</div>
           <div class="choice-card-desc">Front Door: <code>${esc(fdCfg.frontdoor_pattern)}</code> · Env: <code>${esc(envSuffix)}</code></div>
         </div>
         <div class="choice-card" style="cursor:default">
@@ -2881,7 +2931,7 @@ function renderStep5() {
         </div>
       </div>
 
-      <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">
+      <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;justify-content:space-between">
         <button type="button" id="btn-scaffold-validate" class="btn btn-primary" ${
           state.isRunningAction || warnings.length || !serverCapabilities.available ? 'disabled' : ''
         }>
@@ -2890,44 +2940,26 @@ function renderStep5() {
             state.isRunningAction
               ? 'Running Security & Guardrail Tests...'
               : serverCapabilities.hosted_stateless
-              ? 'Validate Configuration (Stateless)'
-              : 'Scaffold & Validate Locally'
+              ? '1. Validate Configuration'
+              : '1. Scaffold & Validate Locally'
           }</span>
         </button>
-        <button type="button" id="btn-dl-params" class="btn btn-tonal">
-          <span class="material-symbols-outlined">download</span>install_params.json
-        </button>
-        <button type="button" id="btn-view-handoff-step5" class="btn btn-tonal" title="Open formatted SAP Basis Handoff in a new HTML tab (Print/PDF & .html export inside)">
-          <span class="material-symbols-outlined">open_in_new</span>Basis Handoff (HTML)
-        </button>
-        <button type="button" id="btn-dl-handoff" class="btn btn-outlined" title="Download raw SAP_BASIS_HANDOFF.md">
-          <span class="material-symbols-outlined">download</span>Basis .md
-        </button>
-        <button type="button" id="btn-view-cloud-handoff-step5" class="btn btn-outlined" title="Open formatted Cloud Platform & IAM Handoff in a new HTML tab">
-          <span class="material-symbols-outlined">open_in_new</span>Cloud Handoff (HTML)
-        </button>
-        <button type="button" id="btn-dl-cloud-handoff" class="btn btn-outlined" title="Download raw CLOUD_PLATFORM_HANDOFF.md">
-          <span class="material-symbols-outlined">download</span>Cloud .md
-        </button>
-        <button type="button" id="btn-view-compliance-step5" class="btn btn-outlined" title="Open SAP API Policy & Ref Arch 137800 Compliance Scorecard in a formatted HTML tab (Print/PDF ready)">
-          <span class="material-symbols-outlined">verified_user</span>137800 Compliance (HTML)
-        </button>
-        <button type="button" id="btn-open-troubleshooting-inline" class="btn btn-outlined">
-          <span class="material-symbols-outlined">troubleshoot</span>Troubleshooting Guide
-        </button>
-        <button type="button" id="btn-copy-agy-prompt" class="btn btn-outlined">
-          <span class="material-symbols-outlined">content_copy</span>Copy Antigravity Prompt
-        </button>
-      </div>
 
-      ${
-        serverCapabilities.hosted_stateless
-          ? `<div class="info-banner blue">
-               <span class="material-symbols-outlined">verified_user</span>
-               <div><strong>Public Stateless Cloud Run Mode:</strong> Zero customer parameters or SAP certificates are persisted on the server. Validation and Cloud Shell <code>.tar.gz</code> generation run in ephemeral memory and wipe immediately.</div>
-             </div>`
-          : ''
-      }
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+          <button type="button" id="btn-view-handoff-step5" class="btn btn-tonal btn-sm" title="Open formatted SAP Basis Handoff in a new HTML tab (Print/PDF & .md/.html export inside)">
+            <span class="material-symbols-outlined" style="font-size:16px">open_in_new</span>Basis Handoff
+          </button>
+          <button type="button" id="btn-view-cloud-handoff-step5" class="btn btn-tonal btn-sm" title="Open formatted Cloud Platform & IAM Handoff in a new HTML tab">
+            <span class="material-symbols-outlined" style="font-size:16px">open_in_new</span>Cloud Handoff
+          </button>
+          <button type="button" id="btn-view-compliance-step5" class="btn btn-tonal btn-sm" title="Open SAP API Policy & Ref Arch 137800 Compliance Scorecard in a formatted HTML tab">
+            <span class="material-symbols-outlined" style="font-size:16px">verified_user</span>137800 Compliance
+          </button>
+          <button type="button" id="btn-dl-params" class="btn btn-outlined btn-sm" title="Export install_params.json for GitOps or later Import JSON">
+            <span class="material-symbols-outlined" style="font-size:16px">download</span>Export JSON
+          </button>
+        </div>
+      </div>
 
       ${validationHtml}
     </section>
@@ -2936,32 +2968,26 @@ function renderStep5() {
       <div class="m3-card-header">
         <div class="m3-card-title">
           <span class="material-symbols-outlined">terminal</span>
-          <span>Launch in Google Cloud Shell (Recommended — Zero Local gcloud Required)</span>
+          <span>2. Launch in Google Cloud Shell</span>
         </div>
         <div class="segmented-group">
-          <button type="button" class="segmented-btn ${state.launchMode === 'full' ? 'active' : ''}" data-launch-mode="full">Single-Team Full Deploy</button>
-          <button type="button" class="segmented-btn ${state.launchMode === 'modular' ? 'active' : ''}" data-launch-mode="modular">Multi-Team Modular Stages</button>
+          <button type="button" class="segmented-btn ${state.launchMode === 'full' ? 'active' : ''}" data-launch-mode="full">Full Deploy</button>
+          <button type="button" class="segmented-btn ${state.launchMode === 'modular' ? 'active' : ''}" data-launch-mode="modular">Modular Stages</button>
         </div>
       </div>
 
       <div class="launch-steps">
         <div class="launch-step-box">
           <div><span class="launch-step-num">1</span><strong>Download Bundle</strong></div>
-          <div class="field-hint" style="margin-top:4px">
-            Packages <code>.agents/skills/</code> + <code>${esc(targetDirRel)}/</code> (including <code>deploy_commands.sh</code> &amp; <code>teardown_commands.sh</code>) into a clean POSIX <code>.tar.gz</code>.
-          </div>
+          <div class="field-hint" style="margin-top:4px">Packages <code>deploy_commands.sh</code>${hasApigeeGw ? ', <code>deploy_apigee_proxy.sh</code>' : ''}, Terraform &amp; handoff docs into <code>.tar.gz</code>.</div>
         </div>
         <div class="launch-step-box">
           <div><span class="launch-step-num">2</span><strong>Upload to Cloud Shell</strong></div>
-          <div class="field-hint" style="margin-top:4px">
-            Open Cloud Shell (pre-authenticated — no <code>gcloud auth login</code>), click <strong>⋮ → Upload</strong>, and select <code>${esc(bundleName)}</code>.
-          </div>
+          <div class="field-hint" style="margin-top:4px">Open Cloud Shell → click <strong>⋮ → Upload</strong> → select <code>${esc(bundleName)}</code>.</div>
         </div>
         <div class="launch-step-box">
-          <div><span class="launch-step-num">3</span><strong>Run &amp; Test Live</strong></div>
-          <div class="field-hint" style="margin-top:4px">
-            Paste the commands below. Auto-bootstraps APIs, IAM (including Sessions/Memory/Trace), GCS, Cloud Run, ADK &amp; Gemini Enterprise!
-          </div>
+          <div><span class="launch-step-num">3</span><strong>Paste &amp; Run</strong></div>
+          <div class="field-hint" style="margin-top:4px">Auto-bootstraps APIs, IAM, Private Cloud Run${hasApigeeGw ? ', Apigee X' : ''}, ADK &amp; Gemini Enterprise.</div>
         </div>
       </div>
 
@@ -2970,109 +2996,116 @@ function renderStep5() {
           state.isBuildingBundle || warnings.length || !serverCapabilities.available ? 'disabled' : ''
         } title="Generate and download ready-to-upload Cloud Shell archive">
           <span class="material-symbols-outlined">archive</span>
-          <span>${state.isBuildingBundle ? 'Packaging .tar.gz Bundle...' : 'Download Cloud Shell Bundle (.tar.gz)'}</span>
+          <span>${state.isBuildingBundle ? 'Packaging .tar.gz Bundle...' : '2. Download Cloud Shell Bundle (.tar.gz)'}</span>
         </button>
         <a href="${esc(cloudShellUrl)}" target="_blank" rel="noopener noreferrer" class="btn btn-tonal" style="text-decoration:none">
           <span class="material-symbols-outlined">open_in_new</span>
           <span>Open Google Cloud Shell${projId ? ` (${esc(projId)})` : ''}</span>
         </a>
         <button type="button" id="btn-copy-cloudshell-cmds" class="btn btn-outlined">
-          <span class="material-symbols-outlined">content_copy</span>Copy Cloud Shell Commands
+          <span class="material-symbols-outlined">content_copy</span>Copy Commands
         </button>
       </div>
 
       <pre class="code-preview" id="cloudshell-cmds-box" style="max-height:240px">${esc(cloudShellCmds)}</pre>
-
-      <div class="info-banner green" style="padding:10px 14px">
-        <span class="material-symbols-outlined" style="font-size:18px">tips_and_updates</span>
-        <div>
-          <strong>Production &amp; Cloud Shell Safeguards Baked In:</strong> ADK venv builds in <code>/tmp/ge-sap-venv-adk</code> with <code>--no-cache-dir</code>,
-          BigQuery views use schema-evolution-safe <code>TO_JSON()</code>, Agent Engine SA gets <code>sessionUser</code>/<code>memoryUser</code>/<code>cloudtrace.agent</code>,
-          and <code>teardown_commands.sh --confirm</code> provides clean rollback while preserving audit logs &amp; secrets.
-        </div>
-      </div>
     </section>
 
-    <section class="m3-card">
-      <div class="m3-card-header">
-        <div class="m3-card-title">
-          <span class="material-symbols-outlined">inventory_2</span>
-          <span>Record Deployment in Agent Registry (Consistency &amp; Anti-Collision)</span>
+    <details id="details-step5-checklist" class="doc-drawer" ${state.step5ChecklistOpen ? 'open' : ''}>
+      <summary>
+        <span class="doc-summary-left">
+          <span class="material-symbols-outlined" style="font-size:18px">checklist</span>
+          <span>Optional: Cross-Team Readiness Checklist &amp; Agent Registry</span>
+        </span>
+        <span style="display:inline-flex;align-items:center;gap:8px;flex-shrink:0">
+          <span class="pill-tag ${existingForUc.length ? 'green' : 'blue'}">${
+            existingForUc.length ? `${existingForUc.length} Recorded` : 'Record Deployment'
+          }</span>
+          <span class="material-symbols-outlined doc-chevron" aria-hidden="true">expand_more</span>
+        </span>
+      </summary>
+      <div style="padding:14px 16px 16px;border-top:1px solid var(--md-sys-color-outline-variant);display:flex;flex-direction:column;gap:14px">
+        <div class="record-box">
+          <div style="font-weight:600;font-size:13px">Record Deployment in Agent Registry (Anti-Collision &amp; Tracking)</div>
+          <div class="grid-3">
+            <div class="field">
+              <label>Deployment Status</label>
+              <select id="rec-status">
+                <option value="live" ${state.recordDraft.status === 'live' ? 'selected' : ''}>Live in Gemini Enterprise</option>
+                <option value="bootstrapped" ${state.recordDraft.status === 'bootstrapped' ? 'selected' : ''}>GCP Bootstrapped (Pending SAP Basis)</option>
+                <option value="planned" ${state.recordDraft.status === 'planned' ? 'selected' : ''}>Planned / Dry-Run</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>Owner / Team</label>
+              <input type="text" id="rec-owner" value="${esc(state.recordDraft.owner)}" placeholder="e.g. SAP Finance CoE">
+            </div>
+            <div class="field">
+              <label>Reasoning Engine ID (Optional)</label>
+              <input type="text" id="rec-re-id" class="mono" value="${esc(state.recordDraft.reasoning_engine_id || state.gcp.reasoning_engine_id)}" placeholder="e.g. 1234567890123456789">
+            </div>
+          </div>
+          <div style="display:flex;gap:10px;align-items:flex-end;flex-wrap:wrap">
+            <div class="field" style="flex:1;min-width:240px">
+              <label>Notes (Optional)</label>
+              <input type="text" id="rec-notes" value="${esc(state.recordDraft.notes)}" placeholder="e.g. Verified live Trial Balance & read_only guardrail">
+            </div>
+            <button type="button" id="btn-record-deployment" class="btn btn-primary btn-sm">
+              <span class="material-symbols-outlined" style="font-size:16px">bookmark_added</span>Record in Registry
+            </button>
+            <button type="button" id="btn-open-registry-inline" class="btn btn-outlined btn-sm">
+              <span class="material-symbols-outlined" style="font-size:16px">inventory_2</span>Open Registry (${registryEntries.length})
+            </button>
+          </div>
         </div>
-        <span class="pill-tag ${existingForUc.length ? 'green' : 'blue'}">${
-          existingForUc.length ? `${existingForUc.length} Recorded for This Use Case` : 'Not Recorded Yet'
-        }</span>
+        ${renderTeamChecklist(params)}
       </div>
-      <div class="record-box">
-        <div class="field-hint">
-          Record this agent (e.g., P2P or O2C) so Step 1 displays a <strong>Live / Recorded</strong> badge and Step 4C prevents naming collisions across your team. Export <code>agent_registry.json</code> from the top-right Registry drawer to share across teammates.
-        </div>
-        <div class="grid-3">
-          <div class="field">
-            <label>Deployment Status</label>
-            <select id="rec-status">
-              <option value="live" ${state.recordDraft.status === 'live' ? 'selected' : ''}>Live in Gemini Enterprise</option>
-              <option value="bootstrapped" ${state.recordDraft.status === 'bootstrapped' ? 'selected' : ''}>GCP Bootstrapped (Pending SAP Basis)</option>
-              <option value="planned" ${state.recordDraft.status === 'planned' ? 'selected' : ''}>Planned / Dry-Run</option>
-            </select>
-          </div>
-          <div class="field">
-            <label>Owner / Team</label>
-            <input type="text" id="rec-owner" value="${esc(state.recordDraft.owner)}" placeholder="e.g. SAP Procurement CoE">
-          </div>
-          <div class="field">
-            <label>Reasoning Engine ID (Optional)</label>
-            <input type="text" id="rec-re-id" class="mono" value="${esc(state.recordDraft.reasoning_engine_id || state.gcp.reasoning_engine_id)}" placeholder="e.g. 499617259027693568">
-          </div>
-        </div>
-        <div style="display:flex;gap:10px;align-items:flex-end;flex-wrap:wrap">
-          <div class="field" style="flex:1;min-width:240px">
-            <label>Notes (Optional)</label>
-            <input type="text" id="rec-notes" value="${esc(state.recordDraft.notes)}" placeholder="e.g. Verified PO 4500001563 & read_only block">
-          </div>
-          <button type="button" id="btn-record-deployment" class="btn btn-primary">
-            <span class="material-symbols-outlined">bookmark_added</span>Record in Agent Registry
-          </button>
-          <button type="button" id="btn-open-registry-inline" class="btn btn-outlined">
-            <span class="material-symbols-outlined">inventory_2</span>Open Registry (${registryEntries.length})
-          </button>
-        </div>
-      </div>
-    </section>
+    </details>
 
-    ${renderTeamChecklist(params)}
-
-    <section class="m3-card">
-      <div class="m3-card-header">
-        <div class="m3-card-title"><span class="material-symbols-outlined">code</span>Generated Artifacts Preview</div>
-        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
-          ${
-            ['basis_handoff', 'cloud_handoff', 'compliance_137800', 'troubleshooting'].includes(state.activePreviewTab)
-              ? `<button type="button" id="btn-open-active-tab-html" class="btn btn-tonal btn-sm" title="Open this Markdown document as formatted, printable HTML in a new tab">
-                   <span class="material-symbols-outlined" style="font-size:15px">open_in_new</span>Open Formatted HTML
-                 </button>`
-              : ''
-          }
-          <button type="button" id="btn-copy-active-tab" class="btn btn-outlined btn-sm">
-            <span class="material-symbols-outlined" style="font-size:15px">content_copy</span>Copy Current Tab
-          </button>
+    <details id="details-step5-artifacts" class="doc-drawer" ${state.step5ArtifactsOpen ? 'open' : ''}>
+      <summary>
+        <span class="doc-summary-left">
+          <span class="material-symbols-outlined" style="font-size:18px">code</span>
+          <span>Inspect Raw Generated Files <span style="font-weight:400;color:var(--md-sys-color-on-surface-variant)">(JSON, Handoff Markdown, Troubleshooting &amp; Antigravity Prompt)</span></span>
+        </span>
+        <span style="display:inline-flex;align-items:center;gap:8px;flex-shrink:0">
+          <span class="pill-tag blue">7 Artifacts</span>
+          <span class="material-symbols-outlined doc-chevron" aria-hidden="true">expand_more</span>
+        </span>
+      </summary>
+      <div style="padding:14px 16px 16px;border-top:1px solid var(--md-sys-color-outline-variant);display:flex;flex-direction:column;gap:10px">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+          <div class="preview-tabs" style="margin:0">
+            <button type="button" class="preview-tab ${state.activePreviewTab === 'install_params' ? 'active' : ''}" data-preview-tab="install_params">install_params.json</button>
+            <button type="button" class="preview-tab ${state.activePreviewTab === 'frontdoor_config' ? 'active' : ''}" data-preview-tab="frontdoor_config">frontdoor_config.json</button>
+            <button type="button" class="preview-tab ${state.activePreviewTab === 'basis_handoff' ? 'active' : ''}" data-preview-tab="basis_handoff">SAP_BASIS_HANDOFF.md</button>
+            <button type="button" class="preview-tab ${state.activePreviewTab === 'cloud_handoff' ? 'active' : ''}" data-preview-tab="cloud_handoff">CLOUD_PLATFORM_HANDOFF.md</button>
+            <button type="button" class="preview-tab ${state.activePreviewTab === 'compliance_137800' ? 'active' : ''}" data-preview-tab="compliance_137800">137800 Compliance</button>
+            <button type="button" class="preview-tab ${state.activePreviewTab === 'troubleshooting' ? 'active' : ''}" data-preview-tab="troubleshooting">TROUBLESHOOTING.md</button>
+            <button type="button" class="preview-tab ${state.activePreviewTab === 'agy_prompt' ? 'active' : ''}" data-preview-tab="agy_prompt">Antigravity Prompt</button>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+            ${
+              ['basis_handoff', 'cloud_handoff', 'compliance_137800', 'troubleshooting'].includes(state.activePreviewTab)
+                ? `<button type="button" id="btn-open-active-tab-html" class="btn btn-tonal btn-sm" title="Open this Markdown document as formatted, printable HTML in a new tab">
+                     <span class="material-symbols-outlined" style="font-size:15px">open_in_new</span>Open Formatted HTML
+                   </button>`
+                : ''
+            }
+            <button type="button" id="btn-copy-active-tab" class="btn btn-outlined btn-sm">
+              <span class="material-symbols-outlined" style="font-size:15px">content_copy</span>Copy Tab
+            </button>
+            <button type="button" id="btn-copy-agy-prompt" class="btn btn-outlined btn-sm">
+              <span class="material-symbols-outlined" style="font-size:15px">content_copy</span>Copy AGY Prompt
+            </button>
+          </div>
         </div>
+        <pre class="code-preview" id="code-preview-box">${esc(tabContent)}</pre>
       </div>
-      <div class="preview-tabs">
-        <button type="button" class="preview-tab ${state.activePreviewTab === 'install_params' ? 'active' : ''}" data-preview-tab="install_params">install_params.json</button>
-        <button type="button" class="preview-tab ${state.activePreviewTab === 'frontdoor_config' ? 'active' : ''}" data-preview-tab="frontdoor_config">frontdoor_config.json</button>
-        <button type="button" class="preview-tab ${state.activePreviewTab === 'basis_handoff' ? 'active' : ''}" data-preview-tab="basis_handoff">SAP_BASIS_HANDOFF.md</button>
-        <button type="button" class="preview-tab ${state.activePreviewTab === 'cloud_handoff' ? 'active' : ''}" data-preview-tab="cloud_handoff">CLOUD_PLATFORM_HANDOFF.md</button>
-        <button type="button" class="preview-tab ${state.activePreviewTab === 'compliance_137800' ? 'active' : ''}" data-preview-tab="compliance_137800">137800 Compliance</button>
-        <button type="button" class="preview-tab ${state.activePreviewTab === 'troubleshooting' ? 'active' : ''}" data-preview-tab="troubleshooting">TROUBLESHOOTING.md</button>
-        <button type="button" class="preview-tab ${state.activePreviewTab === 'agy_prompt' ? 'active' : ''}" data-preview-tab="agy_prompt">Antigravity Prompt</button>
-      </div>
-      <pre class="code-preview" id="code-preview-box">${esc(tabContent)}</pre>
-    </section>
+    </details>
 
     <div class="stage-footer">
       <button type="button" class="btn btn-outlined" data-prev-step="4"><span class="material-symbols-outlined">arrow_back</span>Back to Parameters</button>
-      <span class="field-hint">Live cloud commands stay inside <code>deploy_commands.sh</code> until you explicitly run them (in Cloud Shell or locally).</span>
+      <span class="field-hint">Live commands stay inside <code>deploy_commands.sh</code> until you explicitly run them in Cloud Shell.</span>
     </div>
   `;
 }
@@ -3415,6 +3448,16 @@ function attachStageEvents() {
     });
   });
 
+  stage.querySelectorAll('[data-edit-api-scope]').forEach((input) => {
+    input.addEventListener('input', (e) => {
+      const idx = Number(input.dataset.editApiScope);
+      if (state.apis[idx]) {
+        state.apis[idx].oauth_scope = e.target.value.trim();
+        saveDraftToBrowser();
+      }
+    });
+  });
+
   stage.querySelectorAll('[data-remove-api]').forEach((btn) => {
     btn.addEventListener('click', () => {
       state.apis.splice(Number(btn.dataset.removeApi), 1);
@@ -3435,7 +3478,7 @@ function attachStageEvents() {
         slug,
         service_name: name,
         odata_path: path,
-        oauth_scope: scope || `Z${name}_0001`,
+        oauth_scope: scope || deriveSapOAuthScope(name),
         pfcg_objects: 'S_SERVICE, S_SCOPE',
         entities: 'Custom OData Service',
         selected: true,
@@ -3729,6 +3772,20 @@ function attachStageEvents() {
     });
   }
 
+  const detStep5Checklist = document.getElementById('details-step5-checklist');
+  if (detStep5Checklist) {
+    detStep5Checklist.addEventListener('toggle', () => {
+      state.step5ChecklistOpen = detStep5Checklist.open;
+    });
+  }
+
+  const detStep5Artifacts = document.getElementById('details-step5-artifacts');
+  if (detStep5Artifacts) {
+    detStep5Artifacts.addEventListener('toggle', () => {
+      state.step5ArtifactsOpen = detStep5Artifacts.open;
+    });
+  }
+
   const btnCopyRedirect = document.getElementById('btn-copy-redirect');
   if (btnCopyRedirect) btnCopyRedirect.addEventListener('click', () => copyText(REDIRECT_URI, 'Copied Redirect URI'));
 
@@ -3744,6 +3801,7 @@ function attachStageEvents() {
   stage.querySelectorAll('[data-preview-tab]').forEach((tab) => {
     tab.addEventListener('click', () => {
       state.activePreviewTab = tab.dataset.previewTab;
+      state.step5ArtifactsOpen = true;
       render();
     });
   });

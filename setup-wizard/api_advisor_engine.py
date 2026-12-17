@@ -32,6 +32,27 @@ CATALOG_MD_PATH = SKILL_DIR / "references" / "sap_usecase_api_catalog.md"
 
 MAX_DESCRIPTION_CHARS = 1500
 
+
+def derive_sap_oauth_scope(service_name: str) -> str:
+    """Derive deterministic SAP Gateway CHAR 40 OAuth 2.0 Scope ID (`/IWFND/MED_MDL_SRG_IDENTIFIER`).
+
+    Format: `Z<base[:34]>_<ver4>` (or `<base[:35]>_<ver4>` if already Z-prefixed).
+    """
+    raw = str(service_name or "").strip().upper()
+    if not raw:
+        return ""
+    if ";V=" in raw:
+        base_part, ver_part = raw.split(";V=", 1)
+    else:
+        base_part, ver_part = raw, "0001"
+    clean_base = re.sub(r"[^A-Z0-9_]", "", base_part)
+    ver_digits = re.sub(r"[^0-9]", "", ver_part) or "0001"
+    clean_ver = ver_digits.zfill(4)[-4:]
+    prefix = "" if clean_base.startswith("Z") else "Z"
+    max_base = 35 - len(prefix)
+    return f"{prefix}{clean_base[:max_base]}_{clean_ver}"
+
+
 # Verified SAP S/4HANA Business Accelerator Hub standard OData v2/v4 services
 # aligned with sap-usecase-api-advisor/references/sap_usecase_api_catalog.md
 VERIFIED_SAP_API_INDEX: list[dict[str, Any]] = [
@@ -53,7 +74,7 @@ VERIFIED_SAP_API_INDEX: list[dict[str, Any]] = [
         "slug": "order_sim",
         "service_name": "API_SALES_ORDER_SIMULATION_SRV",
         "odata_path": "/sap/opu/odata/sap/API_SALES_ORDER_SIMULATION_SRV/",
-        "oauth_scope": "ZAPI_SALES_ORDER_SIMULATION_0001",
+        "oauth_scope": "ZAPI_SALES_ORDER_SIMULATION_SRV_0001",
         "pfcg_objects": "V_VBAK_VKO",
         "entities": "A_SalesOrderSimulation ($0 Digital Access ATP & pricing check)",
         "domain": "Order-to-Cash (SD)",
@@ -118,7 +139,7 @@ VERIFIED_SAP_API_INDEX: list[dict[str, Any]] = [
         "slug": "credit_memo_req",
         "service_name": "API_CREDIT_MEMO_REQUEST_SRV",
         "odata_path": "/sap/opu/odata/sap/API_CREDIT_MEMO_REQUEST_SRV/",
-        "oauth_scope": "ZAPI_CREDIT_MEMO_REQUEST_0001",
+        "oauth_scope": "ZAPI_CREDIT_MEMO_REQUEST_SRV_0001",
         "pfcg_objects": "V_VBAK_VKO, V_VBAK_AAT",
         "entities": "A_CreditMemoRequest, A_CreditMemoRequestItem",
         "domain": "Returns & AR Claims (SD-SLS)",
@@ -145,7 +166,7 @@ VERIFIED_SAP_API_INDEX: list[dict[str, Any]] = [
         "slug": "purchase_order",
         "service_name": "API_PURCHASEORDER_PROCESS_SRV",
         "odata_path": "/sap/opu/odata/sap/API_PURCHASEORDER_PROCESS_SRV/",
-        "oauth_scope": "ZAPI_PURCHASEORDER_PROCESS_0001",
+        "oauth_scope": "ZAPI_PURCHASEORDER_PROCESS_SRV_0001",
         "pfcg_objects": "M_BEST_BUK, M_BEST_EKG, M_BEST_EKO",
         "entities": "A_PurchaseOrder, A_PurchaseOrderItem, A_PurchaseOrderScheduleLine",
         "domain": "Procure-to-Pay (MM-PUR)",
@@ -158,7 +179,7 @@ VERIFIED_SAP_API_INDEX: list[dict[str, Any]] = [
         "slug": "purchase_req",
         "service_name": "API_PURCHASEREQ_PROCESS_SRV",
         "odata_path": "/sap/opu/odata/sap/API_PURCHASEREQ_PROCESS_SRV/",
-        "oauth_scope": "ZAPI_PURCHASEREQ_PROCESS_0001",
+        "oauth_scope": "ZAPI_PURCHASEREQ_PROCESS_SRV_0001",
         "pfcg_objects": "M_BANF_BSA, M_BANF_EKO, M_BANF_WRK",
         "entities": "A_PurchaseRequisitionHeader, A_PurchaseRequisitionItem",
         "domain": "Procure-to-Pay (MM-PUR)",
@@ -171,7 +192,7 @@ VERIFIED_SAP_API_INDEX: list[dict[str, Any]] = [
         "slug": "purchase_contract",
         "service_name": "API_PURCHASECONTRACT_PROCESS_SRV",
         "odata_path": "/sap/opu/odata/sap/API_PURCHASECONTRACT_PROCESS_SRV/",
-        "oauth_scope": "ZAPI_PURCHASECONTRACT_PRO_0001",
+        "oauth_scope": "ZAPI_PURCHASECONTRACT_PROCESS_SRV_0001",
         "pfcg_objects": "M_BEST_EKO, M_BEST_EKG",
         "entities": "A_PurchaseContract, A_PurchaseContractItem",
         "domain": "Strategic Sourcing (MM-PUR)",
@@ -184,7 +205,7 @@ VERIFIED_SAP_API_INDEX: list[dict[str, Any]] = [
         "slug": "supplier_invoice",
         "service_name": "API_SUPPLIERINVOICE_PROCESS_SRV",
         "odata_path": "/sap/opu/odata/sap/API_SUPPLIERINVOICE_PROCESS_SRV/",
-        "oauth_scope": "ZAPI_SUPPLIERINVOICE_PROCESS_0001",
+        "oauth_scope": "ZAPI_SUPPLIERINVOICE_PROCESS_SRV_0001",
         "pfcg_objects": "M_RECH_BUK, M_RECH_WRK",
         "entities": "A_SupplierInvoice, A_SuplrInvcItemPurOrdRef",
         "domain": "Accounts Payable (MM-IV / FI-AP)",
@@ -223,7 +244,7 @@ VERIFIED_SAP_API_INDEX: list[dict[str, Any]] = [
         "slug": "physical_inventory",
         "service_name": "API_PHYSICAL_INVENTORY_DOC_SRV",
         "odata_path": "/sap/opu/odata/sap/API_PHYSICAL_INVENTORY_DOC_SRV/",
-        "oauth_scope": "ZAPI_PHYSICAL_INVENTORY_DOC_0001",
+        "oauth_scope": "ZAPI_PHYSICAL_INVENTORY_DOC_SRV_0001",
         "pfcg_objects": "M_ISEG_WDB, M_ISEG_WZL",
         "entities": "A_PhysInventoryDocHeader, A_PhysInventoryDocItem",
         "domain": "Warehouse & Cycle Counting (MM-IM)",
@@ -276,12 +297,12 @@ VERIFIED_SAP_API_INDEX: list[dict[str, Any]] = [
         "slug": "journal_items",
         "service_name": "API_JOURNALENTRYITEMBASIC_SRV",
         "odata_path": "/sap/opu/odata/sap/API_JOURNALENTRYITEMBASIC_SRV/",
-        "oauth_scope": "ZAPI_JOURNALENTRYITEMBASIC_0001",
+        "oauth_scope": "ZAPI_JOURNALENTRYITEMBASIC_SRV_0001",
         "pfcg_objects": "F_BKPF_BUK, F_BKPF_KOA, F_FAGL_LDR, K_PCA",
         "entities": "A_JournalEntryItemBasic (ACDOCA Ledger View: CompanyCode, FiscalYear, GLAccount, CostCenter, ProfitCenter, Segment)",
         "domain": "Record-to-Report & Controlling (FI-GL / CO / CFIN)",
         "ecc_bapi": "BAPI_GL_GETGLACCPERIODBALANCES",
-        "note": "Always scope A_JournalEntryItemBasic with Ledger='0L', CompanyCode, FiscalYear, and PostingDate or GLAccount; use ACDOCA Ledger View so parallel-ledger and CFIN postings reconcile with C_TRIALBALANCE_CDS.",
+        "note": "Always scope A_JournalEntryItemBasic with Ledger='0L', CompanyCode, FiscalYear, and explicit $select/$top <= 50; use ACDOCA Ledger View for live multi-ledger balance aggregation and line-item flux drill-down.",
         "phrases": ["journal entry", "trial balance", "central finance", "cfin", "period end close", "month end close", "financial close", "record to report", "r2r", "general ledger", "cost variance", "budget variance", "accrual", "intercompany", "flux analysis", "line item drill down"],
         "keywords": ["journal", "ledger", "gl", "r2r", "close", "closing", "accrual", "accruals", "variance", "intercompany", "fagll03", "fb03", "f.01", "trial", "balance", "cfin", "acdoca", "flux"],
     },
@@ -289,7 +310,7 @@ VERIFIED_SAP_API_INDEX: list[dict[str, Any]] = [
         "slug": "gl_accounts",
         "service_name": "API_GLACCOUNTINCHARTOFACCOUNTS_SRV",
         "odata_path": "/sap/opu/odata/sap/API_GLACCOUNTINCHARTOFACCOUNTS_SRV/",
-        "oauth_scope": "ZAPI_GLACCOUNTINCHARTOFAC_0001",
+        "oauth_scope": "ZAPI_GLACCOUNTINCHARTOFACCOUNTS_SRV_0001",
         "pfcg_objects": "F_SKA1_BUK, F_SKA1_KTP",
         "entities": "A_GLAccountInChartOfAccounts, A_GLAccountText, A_GLAccountInCompanyCode",
         "domain": "General Ledger Master Data (FI-GL)",
@@ -591,10 +612,9 @@ def normalize_api_entry(raw: dict[str, Any], default_reason: str = "") -> dict[s
         raw_slug = re.sub(r";v=\d+$", "", raw_slug)
     slug = _slugify(raw_slug, fallback="sap_odata")
 
-    base_scope = svc.split(";")[0].upper()
     raw_scope = str(raw.get("oauth_scope") or "").strip()
     if not raw_scope:
-        raw_scope = f"Z{base_scope[:26]}_0001" if not base_scope.startswith("Z") else f"{base_scope[:27]}_0001"
+        raw_scope = derive_sap_oauth_scope(svc)
 
     return {
         "slug": slug,
@@ -763,7 +783,7 @@ def discover_apis_offline(
                 "slug": slug,
                 "service_name": svc_upper,
                 "odata_path": f"/sap/opu/odata/sap/{svc_upper}/",
-                "oauth_scope": f"{svc_upper}_0001",
+                "oauth_scope": derive_sap_oauth_scope(svc_upper),
                 "pfcg_objects": "S_SERVICE, S_SCOPE",
                 "domain": "Custom Z* / ABAP",
                 "verbs": ["read"],

@@ -19,6 +19,10 @@ Please activate the following SAP OData services in **`/n/IWFND/MAINT_SERVICE`**
 
 Also verify in **`/nSICF`** that `/sap/opu/odata/sap/<service>`, `/sap/bc/sec/oauth2/authorize`, `/sap/bc/sec/oauth2/token`, and `/sap/public/bc/icf/logoff` are **Active**.
 
+> **Live S/4HANA Basis Watchouts**:
+> - **Pre-Activated `*_CDS` Services**: If an already-active CDS service (e.g. `C_TRIALBALANCE_CDS`) is missing from `/nSOAUTH2` (`OA2_SD_SC`), run **`/nSA38` → `/IWFND/R_OAUTH_SCOPES`** (`Service Doc. Identifier = ZC_TRIALBALANCE_CDS_0001`, *Create OAuth scope for service*) to generate the scope without re-adding the service.
+> - **`/nSICF` `Altern. Name` Handler (>15-char services)**: If a newly activated >15-char OData service gets an auto-generated Service Name (e.g. `S4H1000...` with `Altern. Name`) and returns `HTTP 401 authentication_failed` despite valid scopes in `OA2_SR_CTX_SC`, switch its `/nSICF` **Handler List** from `/IWFND/CL_SODATA_HTTP_HNDL_OAT` to **`/IWFND/CL_SODATA_HTTP_HANDLER`**.
+
 ---
 
 ## 2. SAP Role & Authorization Setup (`/nPFCG` & `/nSU01`)

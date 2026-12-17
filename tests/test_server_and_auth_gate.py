@@ -99,6 +99,8 @@ def test_ephemeral_bundle_contains_terraform_apigee_and_ecc_handoff():
     assert any(n.endswith("/terraform/main.tf") for n in names)
     assert any(n.endswith("/terraform/cloudrun.tf") for n in names)
     assert any(n.endswith("/apigee-proxy/apiproxy/proxies/default.xml") for n in names)
+    assert any(n.endswith("/deploy_apigee_proxy.sh") for n in names)
     assert any(n.endswith("/APIGEE_HANDOFF.md") for n in names)
+    assert any(n.endswith("/SAP_POLICY_137800_COMPLIANCE.md") for n in names)
     assert any(n.endswith("/ECC_RFC_BAPI_HANDOFF.md") for n in names)
     assert any(n.startswith(".agents/skills/") for n in names)
