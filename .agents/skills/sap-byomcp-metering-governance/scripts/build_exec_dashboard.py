@@ -72,7 +72,23 @@ def _normalize_row(row: dict[str, Any]) -> dict[str, Any]:
         except (TypeError, ValueError):
             return default
 
-    ts = str(_pick("event_ts", "timestamp", default="")).strip()
+    def _norm_ts(raw_ts: Any) -> str:
+        s = str(raw_ts or "").strip()
+        if not s:
+            return ""
+        # Handle BigQuery REST API v2 numeric/scientific epoch seconds (e.g. "1.766012345E9")
+        try:
+            if s[0].isdigit() and ("-" not in s) and (":" not in s):
+                epoch = float(s)
+                if epoch > 1e12:  # milliseconds
+                    epoch /= 1000.0
+                dt = datetime.datetime.fromtimestamp(epoch, tz=datetime.timezone.utc)
+                return dt.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+        except (ValueError, OverflowError, OSError):
+            pass
+        return s
+
+    ts = _norm_ts(_pick("event_ts", "timestamp", default=""))
     return {
         "event_ts": ts,
         "cloud_run_service": str(
@@ -102,11 +118,15 @@ def build_dashboard_html(
     *,
     project_id: str = "<PROJECT_ID>",
     dataset: str = "sap_mcp_governance",
-    service_name: str = "sap-odata-mcp",
-    use_case_name: str = "SAP Enterprise Agent",
+    service_name: str = "All SAP Agents",
+    use_case_name: str = "SAP Enterprise Agents",
     autonomy_mode: str = "read_only",
+    live_api_url: str = "",
+    studio_back_url: str = "",
+    live_bq_enabled: bool = False,
+    script_nonce: str = "",
 ) -> str:
-    """Render a standalone, interactive Google Material 3 Executive Governance Dashboard HTML."""
+    """Render a standalone or live BigQuery-backed Google Material 3 Executive Governance Dashboard HTML."""
     normalized = [_normalize_row(r) for r in rows if isinstance(r, dict)]
     normalized.sort(key=lambda r: r.get("event_ts") or "", reverse=True)
 
@@ -118,11 +138,26 @@ def build_dashboard_html(
         "use_case_name": use_case_name,
         "autonomy_mode": autonomy_mode,
         "generated_utc": generated_utc,
+        "live_api_url": live_api_url,
+        "studio_back_url": studio_back_url,
+        "live_bq_enabled": bool(live_bq_enabled),
     }
 
     title_esc = html.escape(f"SAP AI Governance & FinOps Cockpit — {use_case_name}")
     meta_json = _safe_json_for_script(meta)
     rows_json = _safe_json_for_script(normalized)
+    script_nonce_attr = f' nonce="{html.escape(script_nonce, quote=True)}"' if script_nonce else ""
+    back_btn_html = (
+        f'<a class="btn" href="{html.escape(studio_back_url)}" style="text-decoration:none">&larr; Setup Studio</a>'
+        if studio_back_url
+        else ""
+    )
+    live_controls_html = (
+        '<button type="button" class="btn btn-light" id="btn-refresh-live" style="display:none">&#x21bb; Refresh Live</button>'
+        '<label class="btn" id="lbl-auto-refresh" style="display:none;cursor:pointer"><input type="checkbox" id="chk-auto-refresh" style="margin:0"> <span>Auto (30s)</span></label>'
+        if live_api_url
+        else ""
+    )
 
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -636,6 +671,8 @@ def build_dashboard_html(
         <div class="meta-pills" id="meta-pills"></div>
       </div>
       <div class="top-actions">
+        {back_btn_html}
+        {live_controls_html}
         <label class="btn" title="Load a fresh JSON export from BigQuery (bq query --format=json)">
           <input type="file" id="file-json-upload" accept=".json,application/json" style="display:none">
           <span>Upload BQ JSON</span>
@@ -646,6 +683,11 @@ def build_dashboard_html(
       </div>
     </header>
 
+    <div id="live-status-banner" style="display:none;margin-bottom:14px;padding:10px 16px;border-radius:12px;border:1px solid var(--border);background:var(--surface);font-size:12.5px;color:var(--text-muted);align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
+      <span id="live-status-text"></span>
+      <button type="button" class="btn btn-surface" id="btn-load-sample" style="display:none">Load Sample Preview</button>
+    </div>
+
     <section class="filter-bar">
       <div class="filter-group">
         <div class="seg-group" role="group" aria-label="Time range">
@@ -655,6 +697,9 @@ def build_dashboard_html(
           <button type="button" class="seg-btn" data-window="7d">7d</button>
           <button type="button" class="seg-btn" data-window="30d">30d</button>
         </div>
+        <label>Agent / Cloud Run
+          <select id="filter-cloudrun"><option value="">All Agents</option></select>
+        </label>
         <label>SAP Service
           <select id="filter-service"><option value="">All Services</option></select>
         </label>
@@ -666,7 +711,7 @@ def build_dashboard_html(
         </label>
       </div>
       <div class="filter-group">
-        <input type="search" id="filter-search" placeholder="Search service, principal, trace ID…" style="min-width:220px">
+        <input type="search" id="filter-search" placeholder="Search service, principal, trace ID…" style="min-width:200px">
         <button type="button" class="btn btn-surface" id="btn-reset-filters">Reset</button>
       </div>
     </section>
@@ -742,12 +787,14 @@ def build_dashboard_html(
 
   <div class="toast" id="toast"></div>
 
-  <script>
+  <script{script_nonce_attr}>
     const META = {meta_json};
     let ALL_ROWS = {rows_json};
 
+    const _urlParams = new URLSearchParams(window.location.search || '');
     const state = {{
       window: 'all',
+      cloudRun: _urlParams.get('service') || '',
       service: '',
       decision: '',
       hideControlPlane: false,
@@ -823,11 +870,12 @@ def build_dashboard_html(
           const t = parseTs(r.event_ts);
           if (!Number.isNaN(t) && (nowMs - t) > winMs) return false;
         }}
+        if (state.cloudRun && r.cloud_run_service !== state.cloudRun) return false;
         if (state.service && r.sap_service !== state.service) return false;
         if (state.decision && r.policy_decision !== state.decision) return false;
         if (state.hideControlPlane && r.digital_access_category === 'MCP_CONTROL_PLANE') return false;
         if (q) {{
-          const hay = `${{r.sap_service}} ${{r.mcp_tool}} ${{r.principal_hash}} ${{r.policy_decision}} ${{r.digital_access_category}} ${{r.trace_id}} ${{r.correlation_id}} ${{r.http_status}}`.toLowerCase();
+          const hay = `${{r.cloud_run_service}} ${{r.sap_service}} ${{r.mcp_tool}} ${{r.principal_hash}} ${{r.policy_decision}} ${{r.digital_access_category}} ${{r.trace_id}} ${{r.correlation_id}} ${{r.http_status}}`.toLowerCase();
           if (!hay.includes(q)) return false;
         }}
         return true;
@@ -937,10 +985,16 @@ def build_dashboard_html(
     }}
 
     function populateFilterOptions() {{
+      const crSel = document.getElementById('filter-cloudrun');
       const svcSel = document.getElementById('filter-service');
       const decSel = document.getElementById('filter-decision');
+      const crs = [...new Set(ALL_ROWS.map((r) => r.cloud_run_service).filter(Boolean))].sort();
       const svcs = [...new Set(ALL_ROWS.map((r) => r.sap_service).filter(Boolean))].sort();
       const decs = [...new Set(ALL_ROWS.map((r) => r.policy_decision).filter(Boolean))].sort();
+      if (crSel) {{
+        crSel.innerHTML = '<option value="">All Agents</option>' + crs.map((c) => `<option value="${{esc(c)}}">${{esc(c)}}</option>`).join('');
+        crSel.value = state.cloudRun;
+      }}
       svcSel.innerHTML = '<option value="">All Services</option>' + svcs.map((s) => `<option value="${{esc(s)}}">${{esc(s)}}</option>`).join('');
       decSel.innerHTML = '<option value="">All Decisions</option>' + decs.map((d) => `<option value="${{esc(d)}}">${{esc(d)}}</option>`).join('');
       svcSel.value = state.service;
@@ -1035,7 +1089,7 @@ def build_dashboard_html(
             const httpCls = r.http_status >= 500 ? 'red' : r.http_status >= 400 ? 'amber' : 'green';
             return `<tr>
               <td class="mono">${{esc(shortTs)}}</td>
-              <td class="mono" style="font-weight:600">${{esc(r.sap_service)}}</td>
+              <td class="mono" style="font-weight:600">${{esc(r.sap_service)}}${{r.cloud_run_service ? `<div style="font-size:10px;font-weight:500;color:var(--text-subtle)">${{esc(r.cloud_run_service)}}</div>` : ''}}</td>
               <td class="mono">${{esc(r.principal_hash)}}</td>
               <td class="mono">${{esc(r.crud_verb)}}</td>
               <td><span class="pill teal">${{esc(r.digital_access_category)}}</span></td>
@@ -1073,16 +1127,20 @@ def build_dashboard_html(
       }});
     }}
 
-    // Init header metadata
-    document.getElementById('sub-usecase').textContent = `${{META.use_case_name}} · Customer-Owned BigQuery & Zero-JWT-Leak Telemetry`;
-    document.getElementById('meta-pills').innerHTML = [
-      `<span class="meta-pill">Project: ${{esc(META.project_id)}}</span>`,
-      `<span class="meta-pill">Service: ${{esc(META.service_name)}}</span>`,
-      `<span class="meta-pill">Autonomy: ${{esc(META.autonomy_mode)}}</span>`,
-      `<span class="meta-pill ok">✓ Zero-JWT-Leak · Ref Arch 137800</span>`,
-      `<span class="meta-pill">Snapshot: ${{esc(META.generated_utc)}}</span>`
-    ].join('');
-    document.getElementById('footer-source').textContent = `BigQuery Source: ${{META.project_id}}.${{META.dataset}}.v_sap_byomcp_bi_flat_telemetry`;
+    function updateHeaderMeta() {{
+      document.getElementById('sub-usecase').textContent = `${{META.use_case_name}} · Customer-Owned BigQuery & Zero-JWT-Leak Telemetry`;
+      document.getElementById('meta-pills').innerHTML = [
+        `<span class="meta-pill">Project: ${{esc(META.project_id)}}</span>`,
+        `<span class="meta-pill">Dataset: ${{esc(META.dataset)}}</span>`,
+        `<span class="meta-pill">Scope: ${{esc(state.cloudRun || META.service_name)}}</span>`,
+        META.live_bq_enabled
+          ? `<span class="meta-pill ok">&#9679; Live BigQuery</span>`
+          : `<span class="meta-pill ok">&#10003; Zero-JWT-Leak · Ref Arch 137800</span>`,
+        `<span class="meta-pill" id="pill-updated">Updated: ${{esc(META.generated_utc)}}</span>`
+      ].join('');
+      document.getElementById('footer-source').textContent = `BigQuery Source: ${{META.project_id}}.${{META.dataset}}.v_sap_byomcp_bi_flat_telemetry`;
+    }}
+    updateHeaderMeta();
 
     // Wire top & filter controls
     document.querySelectorAll('[data-window]').forEach((btn) => {{
@@ -1093,17 +1151,20 @@ def build_dashboard_html(
         render();
       }});
     }});
+    document.getElementById('filter-cloudrun')?.addEventListener('change', (e) => {{ state.cloudRun = e.target.value; updateHeaderMeta(); render(); }});
     document.getElementById('filter-service').addEventListener('change', (e) => {{ state.service = e.target.value; render(); }});
     document.getElementById('filter-decision').addEventListener('change', (e) => {{ state.decision = e.target.value; render(); }});
     document.getElementById('filter-hide-cp').addEventListener('change', (e) => {{ state.hideControlPlane = e.target.checked; render(); }});
     document.getElementById('filter-search').addEventListener('input', (e) => {{ state.search = e.target.value; render(); }});
     document.getElementById('btn-reset-filters').addEventListener('click', () => {{
-      state.window = 'all'; state.service = ''; state.decision = ''; state.hideControlPlane = false; state.search = '';
+      state.window = 'all'; state.cloudRun = ''; state.service = ''; state.decision = ''; state.hideControlPlane = false; state.search = '';
       document.querySelectorAll('[data-window]').forEach((b) => b.classList.toggle('active', b.dataset.window === 'all'));
+      if (document.getElementById('filter-cloudrun')) document.getElementById('filter-cloudrun').value = '';
       document.getElementById('filter-service').value = '';
       document.getElementById('filter-decision').value = '';
       document.getElementById('filter-hide-cp').checked = false;
       document.getElementById('filter-search').value = '';
+      updateHeaderMeta();
       render();
     }});
     document.getElementById('btn-theme').addEventListener('click', () => document.body.classList.toggle('dark'));
@@ -1150,6 +1211,109 @@ def build_dashboard_html(
       }}
       e.target.value = '';
     }});
+
+    // Hosted Setup Studio live BigQuery pull + auto-refresh support
+    let autoRefreshTimer = null;
+    async function refreshFromLiveApi(silent, bypassCache) {{
+      if (!META.live_api_url) return;
+      const btn = document.getElementById('btn-refresh-live');
+      const lblAuto = document.getElementById('lbl-auto-refresh');
+      if (btn) {{ btn.disabled = true; if (!silent) btn.textContent = 'Syncing…'; }}
+      try {{
+        const qs = new URLSearchParams({{ days: '30' }});
+        if (bypassCache) qs.set('nocache', '1');
+        const resp = await fetch(`${{META.live_api_url}}?${{qs.toString()}}`, {{ credentials: 'same-origin' }});
+        if (resp.status === 401) {{
+          window.location.href = '/login';
+          return;
+        }}
+        if (!resp.ok) throw new Error(`HTTP ${{resp.status}}`);
+        const data = await resp.json();
+        if (data.project_id) META.project_id = data.project_id;
+        if (data.dataset) META.dataset = data.dataset;
+        if (data.generated_utc) META.generated_utc = data.generated_utc;
+        META.live_bq_enabled = Boolean(data.live_bq_enabled);
+        const banner = document.getElementById('live-status-banner');
+        const bText = document.getElementById('live-status-text');
+        const bSample = document.getElementById('btn-load-sample');
+        if (META.live_bq_enabled) {{
+          if (btn) btn.style.display = 'inline-flex';
+          if (lblAuto) lblAuto.style.display = 'inline-flex';
+        }}
+        if (!data.live_bq_enabled) {{
+          if (banner && bText) {{
+            banner.style.display = 'flex';
+            bText.innerHTML = '<strong>Stateless 0-IAM Mode:</strong> Live BigQuery pull is off on this server. Upload a <code>bq query --format=json</code> file above, load sample data, or enable <code>--governance-bq-project</code> when deploying your self-hosted Setup Studio.';
+            if (bSample) bSample.style.display = 'inline-flex';
+          }}
+        }} else if (data.error) {{
+          if (banner && bText) {{
+            banner.style.display = 'flex';
+            bText.textContent = `BigQuery live query warning: ${{data.error}}`;
+          }}
+        }} else {{
+          if (banner) banner.style.display = 'none';
+          ALL_ROWS = Array.isArray(data.rows) ? data.rows : [];
+          populateFilterOptions();
+          render();
+          if (!silent) showToast(`Synced ${{ALL_ROWS.length}} live BigQuery events`);
+        }}
+        updateHeaderMeta();
+      }} catch (err) {{
+        if (!silent) showToast('Live refresh failed: ' + err.message);
+      }} finally {{
+        if (btn) {{ btn.disabled = false; btn.innerHTML = '&#x21bb; Refresh Live'; }}
+      }}
+    }}
+
+    if (META.live_api_url) {{
+      const btnRef = document.getElementById('btn-refresh-live');
+      const lblAuto = document.getElementById('lbl-auto-refresh');
+      const chkAuto = document.getElementById('chk-auto-refresh');
+      if (META.live_bq_enabled) {{
+        if (btnRef) btnRef.style.display = 'inline-flex';
+        if (lblAuto) lblAuto.style.display = 'inline-flex';
+      }}
+      btnRef?.addEventListener('click', () => refreshFromLiveApi(false, true));
+      chkAuto?.addEventListener('change', (e) => {{
+        if (autoRefreshTimer) {{ clearInterval(autoRefreshTimer); autoRefreshTimer = null; }}
+        if (e.target.checked) {{
+          refreshFromLiveApi(true, true);
+          autoRefreshTimer = setInterval(() => refreshFromLiveApi(true, true), 30000);
+          showToast('Live auto-refresh enabled (every 30s)');
+        }}
+      }});
+      document.getElementById('btn-load-sample')?.addEventListener('click', () => {{
+        const now = Date.now();
+        const mk = (minsAgo, svc, dec, da, http, lat, tok) => ({{
+          event_ts: new Date(now - minsAgo * 60000).toISOString(),
+          cloud_run_service: 'sap-trial-balance-mcp',
+          principal_hash: 'principal_demo_cfo01',
+          trace_id: '4bf92f3577b34da6a3ce929d0e0e4736',
+          sap_service: svc,
+          crud_verb: dec === 'BLOCKED_READ_ONLY' ? 'create' : 'read',
+          digital_access_category: da,
+          billable_items: 0,
+          policy_decision: dec,
+          http_status: http,
+          latency_ms: lat,
+          response_bytes: tok * 4,
+          estimated_llm_tokens: tok
+        }});
+        ALL_ROWS = [
+          mk(2, 'journal_items', 'ALLOWED', 'FREE_READ', 200, 412, 1850),
+          mk(3, 'gl_accounts', 'ALLOWED', 'FREE_READ', 200, 290, 920),
+          mk(4, 'profit_center', 'ALLOWED', 'FREE_READ', 200, 245, 640),
+          mk(5, 'journal_items', 'BLOCKED_UNFILTERED_SCAN', 'BLOCKED_READ', 403, 1.2, 0),
+          mk(7, 'company_code', 'ALLOWED', 'FREE_READ', 200, 198, 410),
+          mk(12, 'supplier_invoice', 'BLOCKED_READ_ONLY', 'BLOCKED_MUTATION', 403, 0.9, 0)
+        ];
+        populateFilterOptions();
+        render();
+        showToast('Loaded 6 illustrative preview events');
+      }});
+      refreshFromLiveApi(true);
+    }}
 
     populateFilterOptions();
     render();

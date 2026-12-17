@@ -23,13 +23,16 @@ from __future__ import annotations
 import argparse
 import collections
 import concurrent.futures
+import datetime
 import functools
 import http.server
+import importlib.util
 import io
 import json
 import os
 import pathlib
 import re
+import secrets
 import socketserver
 import subprocess
 import tarfile
@@ -73,6 +76,14 @@ _RATE_LOCK = threading.Lock()
 _RATE_BUCKETS: dict[str, collections.deque[float]] = collections.defaultdict(collections.deque)
 _DISCOVER_BUCKETS: dict[str, collections.deque[float]] = collections.defaultdict(collections.deque)
 _REGISTRY_LOCK = threading.Lock()
+_GOV_CACHE_LOCK = threading.Lock()
+_GOV_CACHE: dict[tuple[str, str, str, int, str, int], tuple[float, dict[str, Any]]] = {}
+_GOV_CACHE_TTL_SECONDS = 10.0
+_EXEC_DASHBOARD_MOD: Any = None
+
+_BQ_PROJECT_RE = re.compile(r"^[a-z][a-z0-9-]{4,29}$")
+_BQ_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
+_BQ_SERVICE_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
 
 _BUNDLE_SKIP_NAMES = {"__pycache__", ".DS_Store", ".venv", ".venv-adk"}
 
@@ -86,6 +97,46 @@ _CSP_HEADER = (
     "frame-ancestors 'none'; "
     "base-uri 'self'"
 )
+
+
+def _build_governance_csp(nonce: str) -> str:
+    return (
+        "default-src 'self'; "
+        "style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data:; "
+        f"script-src 'nonce-{nonce}'; "
+        "connect-src 'self'; "
+        "frame-ancestors 'none'; "
+        "base-uri 'self'"
+    )
+
+
+def _governance_bq_config() -> tuple[str, str, str]:
+    project = os.environ.get("GOVERNANCE_BQ_PROJECT", "").strip()
+    dataset = os.environ.get("GOVERNANCE_BQ_DATASET", "sap_mcp_governance").strip() or "sap_mcp_governance"
+    view = os.environ.get("GOVERNANCE_BQ_VIEW", "v_sap_byomcp_bi_flat_telemetry").strip() or "v_sap_byomcp_bi_flat_telemetry"
+    return project, dataset, view
+
+
+def _load_exec_dashboard_module() -> Any:
+    global _EXEC_DASHBOARD_MOD
+    if _EXEC_DASHBOARD_MOD is not None:
+        return _EXEC_DASHBOARD_MOD
+    script_path = (
+        REPO_ROOT
+        / ".agents"
+        / "skills"
+        / "sap-byomcp-metering-governance"
+        / "scripts"
+        / "build_exec_dashboard.py"
+    )
+    spec = importlib.util.spec_from_file_location("ge_sap_build_exec_dashboard", script_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Could not load dashboard generator at {script_path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    _EXEC_DASHBOARD_MOD = mod
+    return mod
 
 
 def _registry_mode() -> str:
@@ -233,6 +284,219 @@ def _metadata_access_token() -> str:
     )
     with urllib.request.urlopen(req, timeout=3) as resp:
         return str(json.loads(resp.read().decode("utf-8"))["access_token"])
+
+
+def _governance_access_token() -> str:
+    """Obtain read-only GCP OAuth token from Cloud Run metadata server (or gcloud locally)."""
+    try:
+        return _metadata_access_token()
+    except Exception:
+        if not HOSTED_STATELESS:
+            tok = _run_cmd(["gcloud", "auth", "print-access-token"], timeout=8)
+            if tok:
+                return tok
+        raise RuntimeError("GCP runtime credentials unavailable for BigQuery telemetry query.")
+
+
+def _parse_bq_query_response(data: dict[str, Any]) -> list[dict[str, Any]]:
+    fields = [str(f.get("name") or "") for f in ((data.get("schema") or {}).get("fields") or [])]
+    out: list[dict[str, Any]] = []
+    for raw_row in data.get("rows") or []:
+        cells = raw_row.get("f") or []
+        rec: dict[str, Any] = {}
+        for idx, col_name in enumerate(fields):
+            if not col_name or idx >= len(cells):
+                continue
+            val = cells[idx].get("v") if isinstance(cells[idx], dict) else None
+            rec[col_name] = "" if val is None else val
+        out.append(rec)
+    return out
+
+
+def query_governance_bigquery(
+    *,
+    days: int = 30,
+    service: str = "",
+    limit: int = 2000,
+    nocache: bool = False,
+) -> dict[str, Any]:
+    """Query the customer's BigQuery flat telemetry view via REST API v2 (zero extra SDK dependencies)."""
+    project, dataset, view = _governance_bq_config()
+    now_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    if not project:
+        return {
+            "ok": True,
+            "live_bq_enabled": False,
+            "project_id": "",
+            "dataset": dataset,
+            "view": view,
+            "generated_utc": now_utc,
+            "count": 0,
+            "rows": [],
+        }
+
+    if not _BQ_PROJECT_RE.match(project):
+        return {
+            "ok": False,
+            "live_bq_enabled": True,
+            "project_id": project,
+            "dataset": dataset,
+            "view": view,
+            "generated_utc": now_utc,
+            "count": 0,
+            "rows": [],
+            "error": "Invalid GOVERNANCE_BQ_PROJECT identifier format.",
+        }
+    if not _BQ_IDENT_RE.match(dataset) or not _BQ_IDENT_RE.match(view):
+        return {
+            "ok": False,
+            "live_bq_enabled": True,
+            "project_id": project,
+            "dataset": dataset,
+            "view": view,
+            "generated_utc": now_utc,
+            "count": 0,
+            "rows": [],
+            "error": "Invalid GOVERNANCE_BQ_DATASET or GOVERNANCE_BQ_VIEW identifier format.",
+        }
+
+    clean_days = max(1, min(90, int(days)))
+    clean_limit = max(1, min(5000, int(limit)))
+    clean_service = service.strip()
+    if clean_service and not _BQ_SERVICE_RE.match(clean_service):
+        raise ValueError("Invalid Cloud Run service filter.")
+
+    cache_key = (project, dataset, view, clean_days, clean_service, clean_limit)
+    if not nocache:
+        with _GOV_CACHE_LOCK:
+            cached = _GOV_CACHE.get(cache_key)
+            if cached and (time.monotonic() - cached[0]) < _GOV_CACHE_TTL_SECONDS:
+                return cached[1]
+
+    sql = (
+        "SELECT "
+        "FORMAT_TIMESTAMP('%Y-%m-%dT%H:%M:%E3SZ', t.event_ts) AS event_ts, "
+        "t.cloud_run_service, t.gcp_region, t.principal_hash, t.trace_id, t.correlation_id, "
+        "t.sap_service, t.mcp_method, t.mcp_tool, t.autonomy_mode, t.crud_verb, "
+        "t.digital_access_category, t.billable_items, t.policy_decision, t.http_status, "
+        "t.latency_ms, t.response_bytes, t.estimated_llm_tokens "
+        f"FROM `{project}.{dataset}.{view}` AS t "
+        "WHERE t.event_ts >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL @days DAY) "
+        "AND (@service = '' OR t.cloud_run_service = @service) "
+        "ORDER BY t.event_ts DESC "
+        "LIMIT @max_rows"
+    )
+    payload = {
+        "query": sql,
+        "useLegacySql": False,
+        "parameterMode": "NAMED",
+        "queryParameters": [
+            {"name": "days", "parameterType": {"type": "INT64"}, "parameterValue": {"value": str(clean_days)}},
+            {"name": "service", "parameterType": {"type": "STRING"}, "parameterValue": {"value": clean_service}},
+            {"name": "max_rows", "parameterType": {"type": "INT64"}, "parameterValue": {"value": str(clean_limit)}},
+        ],
+        "maxResults": clean_limit,
+        "timeoutMs": 15000,
+        "maximumBytesBilled": "500000000",
+    }
+
+    try:
+        tok = _governance_access_token()
+        url = f"https://bigquery.googleapis.com/bigquery/v2/projects/{urllib.parse.quote(project, safe='')}/queries"
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={
+                "Authorization": f"Bearer {tok}",
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+
+        # Poll briefly if BigQuery slot cold-start did not finish within initial timeout
+        job_ref = data.get("jobReference") or {}
+        job_id = str(job_ref.get("jobId") or "")
+        job_loc = str(job_ref.get("location") or "")
+        for _ in range(3):
+            if data.get("jobComplete", True) or not job_id:
+                break
+            poll_qs = urllib.parse.urlencode(
+                {k: v for k, v in (("maxResults", str(clean_limit)), ("timeoutMs", "10000"), ("location", job_loc)) if v}
+            )
+            poll_url = (
+                f"https://bigquery.googleapis.com/bigquery/v2/projects/{urllib.parse.quote(project, safe='')}"
+                f"/queries/{urllib.parse.quote(job_id, safe='')}?{poll_qs}"
+            )
+            poll_req = urllib.request.Request(
+                poll_url,
+                headers={"Authorization": f"Bearer {tok}", "Accept": "application/json"},
+            )
+            with urllib.request.urlopen(poll_req, timeout=15) as poll_resp:
+                data = json.loads(poll_resp.read().decode("utf-8"))
+
+        dash_mod = _load_exec_dashboard_module()
+        raw_rows = _parse_bq_query_response(data)
+        normalized = [dash_mod._normalize_row(r) for r in raw_rows]
+        result: dict[str, Any] = {
+            "ok": True,
+            "live_bq_enabled": True,
+            "project_id": project,
+            "dataset": dataset,
+            "view": view,
+            "generated_utc": now_utc,
+            "count": len(normalized),
+            "rows": normalized,
+        }
+        with _GOV_CACHE_LOCK:
+            if len(_GOV_CACHE) > 32:
+                _GOV_CACHE.clear()
+            _GOV_CACHE[cache_key] = (time.monotonic(), result)
+        return result
+    except urllib.error.HTTPError as exc:
+        err_msg = f"BigQuery API HTTP {exc.code}"
+        try:
+            err_body = json.loads(exc.read().decode("utf-8", errors="replace"))
+            api_msg = str((err_body.get("error") or {}).get("message") or "").strip()
+            if api_msg:
+                err_msg = api_msg[:260]
+        except Exception:
+            pass
+        if exc.code == 403:
+            err_msg = (
+                f"IAM access denied querying {project}.{dataset}.{view}. "
+                f"Grant roles/bigquery.jobUser on {project} and dataset READER on {dataset} to the Studio SA. ({err_msg})"
+            )
+        elif exc.code == 404:
+            err_msg = (
+                f"Telemetry view {project}.{dataset}.{view} not found yet. "
+                "Run deploy_commands.sh --stage metering on at least one SAP BYO-MCP agent first."
+            )
+        return {
+            "ok": False,
+            "live_bq_enabled": True,
+            "project_id": project,
+            "dataset": dataset,
+            "view": view,
+            "generated_utc": now_utc,
+            "count": 0,
+            "rows": [],
+            "error": err_msg,
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "live_bq_enabled": True,
+            "project_id": project,
+            "dataset": dataset,
+            "view": view,
+            "generated_utc": now_utc,
+            "count": 0,
+            "rows": [],
+            "error": f"{type(exc).__name__}: {exc}",
+        }
 
 
 def _read_server_registry() -> list[dict[str, Any]]:
@@ -397,7 +661,7 @@ class WizardRequestHandler(http.server.SimpleHTTPRequestHandler):
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
-        self.send_header("Content-Security-Policy", _CSP_HEADER)
+        self.send_header("Content-Security-Policy", getattr(self, "_custom_csp", None) or _CSP_HEADER)
         super().end_headers()
 
     def _client_ip(self) -> str:
@@ -500,6 +764,7 @@ class WizardRequestHandler(http.server.SimpleHTTPRequestHandler):
             if not AUTH_GATE.enabled or AUTH_GATE.authenticate_request(self.headers) is not None:
                 payload["registry_mode"] = _registry_mode()
                 payload["api_discovery"] = "skill0_zero_iam"
+                payload["governance_live_bq"] = bool(_governance_bq_config()[0])
             self._send_json(payload)
             return
 
@@ -581,6 +846,59 @@ class WizardRequestHandler(http.server.SimpleHTTPRequestHandler):
 
         if clean_path == "/api/me":
             self._send_json({"ok": True, **identity})
+            return
+
+        if clean_path in ("/governance", "/governance/"):
+            try:
+                project, dataset, _ = _governance_bq_config()
+                dash_mod = _load_exec_dashboard_module()
+                nonce = secrets.token_urlsafe(16)
+                svc_param = (qs.get("service") or [""])[0].strip()
+                html_str = dash_mod.build_dashboard_html(
+                    [],
+                    project_id=project or "Stateless 0-IAM Mode",
+                    dataset=dataset,
+                    service_name=svc_param or "All SAP Agents",
+                    use_case_name="GE ↔ SAP Setup Studio — Fleet Governance",
+                    autonomy_mode="Fleet Policy",
+                    live_api_url="/api/governance/telemetry",
+                    studio_back_url="/",
+                    live_bq_enabled=bool(project),
+                    script_nonce=nonce,
+                )
+                self._custom_csp = _build_governance_csp(nonce)
+                try:
+                    self._send_html(html_str.encode("utf-8"))
+                finally:
+                    self._custom_csp = None
+            except Exception as exc:
+                self._send_json({"ok": False, "error": f"Governance UI error: {exc}"}, status=500)
+            return
+
+        if clean_path == "/api/governance/telemetry":
+            if not _check_rate_limit(self._client_ip()):
+                self._send_json({"ok": False, "error": "Rate limit exceeded. Please wait a moment and retry."}, status=429)
+                return
+            try:
+                days = int((qs.get("days") or ["30"])[0])
+            except ValueError:
+                days = 30
+            try:
+                limit = int((qs.get("limit") or ["2000"])[0])
+            except ValueError:
+                limit = 2000
+            svc_filter = (qs.get("service") or [""])[0].strip()
+            nocache = (qs.get("nocache") or [""])[0].strip().lower() in ("1", "true", "yes")
+            try:
+                res = query_governance_bigquery(
+                    days=days,
+                    service=svc_filter,
+                    limit=limit,
+                    nocache=nocache,
+                )
+                self._send_json(res)
+            except ValueError as exc:
+                self._send_json({"ok": False, "error": str(exc)}, status=400)
             return
 
         if clean_path == "/api/workspace-detect":

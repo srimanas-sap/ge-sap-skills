@@ -4341,8 +4341,13 @@ async function bootstrap() {
         available: true,
         hosted_stateless: Boolean(info.hosted_stateless || info.readonly_hosting),
         readonly_hosting: Boolean(info.readonly_hosting),
-        registry_mode: info.registry_mode || 'browser_local'
+        registry_mode: info.registry_mode || 'browser_local',
+        governance_live_bq: Boolean(info.governance_live_bq)
       };
+      const govDot = document.getElementById('gov-live-dot');
+      if (govDot && serverCapabilities.governance_live_bq) {
+        govDot.style.display = 'inline-block';
+      }
       try {
         const meResp = await fetch('/api/me');
         if (meResp.status === 401) {

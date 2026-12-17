@@ -39,6 +39,11 @@ ACCESS_CONTACT=""
 # Optional Passcode pilot mode
 PASSCODE_GSM=""
 
+# Optional Opt-In Live Governance & FinOps Cockpit (least-privilege single-dataset BigQuery read)
+GOVERNANCE_BQ_PROJECT=""
+GOVERNANCE_BQ_DATASET="sap_mcp_governance"
+GOVERNANCE_BQ_VIEW="v_sap_byomcp_bi_flat_telemetry"
+
 usage() {
   cat <<'EOF'
 Usage:
@@ -50,7 +55,13 @@ Core Options:
   --service <NAME>                Cloud Run service name (default: ge-sap-setup-studio)
   --registry-bucket <gs://...>    Optional GCS bucket for shared Agent Registry (private/IAP)
 
+Optional Live Governance Cockpit (/governance — disabled by default for 0-IAM posture):
+  --governance-bq-project <ID>    Enable live BigQuery Governance Cockpit on this GCP project
+  --governance-bq-dataset <NAME>  BigQuery governance dataset (default: sap_mcp_governance)
+  --governance-bq-view <NAME>     BigQuery flat telemetry view (default: v_sap_byomcp_bi_flat_telemetry)
+
 Access Modes (choose one; default: --private):
+  --preserve-auth                 In-place code/config update keeping existing Cloud Run auth, secrets & ingress
   --iap                           Lock down with native Cloud Run IAP (0% public)
     --iap-members <CSV>           Comma-separated IAP members (e.g. "user:a@co.com,group:g@co.com")
   --google-oidc                   App-level Google Sign-In (OAuth 2.0 + PKCE) + Email Allowlist
@@ -72,6 +83,10 @@ while [[ $# -gt 0 ]]; do
     --region) REGION="$2"; shift 2 ;;
     --service) SERVICE_NAME="$2"; shift 2 ;;
     --registry-bucket) REGISTRY_BUCKET="$2"; shift 2 ;;
+    --governance-bq-project) GOVERNANCE_BQ_PROJECT="$2"; shift 2 ;;
+    --governance-bq-dataset) GOVERNANCE_BQ_DATASET="$2"; shift 2 ;;
+    --governance-bq-view) GOVERNANCE_BQ_VIEW="$2"; shift 2 ;;
+    --preserve-auth) ACCESS_MODE="preserve"; shift ;;
     --iap) ACCESS_MODE="iap"; shift ;;
     --iap-members) IAP_MEMBERS="$2"; shift 2 ;;
     --google-oidc) ACCESS_MODE="google_oidc"; shift ;;
@@ -113,12 +128,22 @@ if ! gcloud auth print-access-token >/dev/null 2>&1; then
   exit 1
 fi
 
+if [[ "${ACCESS_MODE}" == "preserve" ]]; then
+  if ! gcloud run services describe "${SERVICE_NAME}" --project="${PROJECT_ID}" --region="${REGION}" >/dev/null 2>&1; then
+    echo "❌ --preserve-auth requires existing Cloud Run service '${SERVICE_NAME}' in ${PROJECT_ID}/${REGION}." >&2
+    exit 1
+  fi
+fi
+
 APIS="run.googleapis.com cloudbuild.googleapis.com artifactregistry.googleapis.com iam.googleapis.com"
 if [[ "${ACCESS_MODE}" == "iap" ]]; then
   APIS="${APIS} iap.googleapis.com"
 fi
 if [[ "${ACCESS_MODE}" == "google_oidc" || "${ACCESS_MODE}" == "passcode" ]]; then
   APIS="${APIS} secretmanager.googleapis.com"
+fi
+if [[ -n "${GOVERNANCE_BQ_PROJECT}" ]]; then
+  APIS="${APIS} bigquery.googleapis.com"
 fi
 
 echo "🔧 [1/5] Enabling required APIs on ${PROJECT_ID}..."
@@ -166,7 +191,59 @@ if [[ -n "${REGISTRY_BUCKET}" ]]; then
     --role="roles/storage.objectUser" >/dev/null
 fi
 
-if [[ "${ACCESS_MODE}" == "iap" ]]; then
+if [[ -n "${GOVERNANCE_BQ_PROJECT}" ]]; then
+  echo "📊 Configuring opt-in least-privilege BigQuery read for /governance (${GOVERNANCE_BQ_PROJECT}.${GOVERNANCE_BQ_DATASET})..."
+  # 1. Allow running read queries in the governance project (grants ZERO data access to any dataset by itself)
+  gcloud projects add-iam-policy-binding "${GOVERNANCE_BQ_PROJECT}" \
+    --member="serviceAccount:${ZERO_SA_EMAIL}" \
+    --role="roles/bigquery.jobUser" \
+    --condition=None >/dev/null
+  # 2. Grant dataset-ONLY READER strictly on GOVERNANCE_BQ_DATASET (never project-wide dataViewer)
+  BQ_TOKEN="$(gcloud auth print-access-token)"
+  python3 - "${GOVERNANCE_BQ_PROJECT}" "${GOVERNANCE_BQ_DATASET}" "${ZERO_SA_EMAIL}" "${BQ_TOKEN}" <<'PY'
+import json, sys, urllib.error, urllib.parse, urllib.request
+proj, ds, sa, tok = sys.argv[1:5]
+url = f"https://bigquery.googleapis.com/bigquery/v2/projects/{urllib.parse.quote(proj, safe='')}/datasets/{urllib.parse.quote(ds, safe='')}"
+req = urllib.request.Request(url, headers={"Authorization": f"Bearer {tok}", "Accept": "application/json"})
+try:
+    with urllib.request.urlopen(req, timeout=15) as r:
+        meta = json.loads(r.read().decode("utf-8"))
+except urllib.error.HTTPError as e:
+    if e.code == 404:
+        print(f"   ⚠️  Dataset {proj}:{ds} not found yet — re-run after '--stage metering' to grant dataset READER.")
+        sys.exit(0)
+    raise
+access = meta.get("access") or []
+already = any(
+    isinstance(a, dict)
+    and str(a.get("userByEmail") or "").lower() == sa.lower()
+    and a.get("role") in ("READER", "WRITER", "OWNER")
+    for a in access
+)
+if already:
+    print(f"   ✅ {sa} already has dataset-only READER on {proj}:{ds}.")
+else:
+    access.append({"role": "READER", "userByEmail": sa})
+    patch = urllib.request.Request(
+        url,
+        data=json.dumps({"access": access}).encode("utf-8"),
+        headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/json"},
+        method="PATCH",
+    )
+    with urllib.request.urlopen(patch, timeout=15):
+        pass
+    print(f"   ✅ Granted dataset-only READER on {proj}:{ds} to {sa} (0% access to other datasets).")
+PY
+  ENV_LIST+=(
+    "GOVERNANCE_BQ_PROJECT=${GOVERNANCE_BQ_PROJECT}"
+    "GOVERNANCE_BQ_DATASET=${GOVERNANCE_BQ_DATASET}"
+    "GOVERNANCE_BQ_VIEW=${GOVERNANCE_BQ_VIEW}"
+  )
+fi
+
+if [[ "${ACCESS_MODE}" == "preserve" ]]; then
+  : # Existing auth env vars, secrets & ingress policy preserved via --update-env-vars
+elif [[ "${ACCESS_MODE}" == "iap" ]]; then
   ENV_LIST+=("WIZARD_AUTH_MODE=none" "WIZARD_TRUST_IAP_HEADER=true")
 elif [[ "${ACCESS_MODE}" == "google_oidc" ]]; then
   if ! gcloud secrets describe "${GOOGLE_CLIENT_SECRET_GSM}" --project="${PROJECT_ID}" >/dev/null 2>&1; then
@@ -233,26 +310,31 @@ DEPLOY_ARGS=(
   --project="${PROJECT_ID}"
   --region="${REGION}"
   --service-account="${ZERO_SA_EMAIL}"
-  --no-allow-unauthenticated
   --cpu=1
   --memory=512Mi
   --concurrency=40
   --min-instances=0
   --max-instances=3
-  --set-env-vars="${ENV_VARS_ARG}"
 )
-if [[ ${#SECRET_MOUNTS[@]} -gt 0 ]]; then
-  IFS=','
-  DEPLOY_ARGS+=(--set-secrets="${SECRET_MOUNTS[*]}")
-  unset IFS
+if [[ "${ACCESS_MODE}" == "preserve" ]]; then
+  DEPLOY_ARGS+=(--update-env-vars="${ENV_VARS_ARG}")
 else
-  DEPLOY_ARGS+=(--clear-secrets)
+  DEPLOY_ARGS+=(--no-allow-unauthenticated --set-env-vars="${ENV_VARS_ARG}")
+  if [[ ${#SECRET_MOUNTS[@]} -gt 0 ]]; then
+    IFS=','
+    DEPLOY_ARGS+=(--set-secrets="${SECRET_MOUNTS[*]}")
+    unset IFS
+  else
+    DEPLOY_ARGS+=(--clear-secrets)
+  fi
 fi
 
 echo "☁️  [4/5] Building & deploying '${SERVICE_NAME}' to Cloud Run (${REGION}, access=${ACCESS_MODE}, SA=${ZERO_SA_EMAIL})..."
 "${DEPLOY_ARGS[@]}"
 
-if [[ "${ACCESS_MODE}" == "iap" ]]; then
+if [[ "${ACCESS_MODE}" == "preserve" ]]; then
+  echo "🔒 Preserved existing Cloud Run auth settings, secrets & ingress policy."
+elif [[ "${ACCESS_MODE}" == "iap" ]]; then
   echo "🔒 Configuring native Cloud Run IAP (0% public access)..."
   gcloud beta run services update "${SERVICE_NAME}" \
     --project="${PROJECT_ID}" \
@@ -307,8 +389,13 @@ fi
 SERVICE_URL="$(gcloud run services describe "${SERVICE_NAME}" --project="${PROJECT_ID}" --region="${REGION}" --format="value(status.url)")"
 echo ""
 echo "🎉 [5/5] GE <-> SAP Setup Studio is LIVE!"
-echo "   • URL        : ${SERVICE_URL}"
-echo "   • Runtime SA : ${ZERO_SA_EMAIL} (0 project IAM roles — resource-only secret/bucket access if configured)"
+echo "   • Studio URL : ${SERVICE_URL}"
+echo "   • Governance : ${SERVICE_URL}/governance"
+if [[ -n "${GOVERNANCE_BQ_PROJECT}" ]]; then
+  echo "   • Live BQ    : ${GOVERNANCE_BQ_PROJECT}.${GOVERNANCE_BQ_DATASET}.${GOVERNANCE_BQ_VIEW} (dataset-only READER + jobUser)"
+else
+  echo "   • Runtime SA : ${ZERO_SA_EMAIL} (0 project IAM roles — resource-only secret/bucket access if configured)"
+fi
 echo "   • Mode       : Stateless (0% customer data/certs stored on server; max-instances=3)"
 echo "   • Access     : ${ACCESS_MODE}"
 echo "   • Discovery  : Skill 0 Offline Catalog Matcher (\$0 / 0 IAM) + optional customer-credentialed Cloud Shell / BYOK"
