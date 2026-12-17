@@ -101,6 +101,8 @@ def test_ephemeral_bundle_contains_terraform_apigee_and_ecc_handoff():
     assert any(n.endswith("/apigee-proxy/apiproxy/proxies/default.xml") for n in names)
     assert any(n.endswith("/deploy_apigee_proxy.sh") for n in names)
     assert any(n.endswith("/preflight_sap.sh") for n in names)
+    assert any(n.endswith("/generate_exec_dashboard.sh") for n in names)
+    assert any(n.endswith("/build_exec_dashboard.py") for n in names)
     assert any(n.endswith("/usecase_playbook.txt") for n in names)
     assert any(n.endswith("/UAT_TEST_PROMPTS.md") for n in names)
     assert any(n.endswith("/APIGEE_HANDOFF.md") for n in names)

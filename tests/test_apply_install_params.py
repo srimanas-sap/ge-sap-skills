@@ -404,5 +404,61 @@ def test_cloud_monitoring_6tile_cockpit_and_bq_only_mode(tmp_path: pathlib.Path)
     assert "v_sap_byomcp_bi_flat_telemetry" in cloud_md
     assert "BigQuery Sink & BI Views Only" in cloud_md
 
+    # 3. Verify Material 3 Executive UI Dashboard generator script & HTML builder (incl. XSS escaping)
+    import importlib.util
+    import subprocess
+
+    exec_sh = target / "generate_exec_dashboard.sh"
+    assert exec_sh.is_file()
+    subprocess.run(["bash", "-n", str(exec_sh)], check=True)
+
+    builder_path = (
+        REPO_ROOT / ".agents" / "skills" / "sap-byomcp-metering-governance" / "scripts" / "build_exec_dashboard.py"
+    )
+    spec = importlib.util.spec_from_file_location("build_exec_dashboard", builder_path)
+    mod = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(mod)
+
+    sample_rows = [
+        {
+            "event_ts": "2026-12-17T19:59:12Z",
+            "cloud_run_service": "sap-trial-balance-mcp",
+            "principal_hash": "principal_93b5a562859c",
+            "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736",
+            "sap_service": "journal_items",
+            "crud_verb": "read",
+            "digital_access_category": "FREE_READ",
+            "billable_items": 0,
+            "policy_decision": "ALLOWED",
+            "http_status": 200,
+            "latency_ms": 420.5,
+            "response_bytes": 4096,
+            "estimated_llm_tokens": 1024,
+        },
+        {
+            "event_ts": "2026-12-17T19:59:17Z",
+            "sap_service": "journal_items</script><script>alert(1)</script>",
+            "policy_decision": "BLOCKED_UNFILTERED_SCAN",
+            "digital_access_category": "BLOCKED_READ",
+            "http_status": 403,
+            "latency_ms": 1.2,
+        },
+    ]
+    rendered_html = mod.build_dashboard_html(
+        sample_rows,
+        project_id="demo-proj",
+        dataset="sap_mcp_governance",
+        service_name="sap-trial-balance-mcp",
+        use_case_name="Trial Balance Report",
+        autonomy_mode="read_only",
+    )
+    assert "<!DOCTYPE html>" in rendered_html
+    assert "SAP AI Governance, Digital Access &amp; FinOps Cockpit" in rendered_html
+    assert "principal_93b5a562859c" in rendered_html
+    assert "</script><script>alert(1)</script>" not in rendered_html
+    assert "\\u003c/script\\u003e" in rendered_html
+
+
 
 

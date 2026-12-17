@@ -38,6 +38,7 @@ from enterprise_generators import (  # noqa: E402
     generate_apigee_mcp_bundle,
     generate_terraform_module,
     render_ecc_rfc_bapi_handoff,
+    render_exec_dashboard_script,
     render_sap_policy_137800_compliance,
     render_sap_preflight_script,
     render_uat_test_prompts,
@@ -1536,6 +1537,10 @@ def scaffold_from_params(
         preflight_sap_path.write_text(render_sap_preflight_script(params), encoding="utf-8")
         preflight_sap_path.chmod(preflight_sap_path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
         generated_files.append("preflight_sap.sh")
+        exec_dash_path = target_dir / "generate_exec_dashboard.sh"
+        exec_dash_path.write_text(render_exec_dashboard_script(params), encoding="utf-8")
+        exec_dash_path.chmod(exec_dash_path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        generated_files.append("generate_exec_dashboard.sh")
 
     # CLOUD_PLATFORM_HANDOFF.md (after metadata check so secret list accurately omits unused sap-metadata-password)
     cloud_handoff_md = render_cloud_platform_handoff(params, dir_name, has_bundled_metadata=has_bundled_metadata)

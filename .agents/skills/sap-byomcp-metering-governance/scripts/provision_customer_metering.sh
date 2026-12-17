@@ -170,5 +170,6 @@ if [[ -n "${DASHBOARD_URL}" ]]; then
   echo "   📊 Cloud Monitoring Cockpit : ${DASHBOARD_URL}"
 fi
 echo "   🗄️  BigQuery Governance Sink : https://console.cloud.google.com/bigquery?project=${PROJECT_ID}&ws=!1m4!1m3!3m2!1s${PROJECT_ID}!2s${DATASET}"
+echo "   ✨ Executive UI Dashboard    : Run 'bash generate_exec_dashboard.sh --serve' (Material 3 KPI cards, charts & PDF/CSV)"
 echo "   🔌 Connect Existing BI/SIEM  : Point Looker Studio, Looker, Power BI, Tableau, Datadog, or Splunk to:"
 echo "                                  ${PROJECT_ID}.${DATASET}.v_sap_byomcp_bi_flat_telemetry"

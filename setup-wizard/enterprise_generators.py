@@ -1578,6 +1578,8 @@ gcloud logging read \\
 ```
 *(Query B MUST return **0 entries**.)*
 
+> **Executive Material 3 UI Dashboard (1-Command Launch)**: Run **`bash generate_exec_dashboard.sh --serve`** in Cloud Shell and click **Web Preview → Preview on port 8080** (or download `SAP_GOVERNANCE_DASHBOARD.html`) to view KPI scorecards, interactive donut/bar charts, Digital Access `$0` meter, and CSV/PDF export!
+>
 > **Connect Any Existing Enterprise BI / SIEM Tool**: Point **Looker Studio**, **Looker**, **Power BI**, **Tableau**, **Datadog**, or **Splunk** directly to the flat BI view **`{proj}.{bq_ds}.v_sap_byomcp_bi_flat_telemetry`** (or summary views `v_monthly_sap_digital_access_audit`, `v_pfcg_authorization_denials`, `v_mcp_latency_and_token_finops`) — zero nested JSON parsing required.
 
 ---
@@ -1827,5 +1829,130 @@ if (( FAIL > 0 )); then
   exit 1
 fi
 """
+
+
+def render_exec_dashboard_script(params: dict[str, Any]) -> str:
+    """Generate 1-command Material 3 Executive Governance & FinOps HTML Dashboard launcher (generate_exec_dashboard.sh)."""
+    uc = params.get("use_case") or {}
+    gcp = params.get("gcp") or {}
+    metering = params.get("metering") or {}
+    autonomy = params.get("autonomy") or {}
+
+    proj = gcp.get("project_id") or "<PROJECT_ID>"
+    cr_svc = gcp.get("cloud_run_service") or "sap-odata-mcp"
+    bq_ds = metering.get("bq_dataset") or "sap_mcp_governance"
+    uc_name = str(uc.get("name") or "SAP Enterprise Agent").replace('"', "'")
+    autonomy_mode = str(autonomy.get("mode") or "read_only").strip().lower()
+
+    return f"""#!/usr/bin/env bash
+set -euo pipefail
+
+# ==============================================================================
+# 1-Command Material 3 Executive SAP Governance & FinOps UI Dashboard
+# Queries your customer-owned BigQuery telemetry sink and builds a standalone,
+# interactive HTML dashboard (KPI cards, SVG donut/bar charts, timeline, CSV/PDF).
+#
+# Usage:
+#   bash generate_exec_dashboard.sh          # Builds SAP_GOVERNANCE_DASHBOARD.html
+#   bash generate_exec_dashboard.sh --serve  # Builds & serves on port 8080 for Cloud Shell Web Preview
+# ==============================================================================
+
+PROJECT_ID="${{PROJECT_ID:-{proj}}}"
+DATASET="${{DATASET:-{bq_ds}}}"
+CLOUD_RUN_SERVICE="${{CLOUD_RUN_SERVICE:-{cr_svc}}}"
+USE_CASE_NAME="${{USE_CASE_NAME:-{uc_name}}}"
+AUTONOMY_MODE="${{AUTONOMY_MODE:-{autonomy_mode}}}"
+LOOKBACK_DAYS="${{LOOKBACK_DAYS:-30}}"
+OUT_HTML="${{OUT_HTML:-SAP_GOVERNANCE_DASHBOARD.html}}"
+SERVE_PORT="${{SERVE_PORT:-8080}}"
+SERVE_MODE="false"
+[[ "${{1:-}}" == "--serve" ]] && SERVE_MODE="true"
+
+BUILDER="../.agents/skills/sap-byomcp-metering-governance/scripts/build_exec_dashboard.py"
+if [[ ! -f "${{BUILDER}}" ]]; then
+  BUILDER="${{HOME}}/ge-sap-studio-src/.agents/skills/sap-byomcp-metering-governance/scripts/build_exec_dashboard.py"
+fi
+if [[ ! -f "${{BUILDER}}" ]]; then
+  echo "❌ Could not locate build_exec_dashboard.py." >&2
+  exit 1
+fi
+
+TMP_JSON="$(mktemp /tmp/sap_exec_dash_XXXXXX.json)"
+trap 'rm -f "${{TMP_JSON}}"' EXIT
+
+echo "🔎 Querying live SAP BYO-MCP telemetry from BigQuery (${{PROJECT_ID}}.${{DATASET}})..."
+SVC_FILTER=""
+if [[ -n "${{CLOUD_RUN_SERVICE}}" ]]; then
+  SVC_FILTER="AND cloud_run_service = '${{CLOUD_RUN_SERVICE}}'"
+fi
+
+QUERY_FLAT="SELECT event_ts, cloud_run_service, gcp_region, principal_hash, trace_id, correlation_id,
+  sap_service, mcp_method, mcp_tool, autonomy_mode, crud_verb, digital_access_category,
+  billable_items, policy_decision, http_status, latency_ms, response_bytes, estimated_llm_tokens
+FROM \`${{PROJECT_ID}}.${{DATASET}}.v_sap_byomcp_bi_flat_telemetry\`
+WHERE event_ts >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL ${{LOOKBACK_DAYS}} DAY)
+  ${{SVC_FILTER}}
+ORDER BY event_ts DESC
+LIMIT 5000"
+
+RAW_SVC_FILTER=""
+if [[ -n "${{CLOUD_RUN_SERVICE}}" ]]; then
+  RAW_SVC_FILTER="AND resource.labels.service_name = '${{CLOUD_RUN_SERVICE}}'"
+fi
+QUERY_RAW="SELECT timestamp AS event_ts,
+  resource.labels.service_name AS cloud_run_service,
+  resource.labels.location AS gcp_region,
+  jsonPayload.caller_hash AS principal_hash,
+  COALESCE(JSON_VALUE(TO_JSON(jsonPayload), '\\$.trace_id'), '') AS trace_id,
+  COALESCE(JSON_VALUE(TO_JSON(jsonPayload), '\\$.correlation_id'), '') AS correlation_id,
+  jsonPayload.service_slug AS sap_service,
+  COALESCE(JSON_VALUE(TO_JSON(jsonPayload), '\\$.mcp_method'), '') AS mcp_method,
+  jsonPayload.tool_name AS mcp_tool,
+  COALESCE(JSON_VALUE(TO_JSON(jsonPayload), '\\$.autonomy_mode'), 'unspecified') AS autonomy_mode,
+  jsonPayload.crud_verb AS crud_verb,
+  jsonPayload.digital_access_category AS digital_access_category,
+  SAFE_CAST(jsonPayload.billable_items AS INT64) AS billable_items,
+  jsonPayload.policy_decision AS policy_decision,
+  SAFE_CAST(jsonPayload.status_code AS INT64) AS http_status,
+  SAFE_CAST(jsonPayload.latency_ms AS FLOAT64) AS latency_ms,
+  SAFE_CAST(jsonPayload.response_bytes AS INT64) AS response_bytes,
+  SAFE_CAST(jsonPayload.estimated_llm_tokens AS INT64) AS estimated_llm_tokens
+FROM \`${{PROJECT_ID}}.${{DATASET}}.run_googleapis_com_stdout\`
+WHERE jsonPayload.event_type = 'sap_byomcp_telemetry'
+  AND timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL ${{LOOKBACK_DAYS}} DAY)
+  ${{RAW_SVC_FILTER}}
+ORDER BY timestamp DESC
+LIMIT 5000"
+
+if ! bq query --use_legacy_sql=false --project_id="${{PROJECT_ID}}" --max_rows=5000 --format=json "${{QUERY_FLAT}}" > "${{TMP_JSON}}" 2>/dev/null; then
+  echo "   ℹ️  Flat view not applied yet — querying raw sink table run_googleapis_com_stdout directly..."
+  bq query --use_legacy_sql=false --project_id="${{PROJECT_ID}}" --max_rows=5000 --format=json "${{QUERY_RAW}}" > "${{TMP_JSON}}" || echo "[]" > "${{TMP_JSON}}"
+fi
+[[ ! -s "${{TMP_JSON}}" ]] && echo "[]" > "${{TMP_JSON}}"
+
+python3 "${{BUILDER}}" \\
+  --input "${{TMP_JSON}}" \\
+  --output "${{OUT_HTML}}" \\
+  --project "${{PROJECT_ID}}" \\
+  --dataset "${{DATASET}}" \\
+  --service "${{CLOUD_RUN_SERVICE}}" \\
+  --usecase "${{USE_CASE_NAME}}" \\
+  --autonomy "${{AUTONOMY_MODE}}"
+
+if [[ "${{SERVE_MODE}}" == "true" ]]; then
+  echo ""
+  echo "🌐 Serving Executive Dashboard at http://127.0.0.1:${{SERVE_PORT}}/${{OUT_HTML}}"
+  echo "   👉 In Cloud Shell, click the Web Preview icon (top-right) -> 'Preview on port ${{SERVE_PORT}}'!"
+  echo "   (Press Ctrl+C to stop preview server)"
+  cp "${{OUT_HTML}}" index.html 2>/dev/null || true
+  python3 -m http.server "${{SERVE_PORT}}"
+else
+  echo ""
+  echo "📌 How to view your Executive Dashboard:"
+  echo "   Option 1 (Instant Cloud Shell Preview): bash generate_exec_dashboard.sh --serve"
+  echo "   Option 2 (Download to laptop / email):  cloudshell download ${{OUT_HTML}}"
+fi
+"""
+
 
 
