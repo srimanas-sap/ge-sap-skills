@@ -39,6 +39,9 @@ from enterprise_generators import (  # noqa: E402
     generate_terraform_module,
     render_ecc_rfc_bapi_handoff,
     render_sap_policy_137800_compliance,
+    render_sap_preflight_script,
+    render_uat_test_prompts,
+    render_usecase_domain_playbook,
 )
 
 SECRET_VALUE_PATTERNS = [
@@ -376,9 +379,10 @@ Please activate the following OData services and confirm their **`/nSICF`** node
    - Create System User (`USTYP = B`) for OAuth Client ID **`{auth.get('oauth_client_id') or '<BASIS_TO_PROVIDE_CLIENT_ID>'}`**.
    - Register Client ID in **`/nSOAUTH2`** with **Grant Type = Authorization Code + PKCE**, **Token Lifetime = `900`s**, **Redirect URI = `https://vertexaisearch.cloud.google.com/oauth-redirect`**, and assign all confirmed OAuth scopes from Section 1.
    - Verify **`/nSICF`** nodes are **Active**: `/sap/bc/sec/oauth2/authorize`, `/sap/bc/sec/oauth2/token`, `/sap/public/bc/icf/logoff`, plus all `/sap/opu/odata/...` service paths.
-2. **Browser OAuth Edge & Private ICM Connectivity**:
-   - Confirm browser-reachable OAuth endpoints (`Authorize URL`: `{auth.get('oauth_authorize_url') or '<BASIS_TO_PROVIDE_AUTHORIZE_URL>'}`, `Token URL`: `{auth.get('oauth_token_url') or '<BASIS_TO_PROVIDE_TOKEN_URL>'}`) via Web Dispatcher / Corporate Load Balancer (ideally backed by corporate SAML 2.0 / SSO so users don't enter raw SAP GUI passwords).
-   - Confirm internal SAP ICM HTTPS URL (`{auth.get('sap_base_url') or '<BASIS_TO_PROVIDE_SAP_BASE_URL>'}`) is reachable from GCP Direct VPC (`{gcp.get('vpc_network') or '<VPC_NETWORK>'}`).
+2. **Browser OAuth Edge Lockdown & Corporate SSO (`/nSAML2`)**:
+   - Expose **ONLY** `/sap/bc/sec/oauth2/authorize` and `/sap/bc/sec/oauth2/token` on your external SAP Web Dispatcher / External HTTPS Load Balancer + Cloud Armor edge (`Authorize URL`: `{auth.get('oauth_authorize_url') or '<BASIS_TO_PROVIDE_AUTHORIZE_URL>'}`, `Token URL`: `{auth.get('oauth_token_url') or '<BASIS_TO_PROVIDE_TOKEN_URL>'}`).
+   - **Explicitly DENY `/sap/opu/odata/*`** on the external edge — all SAP OData calls travel strictly privately from Cloud Run Direct VPC Egress (`{gcp.get('vpc_network') or '<VPC_NETWORK>'}`) to internal SAP ICM (`{auth.get('sap_base_url') or '<BASIS_TO_PROVIDE_SAP_BASE_URL>'}`).
+   - **Corporate SSO (Recommended)**: Enable **SAP SAML 2.0 (`/nSAML2`)** on `/sap/bc/sec/oauth2/authorize` against your corporate IdP (Entra ID / Okta / SAP IAS) so business users get seamless SSO instead of raw SAP NetWeaver password prompts.
 3. **`/nSTRUST` TLS Trust**:
    {cert_line}
 4. **Google Secret Manager Targets (Zero Plaintext in Email/Git/Chat)**:
@@ -1521,18 +1525,27 @@ def scaffold_from_params(
         if any(meta_dir.glob("*.xml")):
             has_bundled_metadata = True
         generated_files.extend(["Dockerfile", ".dockerignore", "entrypoint.sh", "metering_reverse_proxy.py", "requirements.txt", "hints.json", "metadata/README.txt"])
+        preflight_sap_path = target_dir / "preflight_sap.sh"
+        preflight_sap_path.write_text(render_sap_preflight_script(params), encoding="utf-8")
+        preflight_sap_path.chmod(preflight_sap_path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        generated_files.append("preflight_sap.sh")
 
     # CLOUD_PLATFORM_HANDOFF.md (after metadata check so secret list accurately omits unused sap-metadata-password)
     cloud_handoff_md = render_cloud_platform_handoff(params, dir_name, has_bundled_metadata=has_bundled_metadata)
     (target_dir / "CLOUD_PLATFORM_HANDOFF.md").write_text(cloud_handoff_md, encoding="utf-8")
     generated_files.append("CLOUD_PLATFORM_HANDOFF.md")
 
-    # 5. ADK Agent Engine files (Options 1, 2, 3, 5)
+    # UAT_TEST_PROMPTS.md (tailored golden prompts, negative guardrail tests, BigQuery audit & Day-2 updates)
+    (target_dir / "UAT_TEST_PROMPTS.md").write_text(render_uat_test_prompts(params), encoding="utf-8")
+    generated_files.append("UAT_TEST_PROMPTS.md")
+
+    # 5. ADK Agent Engine files (Options 1, 2, 3, 5) + tailored usecase_playbook.txt
     if fd_cfg["frontdoor_pattern"] == "adk_agent_engine":
         adk_dir = SKILLS_ROOT / "sap-gemini-enterprise-frontdoor" / "examples" / "adk_sap_delegated_agent"
         shutil.copy2(adk_dir / "agent.py", target_dir / "agent.py")
         shutil.copy2(adk_dir / "deploy_to_agent_engine.py", target_dir / "deploy_to_agent_engine.py")
-        generated_files.extend(["agent.py", "deploy_to_agent_engine.py"])
+        (target_dir / "usecase_playbook.txt").write_text(render_usecase_domain_playbook(params), encoding="utf-8")
+        generated_files.extend(["agent.py", "deploy_to_agent_engine.py", "usecase_playbook.txt"])
 
     # 6. Enterprise Production Artifacts: Terraform IaC (`terraform/`) + optional Apigee MCP Proxy (`apigee-proxy/`)
     gcp = params.get("gcp") or {}

@@ -106,6 +106,7 @@ def test_scaffold_and_validate_all_options(tmp_path: pathlib.Path, opt: str):
     assert (target / "install_params.json").is_file()
     assert (target / "SAP_BASIS_HANDOFF.md").is_file()
     assert (target / "CLOUD_PLATFORM_HANDOFF.md").is_file()
+    assert (target / "UAT_TEST_PROMPTS.md").is_file()
     assert (target / "deploy_commands.sh").is_file()
     assert (target / "terraform" / "versions.tf").is_file()
     assert (target / "terraform" / "main.tf").is_file()
@@ -117,10 +118,15 @@ def test_scaffold_and_validate_all_options(tmp_path: pathlib.Path, opt: str):
         dockerfile = (target / "Dockerfile").read_text(encoding="utf-8")
         assert "176ee05f8abc21ad9d29307b1c14538c3e4bdc6e" in dockerfile
         assert "--branch main" not in dockerfile
+        assert (target / "preflight_sap.sh").is_file()
         assert (target / "terraform" / "cloudrun.tf").is_file()
         assert (target / "terraform" / "monitoring_bq.tf").is_file()
     else:
         assert not (target / "Dockerfile").exists()
+        assert not (target / "preflight_sap.sh").exists()
+
+    if opt != "joule_a2a":
+        assert (target / "usecase_playbook.txt").is_file()
 
 
 def test_removed_paths_rejected_or_locked(tmp_path: pathlib.Path):
@@ -178,6 +184,7 @@ def test_enterprise_hardening_apigee_model_armor_and_hitl(tmp_path: pathlib.Path
     assert "roles/iam.serviceAccountTokenCreator" in apigee_sh
     assert "iamcredentials.googleapis.com" in apigee_sh
     subprocess.run(["bash", "-n", str(target / "deploy_apigee_proxy.sh")], check=True)
+    subprocess.run(["bash", "-n", str(target / "preflight_sap.sh")], check=True)
 
     apigee_handoff = (target / "APIGEE_HANDOFF.md").read_text(encoding="utf-8")
     assert "VerifyAPIKey" in apigee_handoff
@@ -194,6 +201,15 @@ def test_enterprise_hardening_apigee_model_armor_and_hitl(tmp_path: pathlib.Path
     assert "EXTRA_TOOLS" in agent_src
     assert "STRICT ZERO-FABRICATION" in agent_src
     assert "NEVER fabricate" in agent_src
+    assert "_load_domain_playbook" in agent_src
+
+    playbook_txt = (target / "usecase_playbook.txt").read_text(encoding="utf-8")
+    assert "API_SALES_ORDER_SRV" in playbook_txt
+    assert "VKORG" in playbook_txt
+
+    uat_md = (target / "UAT_TEST_PROMPTS.md").read_text(encoding="utf-8")
+    assert "run_googleapis_com_stdout" in uat_md
+    assert "REASONING_ENGINE_ID" in uat_md
 
     xml_files = list((target / "apigee-proxy").rglob("*.xml"))
     assert len(xml_files) >= 7
@@ -259,6 +275,8 @@ def test_basis_handoff_completeness_across_options():
         "/IWFND/R_OAUTH_SCOPES",
         "/IWFND/CL_SODATA_HTTP_HANDLER",
         "OA2_SD_SC",
+        "/nSAML2",
+        "Explicitly DENY `/sap/opu/odata/*`",
         "M_RECH_BUK",
         "F_BKPF_BUK",
         "`ACTVT 01/02/03`",

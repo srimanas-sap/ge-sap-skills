@@ -872,9 +872,10 @@ ${actvtBreakdown}${btpEmailLine}${metaLine}
    - Create System User (\`USTYP = B\`) for OAuth Client ID **\`${auth.oauth_client_id || '<BASIS_TO_PROVIDE_CLIENT_ID>'}\`**.
    - Register Client ID in **\`/nSOAUTH2\`** with **Grant Type = Authorization Code + PKCE**, **Token Lifetime = \`900\`s**, **Redirect URI = \`${REDIRECT_URI}\`**, and assign all confirmed OAuth scopes from Section 1.
    - Verify **\`/nSICF\`** nodes are **Active**: \`/sap/bc/sec/oauth2/authorize\`, \`/sap/bc/sec/oauth2/token\`, \`/sap/public/bc/icf/logoff\`, plus all \`/sap/opu/odata/...\` service paths.
-2. **Browser OAuth Edge & Private ICM Connectivity**:
-   - Confirm browser-reachable OAuth endpoints (\`Authorize URL\`: \`${auth.oauth_authorize_url || '<BASIS_TO_PROVIDE_AUTHORIZE_URL>'}\`, \`Token URL\`: \`${auth.oauth_token_url || '<BASIS_TO_PROVIDE_TOKEN_URL>'}\`) via Web Dispatcher / Corporate Load Balancer (ideally backed by corporate SAML 2.0 / SSO).
-   - Confirm internal SAP ICM HTTPS URL (\`${auth.sap_base_url || '<BASIS_TO_PROVIDE_SAP_BASE_URL>'}\`) is reachable from GCP Direct VPC (\`${gcp.vpc_network || '<VPC_NETWORK>'}\`).
+2. **Browser OAuth Edge Lockdown & Corporate SSO (\`/nSAML2\`)**:
+   - Expose **ONLY** \`/sap/bc/sec/oauth2/authorize\` and \`/sap/bc/sec/oauth2/token\` on your external SAP Web Dispatcher / External HTTPS Load Balancer + Cloud Armor edge (\`Authorize URL\`: \`${auth.oauth_authorize_url || '<BASIS_TO_PROVIDE_AUTHORIZE_URL>'}\`, \`Token URL\`: \`${auth.oauth_token_url || '<BASIS_TO_PROVIDE_TOKEN_URL>'}\`).
+   - **Explicitly DENY \`/sap/opu/odata/*\`** on the external edge — all SAP OData calls travel strictly privately from Cloud Run Direct VPC Egress (\`${gcp.vpc_network || '<VPC_NETWORK>'}\`) to internal SAP ICM (\`${auth.sap_base_url || '<BASIS_TO_PROVIDE_SAP_BASE_URL>'}\`).
+   - **Corporate SSO (Recommended)**: Enable **SAP SAML 2.0 (\`/nSAML2\`)** on \`/sap/bc/sec/oauth2/authorize\` against your corporate IdP (Entra ID / Okta / SAP IAS) so business users get seamless SSO instead of raw SAP NetWeaver password prompts.
 3. **\`/nSTRUST\` TLS Trust**:
    ${certLine}
 4. **Google Secret Manager Targets (Zero Plaintext in Email/Git/Chat)**:
@@ -1102,6 +1103,8 @@ function buildCloudShellCommands(params, targetDirRel, mode) {
       'bash deploy_commands.sh --stage bootstrap'
     ];
     if (usesCr) {
+      stages.push('', '# Optional (10s) — Pre-deploy SAP Basis probe (TLS cert expiry, OAuth edge & $metadata):');
+      stages.push('bash preflight_sap.sh');
       stages.push('', '# Stage 2 — Private Cloud Run BYO-MCP + BigQuery Metering & Cloud Monitoring:');
       stages.push('bash deploy_commands.sh --stage mcp');
     }

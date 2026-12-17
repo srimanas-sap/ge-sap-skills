@@ -106,6 +106,13 @@ def main() -> None:
     os.environ["AUTONOMOUS_MAX_AMOUNT"] = autonomous_max_amount
     if agent_description:
         os.environ["AGENT_DESCRIPTION"] = agent_description
+    playbook_file = pathlib.Path("usecase_playbook.txt")
+    domain_playbook = os.environ.get("AGENT_DOMAIN_PLAYBOOK", "").strip()
+    if not domain_playbook and playbook_file.is_file():
+        domain_playbook = playbook_file.read_text(encoding="utf-8").strip()
+        if domain_playbook:
+            os.environ["AGENT_DOMAIN_PLAYBOOK"] = domain_playbook
+            log.info("Loaded use-case domain playbook from %s (%d chars)", playbook_file, len(domain_playbook))
 
     creds = _gcloud_creds()
     google.auth.default = lambda *args, **kwargs: (creds, project_id)  # type: ignore[assignment]
@@ -147,6 +154,12 @@ def main() -> None:
         runtime_env["AGENT_DESCRIPTION"] = agent_description
     if os.environ.get("AGENT_SYSTEM_INSTRUCTION"):
         runtime_env["AGENT_SYSTEM_INSTRUCTION"] = os.environ["AGENT_SYSTEM_INSTRUCTION"]
+    if domain_playbook:
+        runtime_env["AGENT_DOMAIN_PLAYBOOK"] = domain_playbook
+
+    extra_pkgs = ["agent.py"]
+    if playbook_file.is_file():
+        extra_pkgs.append("usecase_playbook.txt")
 
     common_kwargs = dict(
         display_name=display_name,
@@ -158,7 +171,7 @@ def main() -> None:
             "cloudpickle>=3.0.0",
             "pydantic>=2.10.0",
         ],
-        extra_packages=["agent.py"],
+        extra_packages=extra_pkgs,
         env_vars=runtime_env,
         service_account=service_account,
     )

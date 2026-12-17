@@ -239,7 +239,25 @@ Rules:
    - Report ONLY exact values returned by live SAP OData tool responses in this session. If a query fails or returns empty, state transparently which SAP service/entity errored or returned no data, explain the remediation step, and stop.
 """
 
-SYSTEM_INSTRUCTION = os.environ.get("AGENT_SYSTEM_INSTRUCTION", DEFAULT_SYSTEM_INSTRUCTION)
+def _load_domain_playbook() -> str:
+    env_pb = os.environ.get("AGENT_DOMAIN_PLAYBOOK", "").strip()
+    if env_pb:
+        return env_pb
+    pb_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "usecase_playbook.txt")
+    if os.path.isfile(pb_path):
+        try:
+            with open(pb_path, "r", encoding="utf-8") as f:
+                return f.read().strip()
+        except OSError:
+            return ""
+    return ""
+
+
+_DOMAIN_PLAYBOOK = _load_domain_playbook()
+_BASE_INSTRUCTION = os.environ.get("AGENT_SYSTEM_INSTRUCTION", DEFAULT_SYSTEM_INSTRUCTION).strip()
+SYSTEM_INSTRUCTION = (
+    f"{_BASE_INSTRUCTION}\n\n{_DOMAIN_PLAYBOOK}\n" if _DOMAIN_PLAYBOOK else _BASE_INSTRUCTION
+)
 AGENT_DESCRIPTION = os.environ.get(
     "AGENT_DESCRIPTION",
     "Executes live, user-authorized SAP OData workflows alongside unstructured enterprise documents and BigQuery analytics inside Gemini Enterprise.",
