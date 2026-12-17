@@ -1889,7 +1889,7 @@ fi
 QUERY_FLAT="SELECT event_ts, cloud_run_service, gcp_region, principal_hash, trace_id, correlation_id,
   sap_service, mcp_method, mcp_tool, autonomy_mode, crud_verb, digital_access_category,
   billable_items, policy_decision, http_status, latency_ms, response_bytes, estimated_llm_tokens
-FROM \`${{PROJECT_ID}}.${{DATASET}}.v_sap_byomcp_bi_flat_telemetry\`
+FROM \\`${{PROJECT_ID}}.${{DATASET}}.v_sap_byomcp_bi_flat_telemetry\\`
 WHERE event_ts >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL ${{LOOKBACK_DAYS}} DAY)
   ${{SVC_FILTER}}
 ORDER BY event_ts DESC
@@ -1917,7 +1917,7 @@ QUERY_RAW="SELECT timestamp AS event_ts,
   SAFE_CAST(jsonPayload.latency_ms AS FLOAT64) AS latency_ms,
   SAFE_CAST(jsonPayload.response_bytes AS INT64) AS response_bytes,
   SAFE_CAST(jsonPayload.estimated_llm_tokens AS INT64) AS estimated_llm_tokens
-FROM \`${{PROJECT_ID}}.${{DATASET}}.run_googleapis_com_stdout\`
+FROM \\`${{PROJECT_ID}}.${{DATASET}}.run_googleapis_com_stdout\\`
 WHERE jsonPayload.event_type = 'sap_byomcp_telemetry'
   AND timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL ${{LOOKBACK_DAYS}} DAY)
   ${{RAW_SVC_FILTER}}
