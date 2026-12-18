@@ -43,9 +43,9 @@ Private Cloud Run (0% allUsers)
 
 ---
 
-## Quickstart: Deploy in 4 Phases
+## Quickstart: Deploy in 4 Simple Steps
 
-### Phase 1 — Launch **GE ↔ SAP Setup Studio**
+### Step 1 — Launch **GE ↔ SAP Setup Studio**
 
 Choose **Option 1A** (recommended — gives your team a permanent Cloud Run URL + live `/governance` cockpit) or **Option 1B** (30-second local preview with zero cloud resources).
 
@@ -100,7 +100,7 @@ python3 setup-wizard/server.py --open   # Opens http://127.0.0.1:8765 (zero pip 
 
 ---
 
-### Phase 2 — Configure Your SAP Agent in the 5-Tab Guided Studio
+### Step 2 — Configure Your SAP Agent in the 5-Tab Guided Studio
 
 Open your Setup Studio URL and walk through the 5 tabs:
 
@@ -114,31 +114,31 @@ Open your Setup Studio URL and walk through the 5 tabs:
    - Review **Prompt Triage Logging** (**Zero-PII Metadata Only** by default for Prod; optional dual opt-in scrubbed 160-char prompt preview for Dev/UAT) and optional **Enterprise Production Hardening** (**Apigee X MCP Proxy**, **Google Cloud Model Armor**, or **BigQuery-Only** telemetry).
 5. **Tab 5 — Validate & Download Cloud Shell Bundle**: Review the **Configuration Summary**, click **Validate Configuration** (runs offline Clean Core, `CHAR 40` scope, Zero-JWT-Leak & autonomy smoke tests), and download `<usecase>-cloudshell-bundle.tar.gz`.
 
-#### Setup Studio Screen Walkthrough (Tabs 1–4)
+#### Setup Studio Visual Walkthrough (Tabs 1–4)
 
-*Studio Tab 1 — Industry Blueprints, Clean Core API Allowlist (`SAP Released` badges) & Read-Only `CHAR 40` OAuth Scopes (`✎` override):*
+*Tab 1 — Industry Blueprints, Clean Core API Allowlist (`SAP Released` badges) & Read-Only `CHAR 40` OAuth Scopes (`✎` override):*
 
-![Studio Tab 1: Industry Blueprints, Clean Core Allowlist, and SAP OData Services](docs/images/studio-step1-usecase-cleancore.png)
+![Tab 1: Industry Blueprints, Clean Core Allowlist, and SAP OData Services](docs/images/studio-step1-usecase-cleancore.png)
 
-*Studio Tab 2 — SAP API Activation Gate (Offline Dry-Run vs. Live Mode) & 3-Tier Agent Autonomy Policy:*
+*Tab 2 — SAP API Activation Gate (Offline Dry-Run vs. Live Mode) & 3-Tier Agent Autonomy Policy:*
 
-![Studio Tab 2: SAP API Activation Confirmation and 3-Tier Autonomy Policy](docs/images/studio-tab2-autonomy.png)
+![Tab 2: SAP API Activation Confirmation and 3-Tier Autonomy Policy](docs/images/studio-tab2-autonomy.png)
 
-*Studio Tab 3 — 5 SAP Reference Architecture `137800` Integration Paths (including Option 4 SAP Joule A2A for S/4HANA Cloud Public Edition):*
+*Tab 3 — 5 SAP Reference Architecture `137800` Integration Paths (including Option 4 SAP Joule A2A for S/4HANA Cloud Public Edition):*
 
-![Studio Tab 3: Integration Architecture Selection](docs/images/studio-step3-architecture.png)
+![Tab 3: Integration Architecture Selection](docs/images/studio-step3-architecture.png)
 
-*Studio Tab 4 (4A/4B) — SAP Backend Strict TLS Trust & Zero-Plaintext-Secret OAuth 2.0 Identity:*
+*Tab 4 (SAP & OAuth Config) — SAP Backend Strict TLS Trust & Zero-Plaintext-Secret OAuth 2.0 Identity:*
 
-![Studio Tab 4A/4B: SAP Backend TLS Trust and OAuth 2.0 Principal Propagation](docs/images/studio-tab4-sap-oauth.png)
+![Tab 4: SAP Backend TLS Trust and OAuth 2.0 Principal Propagation](docs/images/studio-tab4-sap-oauth.png)
 
-*Studio Tab 4 (4C) — Google Cloud Targets, Zero-PII Prompt Triage Logging, Gemini Model Selector & Optional Document Grounding:*
+*Tab 4 (GCP, Model & Privacy) — Google Cloud Targets, Zero-PII Prompt Triage Logging, Gemini Model Selector & Optional Document Grounding:*
 
-![Studio Tab 4C: GCP Targets, Prompt Triage Logging, Gemini Model Selector, and Document Grounding](docs/images/studio-tab4-gcp-model.png)
+![Tab 4: GCP Targets, Prompt Triage Logging, Gemini Model Selector, and Document Grounding](docs/images/studio-tab4-gcp-model.png)
 
 ---
 
-### Phase 3 — Deploy Your Private SAP Agent in Cloud Shell
+### Step 3 — Deploy Your Private SAP Agent in Cloud Shell
 
 Upload `<usecase>-cloudshell-bundle.tar.gz` to Google Cloud Shell (top-right `⋮` → *Upload*) and run:
 
@@ -166,7 +166,7 @@ Every downloaded bundle also includes:
 
 ---
 
-### Phase 4 — Monitor, Audit & Triage Prompts Live in `/governance`
+### Step 4 — Monitor, Audit & Triage Prompts Live in `/governance`
 
 Click **`Governance`** in the Setup Studio top bar (shows a green live dot when connected to BigQuery):
 
