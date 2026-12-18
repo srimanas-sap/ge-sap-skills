@@ -1375,27 +1375,28 @@ function renderStep1() {
         .map(
           (a, idx) => `
       <tr>
-        <td style="width:36px">
+        <td style="width:40px;text-align:center">
           <input type="checkbox" data-toggle-api="${idx}" ${a.selected ? 'checked' : ''} style="width:16px;height:16px;accent-color:var(--md-sys-color-primary);cursor:pointer">
         </td>
-        <td><strong><code>${esc(a.slug)}</code></strong></td>
         <td>
-          <code>${esc(a.service_name)}</code>
-          <div class="field-hint">${esc(a.entities || '')}</div>
+          <div class="api-service-head">
+            <span class="api-service-code">${esc(a.service_name)}</span>
+            <span class="api-slug-badge" title="Internal service slug">${esc(a.slug)}</span>
+          </div>
+          <div class="api-odata-path">${esc(a.odata_path)}</div>
+          ${a.entities ? `<div class="field-hint" style="margin-top:3px">${esc(a.entities)}</div>` : ''}
           ${a.reason ? `<div class="api-reason">↳ ${esc(a.reason)}</div>` : ''}
         </td>
-        <td><code>${esc(a.odata_path)}</code></td>
-        <td>
-          <input type="text" class="mono" data-edit-api-scope="${idx}" value="${esc(a.oauth_scope || '')}"
-            title="Editable SAP OAuth 2.0 Scope ID (CHAR 40 default: Z<Service[:34]>_0001)"
-            style="width:100%;min-width:210px;padding:4px 8px;font-size:12px;border:1px solid var(--md-sys-color-outline-variant);border-radius:6px;background:var(--md-sys-color-surface)">
+        <td style="width:33%">
+          <input type="text" class="mono api-scope-input" data-edit-api-scope="${idx}" value="${esc(a.oauth_scope || '')}"
+            title="Editable SAP OAuth 2.0 Scope ID (CHAR 40 default: Z<Service[:34]>_0001)">
         </td>
-        <td>
+        <td style="width:165px">
           <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
             ${
               /^(Z|Y|\/)/i.test(String(a.service_name || '').trim())
-                ? `<span class="pill-tag amber" title="Customer-namespace Z*/Y* OData service — verify Clean Core Tier-1 (C1-released CDS/RAP or released BAPI wrapper) & SAP CoE allowlist">Custom Z* · Tier-1</span>`
-                : `<span class="pill-tag green" title="SAP-released standard OData service (SAP Business Accelerator Hub / api.sap.com)">SAP Released</span>`
+                ? `<span class="pill-tag amber" style="white-space:nowrap" title="Customer-namespace Z*/Y* OData service — verify Clean Core Tier-1 (C1-released CDS/RAP or released BAPI wrapper) & SAP CoE allowlist">Custom Z* · Tier-1</span>`
+                : `<span class="pill-tag green" style="white-space:nowrap" title="SAP-released standard OData service (SAP Business Accelerator Hub / api.sap.com)">SAP Released</span>`
             }
             ${
               a.discovered
@@ -1409,7 +1410,7 @@ function renderStep1() {
       </tr>`
         )
         .join('')
-    : `<tr><td colspan="6" style="text-align:center;padding:18px;color:var(--md-sys-color-on-surface-variant)">No SAP OData services added yet — describe your scenario above and click <strong>Discover SAP APIs Automatically</strong>, or add a service manually below.</td></tr>`;
+    : `<tr><td colspan="4" style="text-align:center;padding:18px;color:var(--md-sys-color-on-surface-variant)">No SAP OData services added yet — describe your scenario above and click <strong>Discover SAP APIs Automatically</strong>, or add a service manually below.</td></tr>`;
 
   const disc = state.useCaseId === 'custom_sap_usecase' ? state.discoveryResult : null;
   const sourceLabels = {
@@ -1565,7 +1566,12 @@ function renderStep1() {
       <div class="api-table-wrap">
         <table class="api-table">
           <thead>
-            <tr><th>Use</th><th>Slug</th><th>SAP Technical Service</th><th>OData Path</th><th>OAuth Scope (ZAPI_*)</th><th>Origin</th></tr>
+            <tr>
+              <th style="width:40px;text-align:center">Use</th>
+              <th>SAP OData Service, Path &amp; Entities</th>
+              <th style="width:33%">OAuth Scope (ZAPI_*)</th>
+              <th style="width:165px">Clean Core Tier</th>
+            </tr>
           </thead>
           <tbody>${apiRows}</tbody>
         </table>
@@ -1646,15 +1652,18 @@ function renderStep2() {
 
       return `
         <tr>
-          <td style="width:44px">
+          <td style="width:44px;text-align:center">
             <input type="checkbox" data-toggle-enabled="${idx}" ${
         a.enabled_in_sap ? 'checked' : ''
       } style="width:18px;height:18px;accent-color:var(--md-ref-palette-green50);cursor:pointer">
           </td>
-          <td><strong><code>${esc(a.service_name)}</code></strong><div class="field-hint">${esc(a.odata_path)}</div></td>
+          <td>
+            <span class="api-service-code">${esc(a.service_name)}</span>
+            <div class="api-odata-path">${esc(a.odata_path)}</div>
+          </td>
           <td><code>${esc(a.oauth_scope)}</code></td>
           <td><div class="verb-chips">${verbChips}</div></td>
-          <td>
+          <td style="white-space:nowrap">
             <span class="pill-tag ${a.enabled_in_sap ? 'green' : 'amber'}">${
         a.enabled_in_sap ? 'Enabled in SAP' : 'Pending Basis'
       }</span>
