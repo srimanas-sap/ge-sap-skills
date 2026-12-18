@@ -1472,6 +1472,7 @@ def render_deploy_commands(
                 else []
             ),
             f'  LOG_PROMPT_PREVIEW="{"true" if bool(metering.get("log_prompt_preview", False)) else "false"}" \\',
+            '  STRICT_GROUNDED_ONLY="${STRICT_GROUNDED_ONLY:-false}" \\',
             '  AUTONOMY_MODE="${AUTONOMY_MODE}" \\',
             '  AUTONOMOUS_MAX_AMOUNT="${AUTONOMOUS_MAX_AMOUNT}" \\',
             '  "${ADK_PYTHON}" deploy_to_agent_engine.py',

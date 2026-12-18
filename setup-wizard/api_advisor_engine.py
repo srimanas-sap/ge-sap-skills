@@ -22,6 +22,7 @@ import json
 import pathlib
 import re
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any
 
@@ -278,7 +279,7 @@ VERIFIED_SAP_API_INDEX: list[dict[str, Any]] = [
         "ecc_bapi": "BAPI_AP_ACC_GETOPENITEMS / BAPI_AR_ACC_GETOPENITEMS",
         "note": "MANDATORY: Always filter A_OperationalAcctgDocItemCube by CompanyCode + FiscalYear + (Supplier, Customer, or AccountingDocument) — never scan ACDOCA unfiltered.",
         "phrases": ["accounts receivable", "accounts payable", "overdue invoice", "overdue invoices", "overdue ar", "ar invoice", "ar invoices", "open items", "open ar", "open ap", "aging report", "dso", "dpo", "payment run", "duplicate invoice", "credit risk", "credit hold", "credit block", "cash collection", "ar dispute", "financial close", "gl reconciliation"],
-        "keywords": ["ar", "ap", "fi", "dso", "dpo", "overdue", "aging", "collections", "receivable", "receivables", "payable", "payables", "acdoca", "bseg", "bkpf", "fb60", "fbl1n", "fbl5n", "f110", "treasury", "cash"],
+        "keywords": ["ar", "ap", "fi", "dso", "dpo", "overdue", "aging", "collections", "receivable", "receivables", "payable", "payables", "acdoca", "bseg", "bkpf", "fb60", "fbl1n", "fbl5n", "f110", "cash"],
     },
     {
         "slug": "trial_balance",
@@ -489,7 +490,7 @@ VERIFIED_SAP_API_INDEX: list[dict[str, Any]] = [
         "ecc_bapi": "BAPI_FUNCLOC_GETDETAIL",
         "note": "Use FunctionalLocation hierarchy filtering by MaintenancePlant to map substations, production lines, or facilities.",
         "phrases": ["functional location", "substation", "production line", "plant hierarchy", "site asset", "facility maintenance"],
-        "keywords": ["location", "substation", "facility", "grid", "pipeline", "turbine", "il03", "iflot"],
+        "keywords": ["substation", "facility", "grid", "pipeline", "turbine", "il03", "iflot"],
     },
     {
         "slug": "service_order",
@@ -502,7 +503,7 @@ VERIFIED_SAP_API_INDEX: list[dict[str, Any]] = [
         "ecc_bapi": "BAPI_ALM_ORDER_GET_DETAIL (ECC CS Service Order)",
         "note": "Use API_SERVICE_ORDER_SRV for S/4HANA Service (or API_MAINTENANCEORDER for classic CS/PM service orders).",
         "phrases": ["field service", "service order", "technician dispatch", "service ticket", "customer service order", "sla breach"],
-        "keywords": ["technician", "field", "dispatch", "sla", "ticket", "tickets", "service"],
+        "keywords": ["technician", "field", "dispatch", "sla", "ticket", "tickets"],
     },
 ]
 
@@ -513,6 +514,121 @@ _STOPWORDS = {
     "using", "build", "create", "custom", "use", "case", "business", "system",
     "our", "their", "your", "users", "team", "teams", "data", "all", "new",
 }
+
+
+# Out-of-catalog SAP modules where the built-in offline catalog does not have verified
+# standard OData mappings. Rather than guessing misleading APIs, discover_apis_offline
+# abstains cleanly (apis=[]) and returns concrete verification steps & SAP T-codes.
+OUT_OF_CATALOG_SAP_MODULES: list[dict[str, Any]] = [
+    {
+        "module": "SAP Treasury & Risk Management (TRM / FIN-FSCM-TRM)",
+        "phrases": ["treasury", "fx hedge", "hedge accounting", "mark to market", "money market", "foreign exchange", "derivatives", "cash management", "trm", "fscm"],
+        "api_hub_query": "SAP S/4HANA Treasury Risk Management OData",
+        "tcodes": "/nFTR_EDIT, /nTPM13, /nFF7AN",
+    },
+    {
+        "module": "SAP Utilities (IS-U / Meter-to-Cash)",
+        "phrases": ["is-u", "isu", "meter to cash", "meter reading", "utility billing", "device management", "grid usage"],
+        "api_hub_query": "SAP S/4HANA Utilities IS-U OData",
+        "tcodes": "/nES32, /nEL31, /nEA22",
+    },
+    {
+        "module": "SAP Flexible Real Estate Management (RE-FX / IFRS 16)",
+        "phrases": ["re-fx", "refx", "real estate", "ifrs 16", "ifrs16", "lease contract", "lease accounting", "asc 842"],
+        "api_hub_query": "SAP S/4HANA Contract and Lease Management RE-FX",
+        "tcodes": "/nRECN, /nRECEEP, /nRERAPP",
+    },
+    {
+        "module": "SAP Extended Warehouse Management (EWM)",
+        "phrases": ["ewm", "extended warehouse", "warehouse task", "wave picking", "handling unit", "storage bin", "rf queue"],
+        "api_hub_query": "SAP S/4HANA Warehouse Management EWM OData",
+        "tcodes": "/n/SCWM/MON, /n/SCWM/PRDO, /n/SCWM/LS03",
+    },
+    {
+        "module": "SAP Transportation Management (TM)",
+        "phrases": ["transportation management", "freight order", "freight unit", "freight settlement", "carrier tendering", "sap tm"],
+        "api_hub_query": "SAP S/4HANA Transportation Management OData",
+        "tcodes": "/n/SCMTMS/FRE_ORDER, /n/SCMTMS/TEND",
+    },
+    {
+        "module": "SAP Global Trade Services (GTS)",
+        "phrases": ["global trade", "sap gts", "sanctioned party", "export control", "customs declaration", "embargo check"],
+        "api_hub_query": "SAP Global Trade Services compliance",
+        "tcodes": "/n/SAPSLL/MENU_LEGAL",
+    },
+    {
+        "module": "SAP Human Capital Management / Payroll / SuccessFactors (HCM)",
+        "phrases": ["payroll", "successfactors", "employee central", "hr master", "time sheet", "hcm", "benefits enrollment", "compensation"],
+        "api_hub_query": "SAP SuccessFactors Employee Central OData",
+        "tcodes": "/nPA20, /nPC00_M99_CALC, /nCAT2",
+    },
+    {
+        "module": "SAP Fixed Assets Accounting (FI-AA)",
+        "phrases": ["fixed asset", "fixed assets", "asset depreciation", "depreciation run", "asset retirement", "fi-aa", "fiaa", "sub-ledger asset"],
+        "api_hub_query": "SAP S/4HANA Fixed Asset OData",
+        "tcodes": "/nAW01N, /nAS03, /nAFAB",
+    },
+    {
+        "module": "SAP Project Systems (PS / WBS Elements)",
+        "phrases": ["project system", "project systems", "wbs element", "wbs elements", "project settlement", "network activity", "sap ps"],
+        "api_hub_query": "SAP S/4HANA Enterprise Project WBS OData",
+        "tcodes": "/nCJ20N, /nCJI3, /nCN41N",
+    },
+]
+
+
+def _detect_out_of_catalog_modules(lowered: str) -> list[dict[str, Any]]:
+    hay = re.sub(r"[-]+", " ", lowered)
+    found: list[dict[str, Any]] = []
+    for mod in OUT_OF_CATALOG_SAP_MODULES:
+        for p in mod["phrases"]:
+            norm_p = re.sub(r"[-]+", " ", p)
+            if re.search(rf"\b{re.escape(norm_p)}(?:s|es)?\b", hay):
+                found.append(mod)
+                break
+    return found
+
+
+def _build_verification_guidance(
+    description: str,
+    sap_edition: str,
+    out_of_catalog: list[dict[str, Any]],
+) -> dict[str, Any]:
+    is_ecc = "ECC" in str(sap_edition or "").upper()
+    if out_of_catalog:
+        mod_names = [m["module"] for m in out_of_catalog]
+        tcodes = ", ".join(m["tcodes"] for m in out_of_catalog[:2])
+        search_q = out_of_catalog[0]["api_hub_query"]
+        msg = (
+            f"I don't have verified built-in offline API mappings for {', '.join(mod_names)}. "
+            "Rather than guessing potentially wrong SAP OData services, the service table was left empty."
+        )
+    else:
+        mod_names = []
+        tcodes = "/n/IWFND/MAINT_SERVICE"
+        clean_q = re.sub(r"\s+", " ", (description or "").strip())[:70]
+        search_q = f"SAP S/4HANA {clean_q}" if clean_q else "SAP S/4HANA OData"
+        msg = (
+            "No verified standard SAP OData APIs in the built-in offline catalog confidently matched your description. "
+            "Rather than guessing potentially wrong APIs, the service table was left empty."
+        )
+
+    api_hub_url = "https://api.sap.com/search?searchterm=" + urllib.parse.quote(search_q)
+    steps = [
+        f"Search SAP Business Accelerator Hub (api.sap.com) for released {'SAP S/4HANA' if not is_ecc else 'SAP'} OData v2/v4 APIs matching your scenario.",
+        (
+            f"Verify which OData services or BAPIs are already active in your SAP backend via `/n/IWFND/MAINT_SERVICE` (or `/nSEGW` / `/nSE37` on ECC 6.0)"
+            + (f" and confirm functional T-codes ({tcodes}) with your SAP Basis/Functional team." if out_of_catalog else ".")
+        ),
+        "Optional: Expand 'Deep AI Discovery' below to query Gemini using your own Cloud Shell Vertex AI or BYO Gemini API key, or add verified SAP services manually via '+ Add' below.",
+    ]
+    return {
+        "message": msg,
+        "detected_out_of_catalog_modules": mod_names,
+        "api_hub_url": api_hub_url,
+        "sap_tcodes": tcodes,
+        "steps": steps,
+    }
 
 
 def _slugify(raw: str, fallback: str = "custom_sap") -> str:
@@ -581,14 +697,17 @@ def build_cloud_shell_discovery_command(description: str, sap_edition: str = "SA
         "proj = os.environ['PROJECT_ID']\n"
         "tok = subprocess.check_output(['gcloud', 'auth', 'print-access-token'], text=True).strip()\n"
         "prompt = (\n"
-        "  'You are sap-usecase-api-advisor. Recommend 2 to 5 standard SAP OData v2/v4 APIs '\n"
+        "  'You are an SAP OData API Advisor. Recommend ONLY real, standard SAP Business Accelerator Hub OData v2/v4 APIs '\n"
         "  f'for {os.environ[\"SAP_EDITION\"]}. Business scenario: {os.environ[\"USE_CASE_DESC\"]}. '\n"
+        "  'STRICT ANTI-HALLUCINATION RULE: NEVER invent or guess an API_* service name. If you are not 100% certain a '\n"
+        "  'released SAP OData API exists for this scenario, return \"apis\": [] and put exact SAP verification steps '\n"
+        "  '(api.sap.com search keywords + SAP T-codes) in customizing_notes. '\n"
         "  'Return ONLY strict JSON with keys: suggested_name, suggested_industry, ecc_equivalent, '\n"
         "  'customizing_notes (list of strings), apis (list of objects with slug, service_name, '\n"
         "  'odata_path, oauth_scope, pfcg_objects, entities, reason).'\n"
         ")\n"
         "url = f'https://us-central1-aiplatform.googleapis.com/v1/projects/{proj}/locations/us-central1/publishers/google/models/gemini-2.5-flash:generateContent'\n"
-        "body = json.dumps({'contents':[{'role':'user','parts':[{'text':prompt}]}],'generationConfig':{'responseMimeType':'application/json','temperature':0.1,'maxOutputTokens':2048}}).encode()\n"
+        "body = json.dumps({'contents':[{'role':'user','parts':[{'text':prompt}]}],'generationConfig':{'responseMimeType':'application/json','temperature':0.0,'maxOutputTokens':2048}}).encode()\n"
         "req = urllib.request.Request(url, data=body, headers={'Authorization':f'Bearer {tok}','Content-Type':'application/json'})\n"
         "with urllib.request.urlopen(req, timeout=30) as r:\n"
         "  out = json.loads(r.read().decode())\n"
@@ -651,8 +770,8 @@ def normalize_discovered_payload(
 ) -> dict[str, Any]:
     """Validate and normalize a JSON payload from BYOK Gemini or pasted Cloud Shell discovery."""
     raw_apis = raw_payload.get("apis")
-    if not isinstance(raw_apis, list) or not raw_apis:
-        raise ValueError("Discovered JSON must contain a non-empty 'apis' array.")
+    if not isinstance(raw_apis, list):
+        raise ValueError("Discovered JSON must contain an 'apis' array (may be empty if no verified SAP API exists).")
 
     apis: list[dict[str, Any]] = []
     seen_svcs: set[str] = set()
@@ -663,8 +782,10 @@ def normalize_discovered_payload(
         if norm and norm["service_name"].upper() not in seen_svcs:
             seen_svcs.add(norm["service_name"].upper())
             apis.append(norm)
-    if not apis:
-        raise ValueError("No valid SAP OData services found in discovered payload.")
+
+    low_confidence = len(apis) == 0
+    out_of_cat = _detect_out_of_catalog_modules((description or "").lower())
+    guidance = _build_verification_guidance(description, sap_edition, out_of_cat) if low_confidence else None
 
     suggested_name = str(raw_payload.get("suggested_name") or "").strip()
     suggested_industry = str(raw_payload.get("suggested_industry") or "").strip()
@@ -679,9 +800,11 @@ def normalize_discovered_payload(
     else:
         clean_notes = []
     if not clean_notes:
-        clean_notes = [
-            "Ensure each recommended OData service is activated in /n/IWFND/MAINT_SERVICE with OAuth enabled (when using OAuth)."
-        ]
+        clean_notes = (
+            list(guidance["steps"])
+            if guidance
+            else ["Ensure each recommended OData service is activated in /n/IWFND/MAINT_SERVICE with OAuth enabled (when using OAuth)."]
+        )
 
     ecc_eq = str(raw_payload.get("ecc_equivalent") or "").strip()
     if not ecc_eq:
@@ -695,6 +818,8 @@ def normalize_discovered_payload(
     return {
         "ok": True,
         "source": source,
+        "low_confidence": low_confidence,
+        "verification_guidance": guidance,
         "sap_edition": sap_edition,
         "suggested_name": suggested_name[:72],
         "suggested_industry": suggested_industry[:64],
@@ -760,22 +885,20 @@ def discover_apis_offline(
 
     # Select top 2 to 5 APIs (avoid noisy weak tail matches)
     selected_scored: list[tuple[float, list[str], dict[str, Any]]] = []
-    if scored:
-        top_score = scored[0][0]
+    top_score = scored[0][0] if scored else 0.0
+    out_of_catalog = _detect_out_of_catalog_modules(lowered)
+
+    # Honest Abstention Guardrail:
+    # If an out-of-catalog SAP module (e.g., Treasury/TRM, IS-U, RE-FX, EWM, HR/Payroll, FI-AA)
+    # is requested without a strong verified core match (top_score < 6.0), NEVER guess a misleading
+    # generic API — abstain honestly (apis=[]) and provide SAP Business Accelerator Hub + T-code guidance.
+    if scored and not (out_of_catalog and top_score < 6.0):
         threshold = max(1.8, top_score * 0.22)
         for item in scored:
             if len(selected_scored) >= 5:
                 break
             if item[0] >= threshold or len(selected_scored) < 2:
                 selected_scored.append(item)
-
-    low_confidence = not selected_scored
-    if low_confidence:
-        # Sensible starter read-only core when the query is very broad or custom Z*
-        fallback_slugs = ("business_partner", "sales_order", "purchase_order")
-        for entry in VERIFIED_SAP_API_INDEX:
-            if entry["slug"] in fallback_slugs:
-                selected_scored.append((0.5, ["broad cross-module starter — refine or use Deep AI Discovery"], entry))
 
     apis: list[dict[str, Any]] = []
     notes: list[str] = []
@@ -815,20 +938,22 @@ def discover_apis_offline(
         if entry.get("ecc_bapi") and entry["ecc_bapi"] not in bapis:
             bapis.append(entry["ecc_bapi"])
 
+    low_confidence = len(apis) == 0
+    guidance = _build_verification_guidance(raw_desc or combined, sap_edition, out_of_catalog) if low_confidence else None
+
     if sap_edition == "SAP ECC 6.0":
         notes.insert(
             0,
             "SAP ECC 6.0 mode: wrap the listed BAPIs via /nSEGW OData v2 (or CDS views) for full per-user sy-uname OAuth principal propagation.",
         )
-    if low_confidence:
-        notes.insert(
-            0,
-            "No exact standard module keywords matched — starter APIs loaded. Add custom Z* OData services below or run Deep AI Discovery for niche SAP modules.",
-        )
+    if guidance:
+        notes = [guidance["message"], *guidance["steps"]]
 
     suggested_name, suggested_industry = _derive_name_and_industry(
         raw_desc or combined, use_case_name, industry, apis
     )
+    if out_of_catalog and not apis and not (industry or "").strip():
+        suggested_industry = out_of_catalog[0]["module"][:64]
     ecc_eq = (
         f"On SAP ECC 6.0, expose {' + '.join(bapis[:4])} via /nSEGW OData v2 services."
         if bapis
@@ -839,6 +964,7 @@ def discover_apis_offline(
         "ok": True,
         "source": "offline_skill_catalog",
         "low_confidence": low_confidence,
+        "verification_guidance": guidance,
         "sap_edition": sap_edition,
         "suggested_name": suggested_name,
         "suggested_industry": suggested_industry,
@@ -885,15 +1011,19 @@ def discover_apis_byok(
 
     grounding = _load_skill_grounding_excerpt()
     system_text = (
-        "You are the SAP Use-Case API Advisor (Skill 0: sap-usecase-api-advisor). "
-        "Recommend ONLY real, standard SAP S/4HANA Business Accelerator Hub OData v2/v4 APIs "
-        "(or realistic Z* SEGW wrappers when SAP ECC 6.0 or custom Z-tables are requested). "
+        "You are an SAP OData API Advisor. "
+        "Recommend ONLY real, verified SAP S/4HANA Business Accelerator Hub OData v2/v4 APIs "
+        "(or realistic Z* SEGW wrappers ONLY when SAP ECC 6.0 or custom Z-tables are explicitly requested). "
+        "STRICT ANTI-HALLUCINATION RULE: NEVER invent, guess, or extrapolate an SAP API_* service name. "
+        "If you are NOT 100% certain a released SAP Business Accelerator Hub OData API exists for the user's module, "
+        "return an EMPTY list \"apis\": [] and put clear verification guidance (SAP Business Accelerator Hub search keywords "
+        "and relevant SAP GUI T-codes) in \"customizing_notes\". "
         "Return STRICT JSON matching this schema:\n"
         "{\n"
         '  "suggested_name": "Concise Use-Case Title",\n'
         '  "suggested_industry": "Industry / SAP Module",\n'
         '  "ecc_equivalent": "ECC 6.0 /nSEGW BAPI mapping summary",\n'
-        '  "customizing_notes": ["Important SAP functional / ALPHA / PFCG / ACDOCA watchout"],\n'
+        '  "customizing_notes": ["Important SAP functional / verification watchout"],\n'
         '  "apis": [\n'
         "    {\n"
         '      "slug": "short_snake_slug",\n'
@@ -907,7 +1037,7 @@ def discover_apis_byok(
         "    }\n"
         "  ]\n"
         "}\n\n"
-        "GROUNDING REFERENCE (sap-usecase-api-advisor):\n"
+        "GROUNDING REFERENCE:\n"
         + grounding
     )
     user_text = (
@@ -915,7 +1045,7 @@ def discover_apis_byok(
         f"Optional Name Hint: {use_case_name or '(auto)'}\n"
         f"Optional Industry Hint: {industry or '(auto)'}\n"
         f"Business Problem / Goal:\n{raw_desc}\n\n"
-        "Recommend 2 to 5 high-value SAP OData services (read-only Day-1 priority) in strict JSON."
+        "Return up to 5 verified SAP OData services (read-only Day-1 priority) in strict JSON, OR \"apis\": [] with verification steps if uncertain."
     )
 
     # Pass API key via x-goog-api-key header (never in URL query string!)
@@ -925,7 +1055,7 @@ def discover_apis_byok(
         "contents": [{"role": "user", "parts": [{"text": user_text}]}],
         "generationConfig": {
             "responseMimeType": "application/json",
-            "temperature": 0.1,
+            "temperature": 0.0,
             "maxOutputTokens": 2048,
         },
     }

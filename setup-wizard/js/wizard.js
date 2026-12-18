@@ -1569,14 +1569,51 @@ function renderStep1() {
          }
          ${
            disc
-             ? `<div class="info-banner ${disc.low_confidence ? 'amber' : 'green'}">
-                  <span class="material-symbols-outlined">${disc.low_confidence ? 'info' : 'verified'}</span>
-                  <div>
-                    <strong>Populated ${disc.count} SAP OData APIs</strong> via <code>${esc(sourceLabels[disc.source] || disc.source)}</code>
-                    ${disc.matched_domains && disc.matched_domains.length ? ` · Modules: <strong>${esc(disc.matched_domains.join(', '))}</strong>` : ''}
-                    <div class="field-hint" style="margin-top:3px">Review, uncheck, or add custom <code>Z*</code> services in the table right below.</div>
-                  </div>
-                </div>`
+             ? disc.count === 0
+               ? (() => {
+                   const vg = disc.verification_guidance || {};
+                   const safeHubUrl =
+                     typeof vg.api_hub_url === 'string' && vg.api_hub_url.startsWith('https://api.sap.com/')
+                       ? vg.api_hub_url
+                       : 'https://api.sap.com/';
+                   const steps = Array.isArray(vg.steps) && vg.steps.length ? vg.steps : disc.customizing_notes || [];
+                   return `<div class="info-banner amber" style="align-items:flex-start">
+                     <span class="material-symbols-outlined" style="margin-top:2px">verified_user</span>
+                     <div style="width:100%">
+                       <strong>No Verified SAP API Match — Abstaining Instead of Guessing</strong>
+                       <div style="margin-top:4px;font-size:12.5px;line-height:1.45">${esc(
+                         vg.message ||
+                           'No verified standard SAP OData APIs confidently matched your description. Rather than guessing potentially wrong APIs, the service table was left empty.'
+                       )}</div>
+                       ${
+                         vg.sap_tcodes
+                           ? `<div class="field-hint" style="margin-top:5px">SAP GUI T-Codes to verify with Basis / Functional team: <code>${esc(vg.sap_tcodes)}</code></div>`
+                           : ''
+                       }
+                       ${
+                         steps.length
+                           ? `<ul style="margin:6px 0 0 18px;padding:0;font-size:12px;line-height:1.5">${steps
+                               .map((s) => `<li>${esc(s)}</li>`)
+                               .join('')}</ul>`
+                           : ''
+                       }
+                       <div style="margin-top:8px;display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+                         <a href="${esc(safeHubUrl)}" target="_blank" rel="noopener noreferrer" class="btn btn-outlined btn-sm" style="display:inline-flex;align-items:center;gap:5px;text-decoration:none">
+                           <span class="material-symbols-outlined" style="font-size:15px">open_in_new</span>Search SAP Business Accelerator Hub (api.sap.com)
+                         </a>
+                         <span class="field-hint">Or expand <strong>Deep AI Discovery</strong> below, or add verified services via <strong>+ Add</strong>.</span>
+                       </div>
+                     </div>
+                   </div>`;
+                 })()
+               : `<div class="info-banner ${disc.low_confidence ? 'amber' : 'green'}">
+                    <span class="material-symbols-outlined">${disc.low_confidence ? 'info' : 'verified'}</span>
+                    <div>
+                      <strong>Populated ${disc.count} SAP OData APIs</strong> via <code>${esc(sourceLabels[disc.source] || disc.source)}</code>
+                      ${disc.matched_domains && disc.matched_domains.length ? ` · Modules: <strong>${esc(disc.matched_domains.join(', '))}</strong>` : ''}
+                      <div class="field-hint" style="margin-top:3px">Review, uncheck, or add custom <code>Z*</code> services in the table right below.</div>
+                    </div>
+                  </div>`
              : ''
          }
          <details class="doc-drawer" style="margin-top:2px">
@@ -3303,6 +3340,7 @@ function attachStageEvents() {
     state.discoveryResult = {
       source: res.source || 'offline_skill_catalog',
       low_confidence: Boolean(res.low_confidence),
+      verification_guidance: res.verification_guidance || null,
       matched_domains: res.matched_domains || [],
       customizing_notes: res.customizing_notes || [],
       ecc_equivalent: res.ecc_equivalent || '',
@@ -3310,7 +3348,11 @@ function attachStageEvents() {
       cloud_shell_discovery_command: res.cloud_shell_discovery_command || '',
       count: state.apis.length
     };
-    showToast(`Discovered ${state.apis.length} SAP OData APIs via sap-usecase-api-advisor`);
+    showToast(
+      state.apis.length > 0
+        ? `Discovered ${state.apis.length} verified SAP OData API${state.apis.length === 1 ? '' : 's'}`
+        : 'No verified offline API match — review verification guidance below'
+    );
     render();
   };
 
@@ -3401,7 +3443,7 @@ function attachStageEvents() {
       if (!cmd) {
         const desc = (state.customProblemDesc || state.customUseCaseName || 'Custom SAP business scenario').replace(/'/g, "'\"'\"'");
         cmd =
-          '# Runs in YOUR Cloud Shell using YOUR Vertex AI credentials (0 server liability)\n' +
+          '# Runs in YOUR Cloud Shell using YOUR Vertex AI credentials\n' +
           'export PROJECT_ID="$(gcloud config get-value project)"\n' +
           `export SAP_EDITION='${state.sapEdition}'\n` +
           `export USE_CASE_DESC='${desc}'\n` +
@@ -3409,9 +3451,9 @@ function attachStageEvents() {
           "import json, os, subprocess, urllib.request\n" +
           "proj = os.environ['PROJECT_ID']\n" +
           "tok = subprocess.check_output(['gcloud', 'auth', 'print-access-token'], text=True).strip()\n" +
-          "prompt = f\"You are sap-usecase-api-advisor. Recommend 2 to 5 standard SAP OData v2/v4 APIs for {os.environ['SAP_EDITION']}. Business scenario: {os.environ['USE_CASE_DESC']}. Return ONLY strict JSON with keys: suggested_name, suggested_industry, ecc_equivalent, customizing_notes (list), apis (list of objects with slug, service_name, odata_path, oauth_scope, pfcg_objects, entities, reason).\"\n" +
+          "prompt = f\"You are an SAP OData API Advisor. Recommend ONLY verified standard SAP OData v2/v4 APIs for {os.environ['SAP_EDITION']}. STRICT ANTI-HALLUCINATION RULE: NEVER guess or invent an API_* service name; if not 100% certain a released SAP API exists, return an empty list 'apis': [] and put SAP Business Accelerator Hub search keywords & SAP GUI T-codes in 'customizing_notes'. Business scenario: {os.environ['USE_CASE_DESC']}. Return ONLY strict JSON with keys: suggested_name, suggested_industry, ecc_equivalent, customizing_notes (list), apis (list of objects with slug, service_name, odata_path, oauth_scope, pfcg_objects, entities, reason).\"\n" +
           "url = f'https://us-central1-aiplatform.googleapis.com/v1/projects/{proj}/locations/us-central1/publishers/google/models/gemini-2.5-flash:generateContent'\n" +
-          "body = json.dumps({'contents':[{'role':'user','parts':[{'text':prompt}]}],'generationConfig':{'responseMimeType':'application/json','temperature':0.1,'maxOutputTokens':2048}}).encode()\n" +
+          "body = json.dumps({'contents':[{'role':'user','parts':[{'text':prompt}]}],'generationConfig':{'responseMimeType':'application/json','temperature':0.0,'maxOutputTokens':2048}}).encode()\n" +
           "req = urllib.request.Request(url, data=body, headers={'Authorization':f'Bearer {tok}','Content-Type':'application/json'})\n" +
           "with urllib.request.urlopen(req, timeout=30) as r:\n" +
           "  out = json.loads(r.read().decode())\n" +

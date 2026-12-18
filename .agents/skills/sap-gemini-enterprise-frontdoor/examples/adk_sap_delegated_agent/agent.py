@@ -24,11 +24,13 @@ import httpx
 from google.adk.agents import LlmAgent
 from google.adk.agents.readonly_context import ReadonlyContext
 from google.adk.models.google_llm import Gemini
+from google.adk.models.llm_response import LlmResponse
 from google.adk.tools.mcp_tool.mcp_session_manager import (
     StreamableHTTPConnectionParams,
     create_mcp_http_client,
 )
 from google.adk.tools.mcp_tool.mcp_toolset import McpToolset
+from google.genai import types as genai_types
 
 GE_AUTH_ID = os.environ.get("GE_AUTHORIZATION_ID", "sap-enterprise-oauth")
 DEFAULT_MCP_URL = os.environ.get("SAP_MCP_SERVER_URL", "https://127.0.0.1:8080/mcp/odata")
@@ -48,6 +50,21 @@ ID_TOKEN_TTL_S = float(os.environ.get("SAP_ID_TOKEN_TTL_S", "3000.0"))
 LOG_PROMPT_PREVIEW = os.environ.get("LOG_PROMPT_PREVIEW", "false").strip().lower() == "true"
 # Optional Enterprise Policy / Document Knowledge Grounding (Vertex AI Search Data Store ID; blank = SAP-only).
 GROUNDING_DATA_STORE_ID = os.environ.get("GROUNDING_DATA_STORE_ID", "").strip()
+# Deterministic Zero-Tool-Grounding Gate mode:
+#   false (Balanced Default): Intercepts ungrounded zero-tool responses asserting financial amounts,
+#                             Markdown tables, or SAP record figures while allowing greetings & general SAP Q&A.
+#   true  (Strict Mode):      Intercepts ANY non-greeting, non-abstaining zero-tool response unless a live SAP
+#                             MCP tool or attached Vertex AI Search grounding store returned data in this turn.
+STRICT_GROUNDED_ONLY = os.environ.get("STRICT_GROUNDED_ONLY", "false").strip().lower() == "true"
+# Model-aware temperature: Gemini 2.5 defaults to 0.0 for deterministic SAP queries; Gemini 3 reasoning models
+# keep Vertex AI's recommended default (1.0) unless AGENT_TEMPERATURE is explicitly set.
+_RAW_AGENT_TEMPERATURE = os.environ.get("AGENT_TEMPERATURE", "").strip()
+if _RAW_AGENT_TEMPERATURE:
+    AGENT_TEMPERATURE: float | None = float(_RAW_AGENT_TEMPERATURE)
+elif AGENT_MODEL.strip().lower().startswith("gemini-3"):
+    AGENT_TEMPERATURE = None
+else:
+    AGENT_TEMPERATURE = 0.0
 
 _SAFE_HEADER_ID_RE = re.compile(r"[^A-Za-z0-9._:-]+")
 _PROMPT_PII_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
@@ -274,6 +291,9 @@ def _build_sap_toolsets(raw_urls: str) -> list[McpToolset]:
     return toolsets
 
 
+_PARSED_MCP_ENDPOINTS = _parse_mcp_endpoints(RAW_MCP_URLS)
+CONNECTED_SAP_SLUGS: list[str] = [slug for slug, _, _ in _PARSED_MCP_ENDPOINTS]
+CONNECTED_SAP_SUMMARY: str = ", ".join(CONNECTED_SAP_SLUGS) if CONNECTED_SAP_SLUGS else "none"
 sap_odata_toolsets = _build_sap_toolsets(RAW_MCP_URLS)
 sap_odata_toolset = sap_odata_toolsets[0]
 
@@ -312,7 +332,227 @@ Rules:
 7. STRICT ZERO-FABRICATION (ERP & FINANCIAL DATA INTEGRITY):
    - NEVER fabricate, estimate, extrapolate, or present "Sample Basis", illustrative, or placeholder SAP financial balances, G/L accounts, Profit Centers, invoices, purchase orders, or document numbers when an SAP OData call fails, is blocked, or returns zero rows.
    - Report ONLY exact values returned by live SAP OData tool responses in this session. If a query fails or returns empty, state transparently which SAP service/entity errored or returned no data, explain the remediation step, and stop.
+8. HONEST ABSTENTION & VERIFICATION GUIDANCE (NEVER GUESS OUTSIDE CONNECTED SCOPE):
+   - Connected SAP OData Services on this agent: `{CONNECTED_SAP_SUMMARY}`.
+   - Enterprise Policy / Document Grounding Store: `{"ATTACHED (" + GROUNDING_DATA_STORE_ID + ")" if GROUNDING_DATA_STORE_ID else "NOT ATTACHED (SAP OData only)"}`.
+   - If the user asks for live records from an SAP module NOT connected above (for example, Fixed Assets FI-AA, HR/Payroll, Treasury TRM, EWM, RE-FX, or custom Z-tables) OR asks about internal corporate policies/SOPs when no Document Grounding store is attached, DO NOT answer from general training knowledge or guess values.
+   - Instead, clearly say: "I cannot verify this from the connected SAP services..." — list the connected services above, and provide concrete verification guidance (the relevant SAP GUI T-code such as `/nAW01N`, `/nTPM13`, `/nPA20`, `/n/IWFND/MAINT_SERVICE`, `https://api.sap.com`, or attaching a Vertex AI Search Document Grounding Data Store).
 """
+
+# ==============================================================================
+# DETERMINISTIC ZERO-TOOL-GROUNDING GATE (Honest Abstention Guardrail)
+# ==============================================================================
+_MAX_TRACKED_INVOCATIONS = 512
+_GROUNDED_INVOCATIONS: dict[str, list[str]] = {}
+
+_GREETING_OR_META_PROMPT_RE = re.compile(
+    r"^\s*(?:"
+    r"(?:hi|hello|hey|good\s+(?:morning|afternoon|evening)|thanks|thank\s+you|bye|goodbye)[!.,?\s]*$"
+    r"|(?:hi|hello|hey)[,!.\s]+(?:what|which|how|can\s+you|help)\b"
+    r"|(?:what|which)\s+(?:sap\s+)?(?:services?|apis?|tools?|modules?|capabilities|data\s+sources?)\b"
+    r"|what\s+can\s+you\s+(?:do|help)\b"
+    r"|who\s+are\s+you\b"
+    r"|help\s*[?!.]*$"
+    r")",
+    re.IGNORECASE,
+)
+
+_ABSTENTION_PHRASE_RE = re.compile(
+    r"(?:"
+    r"cannot\s+(?:verify|confirm|retrieve|access|determine|check|answer)"
+    r"|can'?t\s+(?:verify|confirm|retrieve|access|determine|check)"
+    r"|do\s+not\s+have\s+(?:access|visibility|a\s+connected)"
+    r"|don'?t\s+have\s+(?:access|visibility|a\s+connected)"
+    r"|not\s+(?:connected|mounted|available|configured)\s+(?:to|on|in)\s+this\s+agent"
+    r"|outside\s+(?:the\s+|my\s+)?(?:connected|mounted|configured)\s+(?:sap|scope|services)"
+    r"|unable\s+to\s+(?:verify|retrieve|query|access|confirm)"
+    r"|no\s+(?:verified|connected)\s+(?:sap|odata|data\s+store|document)"
+    r"|i\s+(?:do\s+not|don'?t)\s+know\b"
+    r"|am\s+abstaining\b"
+    r")",
+    re.IGNORECASE,
+)
+
+# Currency amounts or Markdown tables asserted without any tool grounding.
+_HARD_DATA_FABRICATION_RE = re.compile(
+    r"(?:"
+    r"(?:[$€£¥₹]\s*\d[\d,]*(?:\.\d{1,2})?)"
+    r"|\b(?:USD|EUR|GBP|INR|JPY|CHF|CAD|AUD)\s*[-+]?\d[\d,]*(?:\.\d{1,2})?\b"
+    r"|\b\d[\d,]*\.\d{2}\s*(?:USD|EUR|GBP|INR|CHF|CAD|AUD)\b"
+    r"|(?:\|[^\n|]+\|[^\n]*\n\s*\|[\s:-]+\|)"
+    r")",
+    re.IGNORECASE,
+)
+
+# Specific ERP record figures / statuses asserted without any tool grounding.
+_ERP_ASSERTION_RE = re.compile(
+    r"(?:"
+    r"\b(?:company\s+code|bukrs)\s*[:=#]?\s*\d{3,4}\b"
+    r"|\b(?:g/l\s+account|gl\s+account|saknr)\s*[:=#]?\s*\d{4,10}\b"
+    r"|\b(?:fixed\s+asset|asset|invoice|purchase\s+order|sales\s+order|accounting\s+document|vendor|supplier|customer|batch|equipment)\s*(?:number|no\.?|id|#)?\s*[:=#]?\s*\d{4,}\b"
+    r"|\b(?:balance|net\s+book\s+value|depreciation|acquisition\s+value|open\s+amount|overdue\s+amount|total\s+payable|total\s+receivable|stock\s+quantity|salary|payroll)\s*(?:is|of|equals|=|:)\s*[-+]?\d[\d,]*(?:\.\d+)?\b"
+    r"|\b\d+(?:\.\d+)?%\s*(?:variance|margin|depreciation|overdue|otif|sla|discount|tax\s+rate)\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _is_greeting_or_capability_prompt(user_prompt: str) -> bool:
+    clean = re.sub(r"\s+", " ", (user_prompt or "").strip())
+    if not clean:
+        return False
+    return bool(_GREETING_OR_META_PROMPT_RE.search(clean))
+
+
+def _build_honest_abstention_message(connected_services: list[str], has_grounding: bool) -> str:
+    svc_list = ", ".join(f"`{s}`" for s in connected_services) if connected_services else "`none`"
+    grounding_line = (
+        "Attached (Vertex AI Search Document Grounding)"
+        if has_grounding
+        else "Not attached (SAP OData only)"
+    )
+    return (
+        "I cannot verify this request from live SAP data because no connected SAP OData service "
+        "or enterprise document store returned data for this question. Rather than guessing or "
+        "providing an unverified answer, I am abstaining.\n\n"
+        "**Currently connected data sources on this agent:**\n"
+        f"- **SAP OData Services:** {svc_list}\n"
+        f"- **Enterprise Policy / Document Grounding:** {grounding_line}\n\n"
+        "**How to verify this safely:**\n"
+        "1. If your question belongs to one of the connected SAP services above, include a specific SAP filter "
+        "(e.g., Company Code, Ledger, Fiscal Year, Plant, or Document Number) so I can query live SAP OData directly.\n"
+        "2. If this belongs to another SAP module (e.g., Fixed Assets `/nAW01N`, Treasury `/nTPM13`, "
+        "EWM `/n/SCWM/MON`, HR/Payroll `/nPA20`, or RE-FX `/nRECN`), check SAP GUI / Fiori or ask your SAP Basis "
+        "& AI Engineering team to enable the matching SAP Business Accelerator Hub OData API (`https://api.sap.com`).\n"
+        "3. For internal corporate policies, close memos, or SOPs, attach a Vertex AI Search Document Grounding "
+        "Data Store (`GROUNDING_DATA_STORE_ID`) in Setup Studio."
+    )
+
+
+def _evaluate_ungrounded_response(
+    user_prompt: str,
+    response_text: str,
+    *,
+    connected_services: list[str],
+    has_grounding: bool,
+    strict_mode: bool,
+) -> str | None:
+    """Return a replacement honest-abstention response if a zero-tool LLM turn risks hallucination."""
+    text = (response_text or "").strip()
+    if not text:
+        return None
+
+    has_hard_data = bool(_HARD_DATA_FABRICATION_RE.search(text))
+    has_erp_assertion = has_hard_data or bool(_ERP_ASSERTION_RE.search(text))
+    is_abstaining = bool(_ABSTENTION_PHRASE_RE.search(text))
+
+    # Already honestly abstained and did NOT leak fabricated amounts or Markdown tables.
+    if is_abstaining and not has_hard_data:
+        return None
+
+    # Allow pure greetings / capability meta-questions as long as no fabricated financial figures appear.
+    if _is_greeting_or_capability_prompt(user_prompt) and not has_hard_data:
+        return None
+
+    if strict_mode or has_erp_assertion:
+        return _build_honest_abstention_message(connected_services, has_grounding)
+    return None
+
+
+def _mark_invocation_grounded(inv_id: str, tool_name: str, state: Any = None) -> None:
+    clean_inv = (inv_id or "").strip()
+    if not clean_inv:
+        return
+    if len(_GROUNDED_INVOCATIONS) >= _MAX_TRACKED_INVOCATIONS and clean_inv not in _GROUNDED_INVOCATIONS:
+        oldest_key = next(iter(_GROUNDED_INVOCATIONS))
+        _GROUNDED_INVOCATIONS.pop(oldest_key, None)
+    _GROUNDED_INVOCATIONS.setdefault(clean_inv, []).append(tool_name or "tool")
+    if state is not None:
+        try:
+            state["temp:_sap_grounded_inv"] = clean_inv
+        except Exception:
+            pass
+
+
+def _is_invocation_grounded(callback_context: Any, llm_response: Any) -> bool:
+    gm = getattr(llm_response, "grounding_metadata", None)
+    if gm is not None:
+        if getattr(gm, "grounding_chunks", None) or getattr(gm, "retrieval_metadata", None):
+            return True
+    inv_id = str(getattr(callback_context, "invocation_id", "") or "").strip()
+    if not inv_id:
+        return False
+    if inv_id in _GROUNDED_INVOCATIONS:
+        return True
+    state = getattr(callback_context, "state", None)
+    if state is not None:
+        try:
+            if state.get("temp:_sap_grounded_inv") == inv_id:
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def _after_tool_mark_grounded(
+    tool: Any,
+    args: dict[str, Any],
+    tool_context: Any,
+    tool_response: Any,
+) -> Any:
+    """ADK after_tool_callback: stamp the current invocation as grounded by a live tool call."""
+    inv_id = str(getattr(tool_context, "invocation_id", "") or "").strip()
+    tool_name = str(getattr(tool, "name", "") or "sap_tool")
+    _mark_invocation_grounded(inv_id, tool_name, getattr(tool_context, "state", None))
+    return None
+
+
+def _after_model_grounding_gate(callback_context: Any, llm_response: Any) -> Any:
+    """ADK after_model_callback: deterministically block ungrounded ERP hallucinations on zero-tool turns."""
+    if llm_response is None:
+        return None
+    if getattr(llm_response, "partial", False) or getattr(llm_response, "error_code", None):
+        return None
+
+    content = getattr(llm_response, "content", None)
+    parts = getattr(content, "parts", None) or []
+    if not parts:
+        return None
+
+    # Never interfere with model tool-call turns.
+    if any(getattr(p, "function_call", None) for p in parts):
+        return None
+
+    # Allow responses grounded by a live SAP MCP tool or Vertex AI Search retrieval in this invocation.
+    if _is_invocation_grounded(callback_context, llm_response):
+        return None
+
+    visible_chunks = [
+        str(getattr(p, "text", "") or "").strip()
+        for p in parts
+        if not getattr(p, "thought", False) and isinstance(getattr(p, "text", None), str)
+    ]
+    visible_text = "\n".join(c for c in visible_chunks if c).strip()
+    if not visible_text:
+        return None
+
+    user_prompt = _extract_user_prompt_text(callback_context)
+    replacement = _evaluate_ungrounded_response(
+        user_prompt,
+        visible_text,
+        connected_services=CONNECTED_SAP_SLUGS,
+        has_grounding=bool(GROUNDING_DATA_STORE_ID),
+        strict_mode=STRICT_GROUNDED_ONLY,
+    )
+    if replacement is None:
+        return None
+
+    return LlmResponse(
+        content=genai_types.Content(
+            role="model",
+            parts=[genai_types.Part(text=replacement)],
+        )
+    )
 
 def _load_domain_playbook() -> str:
     env_pb = os.environ.get("AGENT_DOMAIN_PLAYBOOK", "").strip()
@@ -359,11 +599,23 @@ if GROUNDING_DATA_STORE_ID:
     except Exception:
         pass
 
-root_agent = LlmAgent(
-    name=AGENT_NAME,
-    model=Gemini(model=AGENT_MODEL, client_kwargs={"location": AGENT_MODEL_LOCATION}),
-    description=AGENT_DESCRIPTION,
-    instruction=SYSTEM_INSTRUCTION,
-    tools=[*sap_odata_toolsets, *EXTRA_TOOLS],
+_GENERATE_CONTENT_CONFIG = (
+    genai_types.GenerateContentConfig(temperature=AGENT_TEMPERATURE)
+    if AGENT_TEMPERATURE is not None
+    else None
 )
+
+_AGENT_KWARGS: dict[str, Any] = {
+    "name": AGENT_NAME,
+    "model": Gemini(model=AGENT_MODEL, client_kwargs={"location": AGENT_MODEL_LOCATION}),
+    "description": AGENT_DESCRIPTION,
+    "instruction": SYSTEM_INSTRUCTION,
+    "tools": [*sap_odata_toolsets, *EXTRA_TOOLS],
+    "after_tool_callback": _after_tool_mark_grounded,
+    "after_model_callback": _after_model_grounding_gate,
+}
+if _GENERATE_CONTENT_CONFIG is not None:
+    _AGENT_KWARGS["generate_content_config"] = _GENERATE_CONTENT_CONFIG
+
+root_agent = LlmAgent(**_AGENT_KWARGS)
 

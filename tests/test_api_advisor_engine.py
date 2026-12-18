@@ -99,3 +99,55 @@ def test_sap_oauth_scope_char40_formula_across_all_catalogs():
     assert checked_md >= 10
 
 
+def test_out_of_catalog_sap_modules_abstain_with_guidance():
+    """Out-of-catalog SAP modules must return apis=[] + api.sap.com + T-code guidance (never guess Sales/PO)."""
+    cases = [
+        ("Treasury FX hedge accounting and mark-to-market derivatives valuation in TRM", "/nTPM13"),
+        ("Manage RE-FX real estate lease contracts under IFRS 16 and ASC 842", "/nRECN"),
+        ("Monitor SAP EWM warehouse tasks, wave picking, and handling unit RF queues", "/n/SCWM/MON"),
+        ("Review FI-AA fixed asset depreciation runs and asset retirement balances", "/nAW01N"),
+        ("Audit SAP HCM employee payroll calculations and SuccessFactors compensation", "/nPA20"),
+    ]
+    for prompt, expected_tcode in cases:
+        res = aae.discover_apis_offline(prompt, sap_edition="SAP S/4HANA")
+        assert res["apis"] == [], f"Expected honest abstention (apis=[]) for: {prompt}, got {res['apis']}"
+        assert res["low_confidence"] is True
+        vg = res.get("verification_guidance")
+        assert isinstance(vg, dict)
+        assert vg["api_hub_url"].startswith("https://api.sap.com/search?searchterm=")
+        assert expected_tcode in vg["sap_tcodes"]
+        assert len(vg["steps"]) >= 2
+
+
+def test_unrecognized_generic_prompt_abstains_without_fallback_apis():
+    """Generic non-SAP prompts must NOT silently inject business_partner/sales_order/purchase_order."""
+    res = aae.discover_apis_offline(
+        "Manage office cafeteria lunch menu, parking spot booking, and employee shuttle service.",
+        sap_edition="SAP S/4HANA",
+    )
+    assert res["apis"] == []
+    assert res["low_confidence"] is True
+    vg = res.get("verification_guidance")
+    assert isinstance(vg, dict)
+    assert vg["api_hub_url"].startswith("https://api.sap.com/search?searchterm=")
+    assert "/n/IWFND/MAINT_SERVICE" in vg["sap_tcodes"]
+
+
+def test_normalize_discovered_payload_accepts_honest_empty_apis():
+    """Deep AI Discovery returning apis=[] must normalize cleanly with verification_guidance."""
+    res = aae.normalize_discovered_payload(
+        {
+            "suggested_name": "Treasury FX Hedge Valuation",
+            "suggested_industry": "SAP TRM",
+            "customizing_notes": ["Verify released TRM OData APIs on api.sap.com."],
+            "apis": [],
+        },
+        description="Treasury FX hedge valuation in SAP TRM",
+        sap_edition="SAP S/4HANA",
+        source="cloud_shell_vertex_ai",
+    )
+    assert res["ok"] is True
+    assert res["apis"] == []
+    assert res["low_confidence"] is True
+    assert isinstance(res.get("verification_guidance"), dict)
+    assert res["verification_guidance"]["api_hub_url"].startswith("https://api.sap.com/search?searchterm=")

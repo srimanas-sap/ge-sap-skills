@@ -79,6 +79,8 @@ def main() -> None:
     autonomy_mode = os.environ.get("AUTONOMY_MODE", "read_only").strip().lower()
     autonomous_max_amount = os.environ.get("AUTONOMOUS_MAX_AMOUNT", "5000").strip()
     log_prompt_preview = "true" if os.environ.get("LOG_PROMPT_PREVIEW", "false").strip().lower() == "true" else "false"
+    strict_grounded_only = "true" if os.environ.get("STRICT_GROUNDED_ONLY", "false").strip().lower() == "true" else "false"
+    agent_temperature = os.environ.get("AGENT_TEMPERATURE", "").strip()
     grounding_ds = str(os.environ.get("GROUNDING_DATA_STORE_ID") or file_cfg.get("grounding_data_store_id") or "").strip()
     enable_memory_bank = os.environ.get("ENABLE_MEMORY_BANK", "true").strip().lower() != "false"
     vertex_api_version = os.environ.get("VERTEX_API_VERSION", "v1beta1")
@@ -107,6 +109,9 @@ def main() -> None:
     os.environ["AUTONOMY_MODE"] = autonomy_mode
     os.environ["AUTONOMOUS_MAX_AMOUNT"] = autonomous_max_amount
     os.environ["LOG_PROMPT_PREVIEW"] = log_prompt_preview
+    os.environ["STRICT_GROUNDED_ONLY"] = strict_grounded_only
+    if agent_temperature:
+        os.environ["AGENT_TEMPERATURE"] = agent_temperature
     if grounding_ds:
         os.environ["GROUNDING_DATA_STORE_ID"] = grounding_ds
     if agent_description:
@@ -138,8 +143,11 @@ def main() -> None:
         "AUTONOMY_MODE": autonomy_mode,
         "AUTONOMOUS_MAX_AMOUNT": autonomous_max_amount,
         "LOG_PROMPT_PREVIEW": log_prompt_preview,
+        "STRICT_GROUNDED_ONLY": strict_grounded_only,
         "GOOGLE_CLOUD_AGENT_ENGINE_ENABLE_TELEMETRY": os.environ.get("ENABLE_TELEMETRY", "true"),
     }
+    if agent_temperature:
+        runtime_env["AGENT_TEMPERATURE"] = agent_temperature
     if is_ecc_rfc:
         runtime_env.update({
             "CONNECTION_PROJECT": conn_project,
