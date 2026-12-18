@@ -45,20 +45,33 @@ Private Cloud Run (0% allUsers)
 
 ## Quickstart: Deploy in 4 Simple Steps
 
-### Step 1 — Launch **GE ↔ SAP Setup Studio**
+### Step 1 — Clone the Repo & Launch **GE ↔ SAP Setup Studio**
 
-Choose **Option 1A** (recommended — gives your team a permanent Cloud Run URL + live `/governance` cockpit) or **Option 1B** (30-second local preview with zero cloud resources).
-
-#### Option 1A: Self-Host Setup Studio + Live `/governance` Cockpit on Your Own Cloud Run *(Recommended)*
-
-Run in **Google Cloud Shell** (replace `<YOUR_PROJECT_ID>` and choose your preferred access gate):
+First, clone the repository on your **laptop** or in **Google Cloud Shell**:
 
 ```bash
 git clone --depth 1 https://github.com/srimanas-sap/ge-sap-skills.git ~/ge-sap-studio-src
 cd ~/ge-sap-studio-src
+```
 
-# Choose ONE access mode for your Studio UI:
+Then choose **Option 1A** *(fastest — 30 seconds, zero cloud resources)* or **Option 1B** *(hosted team URL on Cloud Run + live `/governance` cockpit)*:
 
+#### Option 1A: Run Setup Studio Locally or in Cloud Shell Web Preview *(Fastest · Zero Cloud Infra)*
+
+```bash
+# On your local laptop (macOS / Linux) — opens http://127.0.0.1:8765 automatically:
+python3 setup-wizard/server.py --open
+
+# OR inside Google Cloud Shell — then click "Web Preview" → "Preview on port 8080":
+python3 setup-wizard/server.py --port 8080
+```
+*(Uses Python standard library only — zero `pip install` required.)*
+
+#### Option 1B: Deploy Setup Studio + Live `/governance` Cockpit to Your Own Cloud Run *(Shared Team URL)*
+
+Run in **Google Cloud Shell** (replace `<YOUR_PROJECT_ID>` and choose ONE access gate):
+
+```bash
 # Mode 1 (Corporate Org — Recommended): Native Cloud Run IAP (0% public internet exposure)
 bash setup-wizard/deploy_setup_studio.sh \
   --project <YOUR_PROJECT_ID> \
@@ -82,21 +95,13 @@ bash setup-wizard/deploy_setup_studio.sh \
 
 > **Least-Privilege by Design**: Without `--governance-bq-project`, Setup Studio runs with **0 project IAM roles**. Adding `--governance-bq-project` grants strictly `roles/bigquery.jobUser` + **dataset-only `READER`** on `sap_mcp_governance` (0% access to any other BigQuery dataset).
 >
-> **Updating Setup Studio later (preserving your existing auth/secrets):**
+> **Updating your hosted Setup Studio later (keeps existing auth & secrets):**
 > ```bash
 > git -C ~/ge-sap-studio-src pull --ff-only \
 >   && bash ~/ge-sap-studio-src/setup-wizard/deploy_setup_studio.sh \
 >        --project <YOUR_PROJECT_ID> --region us-central1 --preserve-auth \
 >        --governance-bq-project <YOUR_PROJECT_ID> --governance-bq-dataset sap_mcp_governance
 > ```
-
-#### Option 1B: Run Locally or in Cloud Shell Web Preview *(Zero Cloud Infra · 30 Seconds)*
-
-```bash
-git clone --depth 1 https://github.com/srimanas-sap/ge-sap-skills.git
-cd ge-sap-skills
-python3 setup-wizard/server.py --open   # Opens http://127.0.0.1:8765 (zero pip installs required)
-```
 
 ---
 
@@ -138,9 +143,13 @@ Open your Setup Studio URL and walk through the 5 tabs:
 
 ---
 
-### Step 3 — Deploy Your Private SAP Agent in Cloud Shell
+### Step 3 — Upload the `.tar.gz` Bundle to Cloud Shell & Deploy Your SAP Agent
 
-Upload `<usecase>-cloudshell-bundle.tar.gz` to Google Cloud Shell (top-right `⋮` → *Upload*) and run:
+Once you download `<usecase>-cloudshell-bundle.tar.gz` from **Tab 5** of Setup Studio:
+
+1. Open **Google Cloud Shell** (`https://shell.cloud.google.com`) in your target GCP project.
+2. Click the top-right **`⋮` (More) → Upload → Choose Files**, and select `<usecase>-cloudshell-bundle.tar.gz` (it uploads straight into `~/`).
+3. Extract the bundle and run the preflight + 4 staged deployment commands:
 
 ```bash
 mkdir -p ~/ge-sap-deploy && tar -xzf ~/<usecase>-cloudshell-bundle.tar.gz -C ~/ge-sap-deploy
@@ -153,9 +162,9 @@ bash preflight_sap.sh
 # 2. Deploy in 4 clean, auditable stages (or use terraform/ for GitOps IaC):
 bash deploy_commands.sh --stage bootstrap   # Enable APIs, verify Secret Manager & IAM
 bash deploy_commands.sh --stage mcp         # Build & deploy PRIVATE Cloud Run MCP + BigQuery Sink + Monitoring
-# (Optional — if you enabled Apigee MCP Proxy in Step 4):
+# (Optional — if you enabled Apigee MCP Proxy in Tab 4):
 # bash deploy_apigee_proxy.sh
-bash deploy_commands.sh --stage agent       # Deploy Vertex AI Agent Engine ADK Specialist
+bash deploy_commands.sh --stage agent       # Deploy Vertex AI Agent Engine ADK Specialist (optional: prefix STRICT_GROUNDED_ONLY=true)
 bash deploy_commands.sh --stage frontdoor   # Register OAuth & publish agent into Gemini Enterprise
 ```
 
