@@ -312,15 +312,22 @@ def render_basis_handoff(params: dict[str, Any]) -> str:
     read_only_slugs: list[str] = []
     write_slugs: list[str] = []
     sicf_odata_paths: list[str] = []
+    long_sicf_services: list[str] = []
+    cds_services: list[str] = []
     for api in apis:
+        svc_name = str(api.get("service_name") or "").strip()
+        if len(svc_name) > 15 and svc_name not in long_sicf_services:
+            long_sicf_services.append(svc_name)
+        if svc_name.upper().endswith("_CDS") and svc_name not in cds_services:
+            cds_services.append(svc_name)
         enabled_mark = "Confirmed Enabled" if api.get("enabled_in_sap") else "Pending Basis Activation"
         verbs_list = ["read"] if autonomy_mode == "read_only" else [str(v).strip().lower() for v in (api.get("verbs") or ["read"]) if str(v).strip()]
         has_write = any(v in ("create", "update", "delete", "call") for v in verbs_list)
         actvt_col = "`ACTVT 01/02/03`" if has_write else "`ACTVT 03`"
         if has_write:
-            write_slugs.append(f"`{api.get('service_name') or api.get('slug')}` ({', '.join(verbs_list)})")
+            write_slugs.append(f"`{svc_name or api.get('slug')}` ({', '.join(verbs_list)})")
         else:
-            read_only_slugs.append(f"`{api.get('service_name') or api.get('slug')}`")
+            read_only_slugs.append(f"`{svc_name or api.get('slug')}`")
 
         pfcg_cell = str(api.get("pfcg_objects") or "S_SERVICE, S_SCOPE").strip()
         odata_path = str(api.get("odata_path") or "").strip()
@@ -334,8 +341,9 @@ def render_basis_handoff(params: dict[str, Any]) -> str:
             if opt == "basic_sbx"
             else f"`{api.get('oauth_scope', '')}`"
         )
+        sicf_flag = "<br>*(⚠️ >15 chars: switch `/nSICF` Handler)*" if (opt == "nobtp" and len(svc_name) > 15) else ""
         api_rows.append(
-            f"| `{api.get('slug', '')}` | `{api.get('service_name', '')}` | "
+            f"| `{api.get('slug', '')}` | `{svc_name}`{sicf_flag} | "
             f"{path_cell} | {scope_cell} | `{pfcg_cell}` | "
             f"{', '.join(verbs_list)} ({actvt_col}) | {enabled_mark} |"
         )
@@ -352,6 +360,59 @@ def render_basis_handoff(params: dict[str, Any]) -> str:
 
     clean_core_policy = str(uc.get("clean_core_policy") or "allow_tier1_z_wrappers").strip().lower()
     custom_z_apis = [a.get("service_name", "") for a in apis if is_custom_z_service(str(a.get("service_name") or ""))]
+
+    if opt == "nobtp":
+        long_list = (
+            ", ".join(f"`{s}`" for s in long_sicf_services)
+            if long_sicf_services
+            else "*None >15 chars in this selection — confirm `/nSICF` nodes are Active*"
+        )
+        if cds_services:
+            cds_step = (
+                f"3. **`/nSA38` → `/IWFND/R_OAUTH_SCOPES` (Pre-Activated `*_CDS` Views: "
+                f"{', '.join(f'`{s}`' for s in cds_services)})**: If any CDS scope is missing in `/nSOAUTH2`, "
+                f"run `/IWFND/R_OAUTH_SCOPES` (*Create OAuth scope for service*, Package `$TMP`).\n"
+            )
+        else:
+            cds_step = (
+                "3. **`/nSA38` → `/IWFND/R_OAUTH_SCOPES` (If Any `*_CDS` Scope Missing)**: "
+                "Run only if a pre-activated CDS view does not appear in `/nSOAUTH2`.\n"
+            )
+        quick_runbook = f"""## 0. SAP Basis Admin Quick-Start Runbook (Execution Order)
+
+Follow these 5 SAP T-Code steps in order (~15–20 mins total) — then fill in the **Reply Table in Section 5**:
+
+1. **`/n/IWFND/MAINT_SERVICE` (Activate OData + OAuth Scopes)**: Add/activate the **{len(apis)}** service(s) in Section 1 and check **"Enable OAuth for Service"** so SAP registers each `CHAR 40` scope (`Z<Service[:34]>_<ver>`) in `OA2_SD_SC`.
+2. **`/nSICF` — REQUIRED Handler Fix for `>15-char` Services** ({long_list}):
+   - Newly activated `>15-char` services receive an auto-shortened ICF Service Name (`S4H1000...` with `Altern. Name`), which causes **`HTTP 401 authentication_failed`** under the default `OAT` handler even when all scopes are granted in `OA2_SR_CTX_SC`.
+   - **Action**: For each `>15-char` service above, open **`/nSICF`** → navigate to `/sap/opu/odata/sap/<service>` → **Change** → **Handler List** → replace `/IWFND/CL_SODATA_HTTP_HNDL_OAT` with **`/IWFND/CL_SODATA_HTTP_HANDLER`** → **Save**.
+{cds_step}4. **`/nSU01` + `/nSOAUTH2` + `/nPFCG`**: Create OAuth Client (`USTYP = B`, Redirect URI `https://vertexaisearch.cloud.google.com/oauth-redirect`), assign all Section 1 scopes, grant business user `/nPFCG` role (`S_SERVICE`, `S_SCOPE`, functional objects), and create minimal startup `$metadata` user.
+5. **`/nSTRUST` & Ticket Reply**: Export public SSL cert (if internal CA), store secrets directly in Google Secret Manager *(zero passwords in email/tickets)*, and return the non-secret values in **Section 5**."""
+    elif opt == "btp_pp":
+        quick_runbook = f"""## 0. SAP Basis & BTP Admin Quick-Start Runbook (Execution Order)
+
+1. **`/n/IWFND/MAINT_SERVICE` + `/nSICF`**: Activate all **{len(apis)}** OData service(s) in Section 1 and confirm `/nSICF` nodes are **Active**.
+2. **`/nPFCG` + `/nSU01`**: Assign `S_SERVICE` + functional objects to named users and confirm each user's **`/nSU01` E-Mail Address** exactly matches their BTP/IAS login e-mail.
+3. **SAP BTP & Cloud Connector**: Configure XSUAA Redirect URI (`https://vertexaisearch.cloud.google.com/oauth-redirect`), BTP Destination (`{auth.get('btp_destination_name') or 'S4HANA_PP'}`), and Cloud Connector `CERTRULE` mapping.
+4. **Ticket Reply**: Store XSUAA & Destination secrets in Google Secret Manager and return the non-secret endpoints in **Section 5**."""
+    elif opt == "basic_sbx":
+        quick_runbook = f"""## 0. SAP Sandbox Quick-Start Runbook (Non-Production PoC Only)
+
+1. **`/n/IWFND/MAINT_SERVICE` + `/nSICF`**: Activate the **{len(apis)}** OData service(s) in Section 1 and verify `/nSICF` nodes are **Active** *(no `/nSOAUTH2` needed)*.
+2. **`/nSU01` + `/nPFCG`**: Create read-only SBX user `{auth.get('sap_metadata_user') or '<SAP_SBX_USER>'}` with `ACTVT = 03` (Display) only.
+3. **`/nSTRUST` & Reply**: Export public SSL cert (if internal CA), store password in Secret Manager, and fill in **Section 5**."""
+    elif opt == "joule_a2a":
+        quick_runbook = """## 0. SAP BTP / Joule Admin Quick-Start Runbook
+
+1. **SAP Joule & Agent Gateway**: Confirm SAP Joule is provisioned on SAP BTP and connected to the target S/4HANA tenant (follow [`SAP-samples/agent-interoperability`](https://github.com/SAP-samples/agent-interoperability/tree/main/02-gcp-integration)).
+2. **IAS / XSUAA Client**: Allowlist Redirect URI `https://vertexaisearch.cloud.google.com/oauth-redirect` and verify IAS Subject Name Identifier maps to corporate e-mail / SAP `SU01`.
+3. **Ticket Reply**: Store OAuth `client_secret` in Secret Manager and return the Agent Card & IAS endpoints in **Section 5**."""
+    else:
+        quick_runbook = """## 0. SAP BTP Admin Quick-Start Runbook
+
+1. **SAP Gateway + BTP MCP**: Confirm Section 1 OData services are active and exposed via Managed SAP MCP Server on SAP BTP.
+2. **XSUAA / IAS Client**: Allowlist Redirect URI `https://vertexaisearch.cloud.google.com/oauth-redirect` and store OAuth `client_secret` in Google Secret Manager.
+3. **Ticket Reply**: Return the Managed MCP URL(s) and OAuth endpoints in **Section 5**."""
 
     if opt == "app_integration_rfc":
         bapis = extract_ecc_bapi_actions(params)
@@ -384,10 +445,8 @@ Option 4 federates directly with **SAP Joule via Open A2A & SAP Agent Gateway** 
         )
         if opt == "nobtp":
             scope_note = (
-                "> **SAP `SOAUTH2` & `/nSICF` Notes (Live S/4HANA Verified)**:\n"
-                "> 1. **Exact Scope Naming (`CHAR 40`)**: Check **\"Enable OAuth for Service\"** in `/n/IWFND/MAINT_SERVICE` so SAP registers `Z<ServiceName[:34]>_<ver>` (max 40 chars) in `OA2_SD_SC`. Confirm exact IDs in `/nSOAUTH2` → *Scope Assignment*.\n"
-                "> 2. **Pre-Activated `*_CDS` Services**: If a pre-activated CDS view (e.g. `C_TRIALBALANCE_CDS`) does not appear in `/nSOAUTH2`, run **`/nSA38` → `/IWFND/R_OAUTH_SCOPES`** (`Service Doc. Identifier = ZC_TRIALBALANCE_CDS_0001`, *Create OAuth scope for service*, Package `$TMP`).\n"
-                "> 3. **`/nSICF` `Altern. Name` Gotcha (>15-char services)**: If a newly activated service gets an auto-generated ICF Service Name (e.g. `S4H1000...` with `Altern. Name: api_companycode_srv`) and returns `HTTP 401 authentication_failed` even with valid scopes in `OA2_SR_CTX_SC`, open `/nSICF` → **Handler List** and switch `/IWFND/CL_SODATA_HTTP_HNDL_OAT` to **`/IWFND/CL_SODATA_HTTP_HANDLER`** so the parent `/sap/opu/odata` OAuth handler resolves the external URL cleanly."
+                "> **Important for Basis**: Confirm exact `CHAR 40` scope IDs in `/nSOAUTH2` → *Scope Assignment* (`OA2_SD_SC`). "
+                "If your backend uses a different scope ID (e.g. `_0002` or custom namespace), note it in **Section 5** so the AI team can update it via `✎` in Setup Studio Step 1."
             )
         elif opt == "btp_pp":
             scope_note = "> **SAP BTP Principal Propagation Note**: Activate each OData service in `/n/IWFND/MAINT_SERVICE` (v2) or `/n/IWFND/V4_ADMIN` (v4) and confirm `/nSICF` is **Active**. If propagating users via Cloud Connector X.509 (`CERTRULE`), S/4HANA enforces `S_SERVICE` + functional `PFCG` objects (no NetWeaver `/nSOAUTH2` `S_SCOPE` needed). `S_SCOPE` is only required if your BTP Destination uses `OAuth2SAMLBearerAssertion` directly against S/4HANA `/nSOAUTH2`."
@@ -482,10 +541,19 @@ Please activate the following OData services and confirm their **`/nSICF`** node
 4. **Google Secret Manager Targets (Zero Plaintext in Email/Git/Chat)**:
    - OAuth Client Secret → Secret Manager secret: **`{auth.get('oauth_client_secret_gsm_name') or 'sap-oauth-client-secret'}`**
    - Startup `$metadata` Password → Secret Manager secret: **`{auth.get('sap_metadata_password_gsm_secret') or 'sap-metadata-password'}`**"""
-        return_checklist = """- [ ] Confirmed SAP **Base URL** (`https://<sap-icm-host>:<port>`), **SAP Client** (`3-digit`), and **Cert CN / SAN** (`SAP_VHOST`)
-- [ ] Confirmed **OAuth 2.0 Client ID**, browser-reachable **Authorize URL**, **Token URL**, and exact **`/nSOAUTH2` scope IDs**
-- [ ] Exported **public X.509 certificate** (`.pem`/`.crt` from `/nSTRUST`, if internal CA)
-- [ ] Confirmed OAuth `client_secret` and `$metadata` user password are stored directly in **Google Secret Manager** *(never sent in email/chat)*"""
+        return_checklist = f"""Copy-paste this table into your ticket reply *(never paste passwords or `client_secret` — store secrets directly in Google Secret Manager)*:
+
+| Field Needed by Cloud / AI Team | Expected Format / Notes | Basis Confirmed Value |
+| :--- | :--- | :--- |
+| **SAP Base URL (Internal ICM)** | `https://<sap-icm-host>:<port>` | `{auth.get('sap_base_url') or 'TBD'}` |
+| **SAP Client (3-digit)** | e.g. `100` | `{auth.get('sap_client') or 'TBD'}` |
+| **TLS Cert CN / SAN (`SAP_VHOST`)** | From `/nSTRUST` public cert *(or Public CA)* | `{'Public Trusted CA' if auth.get('use_public_ca') else (auth.get('sap_vhost') or 'TBD')}` |
+| **OAuth 2.0 Client ID** | From `/nSOAUTH2` | `{auth.get('oauth_client_id') or 'TBD'}` |
+| **OAuth Authorize URL (Browser Edge)** | `https://<edge-host>/sap/bc/sec/oauth2/authorize` | `{auth.get('oauth_authorize_url') or 'TBD'}` |
+| **OAuth Token URL** | `https://<edge-host>/sap/bc/sec/oauth2/token` | `{auth.get('oauth_token_url') or 'TBD'}` |
+| **Confirmed `/nSOAUTH2` Scope IDs** | Confirm defaults in Section 1 or list overrides | `TBD` |
+| **`>15-char` `/nSICF` Handler Check** | Confirmed `/IWFND/CL_SODATA_HTTP_HANDLER` saved | `[ ] Confirmed` |
+| **Secrets Stored in Secret Manager** | `{auth.get('oauth_client_secret_gsm_name') or 'sap-oauth-client-secret'}` + `{auth.get('sap_metadata_password_gsm_secret') or 'sap-metadata-password'}` | `[ ] Stored` |"""
     elif opt == "btp_pp":
         oauth_section = f"""### Path 2 — SAP BTP Principal Propagation (`XSUAA` + Destination + Cloud Connector)
 1. **SAP BTP `XSUAA` (`xs-security.json`)**:
@@ -561,6 +629,10 @@ Please activate the following OData services and confirm their **`/nSICF`** node
 **Integration Architecture**: {opt_labels.get(opt, opt)}  
 **Autonomy & Access Mode**: {actvt_text}  
 **API Activation Status**: {'All selected APIs confirmed enabled in SAP (Live Deploy Ready)' if params.get('all_apis_enabled') else 'Pending Basis confirmation (Offline Dry-Run Ready)'}
+
+---
+
+{quick_runbook}
 
 ---
 
@@ -1833,6 +1905,29 @@ def validate_scaffold(target_dir: pathlib.Path, params: dict[str, Any]) -> dict[
                 "100% SAP-released standard OData APIs (0 custom Z*/Y* wrappers)."
                 if not custom_z
                 else f"Blocked by strict_standard_only Clean Core policy: remove custom Z*/Y* service(s) {', '.join(custom_z)} or switch policy to Tier-1 Governed Z* Wrappers."
+            ),
+        })
+
+    # Check 0b: SAP OAuth Scope Syntax & OA2_SD_SC CHAR 40 Guardrail
+    if opt in ("nobtp", "btp_pp", "sap_mcp_btp") and apis:
+        scope_errors: list[str] = []
+        for api in apis:
+            svc_label = str(api.get("service_name") or api.get("slug") or "api").strip()
+            sc = str(api.get("oauth_scope") or "").strip()
+            if not sc:
+                scope_errors.append(f"{svc_label}: blank oauth_scope")
+            elif re.search(r"\s", sc) or not re.fullmatch(r"[A-Za-z0-9_./:-]+", sc):
+                scope_errors.append(f"{svc_label}: invalid characters/spaces in '{sc}'")
+            elif opt == "nobtp" and len(sc) > 40:
+                scope_errors.append(f"{svc_label}: '{sc}' is {len(sc)} chars (exceeds SAP OA2_SD_SC CHAR 40 max)")
+        checks.append({
+            "name": "SAP OAuth Scope Syntax & CHAR 40 Guardrail",
+            "passed": len(scope_errors) == 0,
+            "detail": (
+                f"Verified {len(apis)} OAuth scope(s) conform to SAP syntax"
+                + (" & OA2_SD_SC CHAR 40 limit." if opt == "nobtp" else ".")
+                if not scope_errors
+                else "Invalid OAuth scope(s): " + "; ".join(scope_errors)
             ),
         })
 

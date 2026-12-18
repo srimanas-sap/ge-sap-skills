@@ -67,6 +67,7 @@ function createInitialState() {
     step: 1,
     activePreviewTab: 'install_params',
     agentModelCustom: false,
+    editingScopeIdx: null,
     useCaseId: defaultUc.id,
     customUseCaseName: defaultUc.name,
     customIndustry: defaultUc.industry,
@@ -777,13 +778,19 @@ function buildBasisHandoffPreview(params) {
   const readOnlySlugs = [];
   const writeSlugs = [];
   const sicfPaths = [];
-  const rows = (params.apis || [])
+  const apis = params.apis || [];
+  const longSicfServices = [];
+  const cdsServices = [];
+  const rows = apis
     .map((a) => {
+      const svcName = String(a.service_name || '').trim();
+      if (svcName.length > 15 && !longSicfServices.includes(svcName)) longSicfServices.push(svcName);
+      if (svcName.toUpperCase().endsWith('_CDS') && !cdsServices.includes(svcName)) cdsServices.push(svcName);
       const verbs = autonomyMode === 'read_only' ? ['read'] : a.verbs || ['read'];
       const hasWrite = verbs.some((v) => ['create', 'update', 'delete', 'call'].includes(v));
       const actvtCol = hasWrite ? '`ACTVT 01/02/03`' : '`ACTVT 03`';
-      if (hasWrite) writeSlugs.push(`\`${a.service_name || a.slug}\` (${verbs.join(', ')})`);
-      else readOnlySlugs.push(`\`${a.service_name || a.slug}\``);
+      if (hasWrite) writeSlugs.push(`\`${svcName || a.slug}\` (${verbs.join(', ')})`);
+      else readOnlySlugs.push(`\`${svcName || a.slug}\``);
       const pfcgStr = (a.pfcg_objects || 'S_SERVICE, S_SCOPE').trim();
       pfcgStr.split(',').forEach((o) => {
         const clean = o.trim();
@@ -795,7 +802,8 @@ function buildBasisHandoffPreview(params) {
         `\`${a.odata_path}\`` +
         (opt === 'btp_pp' && apimOverride && apimOverride !== a.odata_path ? ` *(APIM: \`${apimOverride}\`)*` : '');
       const scopeCell = opt === 'basic_sbx' ? '*(N/A — SBX Basic Auth)*' : `\`${a.oauth_scope}\``;
-      return `| \`${a.slug}\` | \`${a.service_name}\` | ${pathCell} | ${scopeCell} | \`${pfcgStr}\` | ${verbs.join(', ')} (${actvtCol}) | ${
+      const sicfFlag = opt === 'nobtp' && svcName.length > 15 ? '<br>*(⚠️ >15 chars: switch `/nSICF` Handler)*' : '';
+      return `| \`${a.slug}\` | \`${svcName}\`${sicfFlag} | ${pathCell} | ${scopeCell} | \`${pfcgStr}\` | ${verbs.join(', ')} (${actvtCol}) | ${
         a.enabled_in_sap ? 'Confirmed Enabled' : 'Pending Basis Activation'
       } |`;
     })
@@ -804,6 +812,51 @@ function buildBasisHandoffPreview(params) {
   const pfcgSummary = pfcgObjects.length ? pfcgObjects.map((o) => `\`${o}\``).join(', ') : '`S_SERVICE`, `S_SCOPE`';
   const notes = (uc.customizing_notes || []).map((n) => `- ${n}`).join('\n') || '- Verify org-level PFCG restrictions (`BUKRS`, `VKORG`, `WERKS`).';
   const eccNote = uc.ecc_equivalent || 'Wrap corresponding `BAPI_*` / RFC function modules in `/nSEGW` or `@OData.publish: true` CDS views.';
+
+  let quickRunbook = '';
+  if (opt === 'nobtp') {
+    const longList = longSicfServices.length
+      ? longSicfServices.map((s) => `\`${s}\``).join(', ')
+      : '*None >15 chars in this selection — confirm `/nSICF` nodes are Active*';
+    const cdsStep = cdsServices.length
+      ? `3. **\`/nSA38\` → \`/IWFND/R_OAUTH_SCOPES\` (Pre-Activated \`*_CDS\` Views: ${cdsServices.map((s) => `\`${s}\``).join(', ')})**: If any CDS scope is missing in \`/nSOAUTH2\`, run \`/IWFND/R_OAUTH_SCOPES\` (*Create OAuth scope for service*, Package \`$TMP\`).\n`
+      : `3. **\`/nSA38\` → \`/IWFND/R_OAUTH_SCOPES\` (If Any \`*_CDS\` Scope Missing)**: Run only if a pre-activated CDS view does not appear in \`/nSOAUTH2\`.\n`;
+    quickRunbook = `## 0. SAP Basis Admin Quick-Start Runbook (Execution Order)
+
+Follow these 5 SAP T-Code steps in order (~15–20 mins total) — then fill in the **Reply Table in Section 5**:
+
+1. **\`/n/IWFND/MAINT_SERVICE\` (Activate OData + OAuth Scopes)**: Add/activate the **${apis.length}** service(s) in Section 1 and check **"Enable OAuth for Service"** so SAP registers each \`CHAR 40\` scope (\`Z<Service[:34]>_<ver>\`) in \`OA2_SD_SC\`.
+2. **\`/nSICF\` — REQUIRED Handler Fix for \`>15-char\` Services** (${longList}):
+   - Newly activated \`>15-char\` services receive an auto-shortened ICF Service Name (\`S4H1000...\` with \`Altern. Name\`), which causes **\`HTTP 401 authentication_failed\`** under the default \`OAT\` handler even when all scopes are granted in \`OA2_SR_CTX_SC\`.
+   - **Action**: For each \`>15-char\` service above, open **\`/nSICF\`** → navigate to \`/sap/opu/odata/sap/<service>\` → **Change** → **Handler List** → replace \`/IWFND/CL_SODATA_HTTP_HNDL_OAT\` with **\`/IWFND/CL_SODATA_HTTP_HANDLER\`** → **Save**.
+${cdsStep}4. **\`/nSU01\` + \`/nSOAUTH2\` + \`/nPFCG\`**: Create OAuth Client (\`USTYP = B\`, Redirect URI \`${REDIRECT_URI}\`), assign all Section 1 scopes, grant business user \`/nPFCG\` role (\`S_SERVICE\`, \`S_SCOPE\`, functional objects), and create minimal startup \`$metadata\` user.
+5. **\`/nSTRUST\` & Ticket Reply**: Export public SSL cert (if internal CA), store secrets directly in Google Secret Manager *(zero passwords in email/tickets)*, and return the non-secret values in **Section 5**.`;
+  } else if (opt === 'btp_pp') {
+    quickRunbook = `## 0. SAP Basis & BTP Admin Quick-Start Runbook (Execution Order)
+
+1. **\`/n/IWFND/MAINT_SERVICE\` + \`/nSICF\`**: Activate all **${apis.length}** OData service(s) in Section 1 and confirm \`/nSICF\` nodes are **Active**.
+2. **\`/nPFCG\` + \`/nSU01\`**: Assign \`S_SERVICE\` + functional objects to named users and confirm each user's **\`/nSU01\` E-Mail Address** exactly matches their BTP/IAS login e-mail.
+3. **SAP BTP & Cloud Connector**: Configure XSUAA Redirect URI (\`${REDIRECT_URI}\`), BTP Destination (\`${auth.btp_destination_name || 'S4HANA_PP'}\`), and Cloud Connector \`CERTRULE\` mapping.
+4. **Ticket Reply**: Store XSUAA & Destination secrets in Google Secret Manager and return the non-secret endpoints in **Section 5**.`;
+  } else if (opt === 'basic_sbx') {
+    quickRunbook = `## 0. SAP Sandbox Quick-Start Runbook (Non-Production PoC Only)
+
+1. **\`/n/IWFND/MAINT_SERVICE\` + \`/nSICF\`**: Activate the **${apis.length}** OData service(s) in Section 1 and verify \`/nSICF\` nodes are **Active** *(no \`/nSOAUTH2\` needed)*.
+2. **\`/nSU01\` + \`/nPFCG\`**: Create read-only SBX user \`${auth.sap_metadata_user || '<SAP_SBX_USER>'}\` with \`ACTVT = 03\` (Display) only.
+3. **\`/nSTRUST\` & Reply**: Export public SSL cert (if internal CA), store password in Secret Manager, and fill in **Section 5**.`;
+  } else if (opt === 'joule_a2a') {
+    quickRunbook = `## 0. SAP BTP / Joule Admin Quick-Start Runbook
+
+1. **SAP Joule & Agent Gateway**: Confirm SAP Joule is provisioned on SAP BTP and connected to the target S/4HANA tenant (follow [\`SAP-samples/agent-interoperability\`](https://github.com/SAP-samples/agent-interoperability/tree/main/02-gcp-integration)).
+2. **IAS / XSUAA Client**: Allowlist Redirect URI \`${REDIRECT_URI}\` and verify IAS Subject Name Identifier maps to corporate e-mail / SAP \`SU01\`.
+3. **Ticket Reply**: Store OAuth \`client_secret\` in Secret Manager and return the Agent Card & IAS endpoints in **Section 5**.`;
+  } else {
+    quickRunbook = `## 0. SAP BTP Admin Quick-Start Runbook
+
+1. **SAP Gateway + BTP MCP**: Confirm Section 1 OData services are active and exposed via Managed SAP MCP Server on SAP BTP.
+2. **XSUAA / IAS Client**: Allowlist Redirect URI \`${REDIRECT_URI}\` and store OAuth \`client_secret\` in Google Secret Manager.
+3. **Ticket Reply**: Return the Managed MCP URL(s) and OAuth endpoints in **Section 5**.`;
+  }
 
   let section1 = '';
   if (opt === 'joule_a2a') {
@@ -824,7 +877,7 @@ Option 4 federates directly with **SAP Joule via Open A2A & SAP Agent Gateway** 
         : 'OAuth Scope';
     const scopeNote =
       opt === 'nobtp'
-        ? '> **SAP `SOAUTH2` & `/nSICF` Notes (Live S/4HANA Verified)**:\n> 1. **Exact Scope Naming (`CHAR 40`)**: Check **"Enable OAuth for Service"** in `/n/IWFND/MAINT_SERVICE` so SAP registers `Z<ServiceName[:34]>_<ver>` (max 40 chars) in `OA2_SD_SC`. Confirm exact IDs in `/nSOAUTH2` → *Scope Assignment*.\n> 2. **Pre-Activated `*_CDS` Services**: If a pre-activated CDS view (e.g. `C_TRIALBALANCE_CDS`) does not appear in `/nSOAUTH2`, run **`/nSA38` → `/IWFND/R_OAUTH_SCOPES`** (`Service Doc. Identifier = ZC_TRIALBALANCE_CDS_0001`, *Create OAuth scope for service*, Package `$TMP`).\n> 3. **`/nSICF` `Altern. Name` Gotcha (>15-char services)**: If a newly activated service gets an auto-generated ICF Service Name (e.g. `S4H1000...` with `Altern. Name: api_companycode_srv`) and returns `HTTP 401 authentication_failed` even with valid scopes in `OA2_SR_CTX_SC`, open `/nSICF` → **Handler List** and switch `/IWFND/CL_SODATA_HTTP_HNDL_OAT` to **`/IWFND/CL_SODATA_HTTP_HANDLER`** so the parent `/sap/opu/odata` OAuth handler resolves the external URL cleanly.'
+        ? '> **Important for Basis**: Confirm exact `CHAR 40` scope IDs in `/nSOAUTH2` → *Scope Assignment* (`OA2_SD_SC`). If your backend uses a different scope ID (e.g. `_0002` or custom namespace), note it in **Section 5** so the AI team can update it via `✎` in Setup Studio Step 1.'
         : opt === 'btp_pp'
         ? '> **SAP BTP Principal Propagation Note**: Activate each OData service in `/n/IWFND/MAINT_SERVICE` (v2) or `/n/IWFND/V4_ADMIN` (v4) and confirm `/nSICF` is **Active**. If propagating users via Cloud Connector X.509 (`CERTRULE`), S/4HANA enforces `S_SERVICE` + functional `PFCG` objects (no NetWeaver `/nSOAUTH2` `S_SCOPE` needed). `S_SCOPE` is only required if your BTP Destination uses `OAuth2SAMLBearerAssertion` directly against S/4HANA `/nSOAUTH2`.'
         : opt === 'basic_sbx'
@@ -896,10 +949,19 @@ ${actvtBreakdown}${btpEmailLine}${metaLine}
 4. **Google Secret Manager Targets (Zero Plaintext in Email/Git/Chat)**:
    - OAuth Client Secret → Secret Manager secret: **\`${auth.oauth_client_secret_gsm_name || 'sap-oauth-client-secret'}\`**
    - Startup \`$metadata\` Password → Secret Manager secret: **\`${auth.sap_metadata_password_gsm_secret || 'sap-metadata-password'}\`**`;
-    section5 = `- [ ] Confirmed SAP **Base URL** (\`https://<sap-icm-host>:<port>\`), **SAP Client** (\`3-digit\`), and **Cert CN / SAN** (\`SAP_VHOST\`)
-- [ ] Confirmed **OAuth 2.0 Client ID**, browser-reachable **Authorize URL**, **Token URL**, and exact **\`/nSOAUTH2\` scope IDs**
-- [ ] Exported **public X.509 certificate** (\`.pem\`/\`.crt\` from \`/nSTRUST\`, if internal CA)
-- [ ] Confirmed OAuth \`client_secret\` and \`$metadata\` user password are stored directly in **Google Secret Manager** *(never sent in email/chat)*`;
+    section5 = `Copy-paste this table into your ticket reply *(never paste passwords or \`client_secret\` — store secrets directly in Google Secret Manager)*:
+
+| Field Needed by Cloud / AI Team | Expected Format / Notes | Basis Confirmed Value |
+| :--- | :--- | :--- |
+| **SAP Base URL (Internal ICM)** | \`https://<sap-icm-host>:<port>\` | \`${auth.sap_base_url || 'TBD'}\` |
+| **SAP Client (3-digit)** | e.g. \`100\` | \`${auth.sap_client || 'TBD'}\` |
+| **TLS Cert CN / SAN (\`SAP_VHOST\`)** | From \`/nSTRUST\` public cert *(or Public CA)* | \`${auth.use_public_ca ? 'Public Trusted CA' : (auth.sap_vhost || 'TBD')}\` |
+| **OAuth 2.0 Client ID** | From \`/nSOAUTH2\` | \`${auth.oauth_client_id || 'TBD'}\` |
+| **OAuth Authorize URL (Browser Edge)** | \`https://<edge-host>/sap/bc/sec/oauth2/authorize\` | \`${auth.oauth_authorize_url || 'TBD'}\` |
+| **OAuth Token URL** | \`https://<edge-host>/sap/bc/sec/oauth2/token\` | \`${auth.oauth_token_url || 'TBD'}\` |
+| **Confirmed \`/nSOAUTH2\` Scope IDs** | Confirm defaults in Section 1 or list overrides | \`TBD\` |
+| **\`>15-char\` \`/nSICF\` Handler Check** | Confirmed \`/IWFND/CL_SODATA_HTTP_HANDLER\` saved | \`[ ] Confirmed\` |
+| **Secrets Stored in Secret Manager** | \`${auth.oauth_client_secret_gsm_name || 'sap-oauth-client-secret'}\` + \`${auth.sap_metadata_password_gsm_secret || 'sap-metadata-password'}\` | \`[ ] Stored\` |`;
   } else if (opt === 'btp_pp') {
     section3 = `### Path 2 — SAP BTP Principal Propagation (\`XSUAA\` + Destination + Cloud Connector)
 1. **SAP BTP \`XSUAA\` (\`xs-security.json\`)**:
@@ -959,6 +1021,10 @@ ${actvtBreakdown}${btpEmailLine}${metaLine}
 **Autonomy & Access Mode**: ${actvtText}  
 **API Activation Status**: ${params.all_apis_enabled ? 'All selected APIs confirmed enabled in SAP (Live Deploy Ready)' : 'Pending Basis confirmation (Offline Dry-Run Ready)'}
 ${stepPreHint}
+---
+
+${quickRunbook}
+
 ---
 
 ${section1}
@@ -1149,6 +1215,16 @@ function buildAntigravityPrompt(params) {
   return `Read ${folder}/install_params.json generated by the GE <-> SAP Setup Studio and execute a parameter-driven installation using setup-wizard/apply_install_params.py and the workspace skills (integration_option="${params.integration_option}", autonomy_mode="${params.autonomy.mode}", project_id="${params.gcp.project_id || '<YOUR_GCP_PROJECT>'}"). ${modeLine}`;
 }
 
+function validateSapOauthScope(scope, opt) {
+  const s = String(scope || '').trim();
+  if (opt === 'basic_sbx' || opt === 'joule_a2a') return '';
+  if (!s) return 'OAuth Scope cannot be blank.';
+  if (/\s/.test(s)) return 'OAuth Scope cannot contain spaces.';
+  if (!/^[A-Za-z0-9_./:-]+$/.test(s)) return 'Use only letters, digits, _, -, ., /, or :.';
+  if (opt === 'nobtp' && s.length > 40) return `Exceeds SAP OA2_SD_SC CHAR 40 limit (${s.length}/40).`;
+  return '';
+}
+
 function detectSecurityWarnings(params) {
   const warnings = [];
   if (SECRET_LEAK_RE.test(JSON.stringify(params))) {
@@ -1167,6 +1243,14 @@ function detectSecurityWarnings(params) {
   for (const [label, val] of gsmChecks) {
     if (val && !GSM_NAME_RE.test(val)) {
       warnings.push(`${label} must be a Secret Manager secret name (letters, digits, hyphens, underscores only — never a raw password).`);
+    }
+  }
+  if (opt === 'nobtp' || opt === 'btp_pp' || opt === 'sap_mcp_btp') {
+    for (const a of params.apis || []) {
+      const err = validateSapOauthScope(a.oauth_scope, opt);
+      if (err) {
+        warnings.push(`Invalid OAuth Scope for ${a.service_name || a.slug}: ${err} Fix via ✎ in Step 1.`);
+      }
     }
   }
   return warnings;
@@ -1394,9 +1478,35 @@ function renderStep1() {
           ${a.entities ? `<div class="field-hint" style="margin-top:3px">${esc(a.entities)}</div>` : ''}
           ${a.reason ? `<div class="api-reason">↳ ${esc(a.reason)}</div>` : ''}
         </td>
-        <td style="width:33%">
-          <input type="text" class="mono api-scope-input" data-edit-api-scope="${idx}" value="${esc(a.oauth_scope || '')}"
-            title="Editable SAP OAuth 2.0 Scope ID (CHAR 40 default: Z<Service[:34]>_0001)">
+        <td style="width:34%">
+          ${(() => {
+            const scopeVal = String(a.oauth_scope || '');
+            const scopeErr = a.selected ? validateSapOauthScope(scopeVal, state.integrationOption) : '';
+            if (state.editingScopeIdx === idx) {
+              return `
+                <div class="scope-cell-wrap">
+                  <input type="text" class="mono api-scope-input ${scopeErr ? 'invalid' : ''}" data-edit-api-scope="${idx}"
+                    maxlength="40" value="${esc(scopeVal)}" placeholder="ZAPI_SERVICE_0001"
+                    title="SAP OA2_SD_SC CHAR 40 OAuth Scope ID (max 40 chars, no spaces)">
+                  <button type="button" class="icon-edit-btn done" data-finish-edit-scope="${idx}" title="Save OAuth Scope (Enter)">
+                    <span class="material-symbols-outlined">check</span>
+                  </button>
+                </div>
+                <div class="scope-char-meta">
+                  <span>Match exact <code>/nSOAUTH2</code> Scope ID</span>
+                  <span class="mono">${scopeVal.length}/40</span>
+                </div>
+                ${scopeErr ? `<div class="scope-error-msg">${esc(scopeErr)}</div>` : ''}`;
+            }
+            return `
+              <div class="scope-cell-wrap">
+                <span class="api-scope-readonly ${scopeErr ? 'invalid' : ''}" title="Auto-derived SAP CHAR-40 OAuth Scope — leave as default unless different in your backend SAP /nSOAUTH2 system">${esc(scopeVal || '(missing scope)')}</span>
+                <button type="button" class="icon-edit-btn" data-start-edit-scope="${idx}" title="Edit only if the OAuth Scope name differs in your backend SAP /nSOAUTH2 system">
+                  <span class="material-symbols-outlined">edit</span>
+                </button>
+              </div>
+              ${scopeErr ? `<div class="scope-error-msg">${esc(scopeErr)}</div>` : ''}`;
+          })()}
         </td>
         <td style="width:165px">
           <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
@@ -1570,13 +1680,17 @@ function renderStep1() {
           </button>
         </div>
       </div>
+      <div class="table-helper-bubble">
+        <span class="material-symbols-outlined">info</span>
+        <span><strong>SAP OAuth Scopes (<code>CHAR 40</code>):</strong> Pre-filled using SAP's standard naming formula — leave as default. Click <strong>✎</strong> on a row only if the OAuth Scope ID is named differently in your backend SAP <code>/nSOAUTH2</code> system.</span>
+      </div>
       <div class="api-table-wrap">
         <table class="api-table">
           <thead>
             <tr>
               <th style="width:40px;text-align:center">Use</th>
               <th>SAP OData Service, Path &amp; Entities</th>
-              <th style="width:33%">OAuth Scope (ZAPI_*)</th>
+              <th style="width:34%">OAuth Scope (ZAPI_*)</th>
               <th style="width:165px">Clean Core Tier</th>
             </tr>
           </thead>
@@ -3292,12 +3406,50 @@ function attachStageEvents() {
     });
   });
 
+  stage.querySelectorAll('[data-start-edit-scope]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.editingScopeIdx = Number(btn.dataset.startEditScope);
+      render();
+      const inp = stage.querySelector(`[data-edit-api-scope="${state.editingScopeIdx}"]`);
+      if (inp) {
+        inp.focus();
+        inp.select();
+      }
+    });
+  });
+
+  stage.querySelectorAll('[data-finish-edit-scope]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const idx = Number(btn.dataset.finishEditScope);
+      if (state.apis[idx]) {
+        state.apis[idx].oauth_scope = String(state.apis[idx].oauth_scope || '').replace(/\s+/g, '').toUpperCase();
+        saveDraftToBrowser();
+      }
+      state.editingScopeIdx = null;
+      render();
+    });
+  });
+
   stage.querySelectorAll('[data-edit-api-scope]').forEach((input) => {
     input.addEventListener('input', (e) => {
       const idx = Number(input.dataset.editApiScope);
       if (state.apis[idx]) {
-        state.apis[idx].oauth_scope = e.target.value.trim();
+        state.apis[idx].oauth_scope = e.target.value.replace(/\s+/g, '');
         saveDraftToBrowser();
+        const meta = input.closest('td')?.querySelector('.scope-char-meta .mono');
+        if (meta) meta.textContent = `${state.apis[idx].oauth_scope.length}/40`;
+      }
+    });
+    input.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === 'Escape') {
+        e.preventDefault();
+        const idx = Number(input.dataset.editApiScope);
+        if (e.key === 'Enter' && state.apis[idx]) {
+          state.apis[idx].oauth_scope = String(state.apis[idx].oauth_scope || '').replace(/\s+/g, '').toUpperCase();
+          saveDraftToBrowser();
+        }
+        state.editingScopeIdx = null;
+        render();
       }
     });
   });

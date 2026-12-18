@@ -636,7 +636,45 @@ def test_clean_core_strict_public_cloud_grounding_and_alert_policy(tmp_path: pat
     assert "FinOps Context &amp; Est. Spend" in live_html
 
 
+def test_oauth_scope_char40_guardrail_and_basis_quick_runbook(tmp_path: pathlib.Path):
+    # 1. Invalid >40-char scope on nobtp fails SAP OAuth Scope CHAR 40 Guardrail
+    t_bad = tmp_path / "bad-scope-char40"
+    p_bad = _base_params(
+        "nobtp",
+        apis=[
+            {
+                "slug": "gl",
+                "service_name": "API_GLACCOUNTINCHARTOFACCOUNTS_SRV",
+                "odata_path": "/sap/opu/odata/sap/API_GLACCOUNTINCHARTOFACCOUNTS_SRV/",
+                "oauth_scope": "ZAPI_GLACCOUNTINCHARTOFACCOUNTS_SRV_EXTRA_0001",  # 46 chars > 40
+                "verbs": ["read"],
+                "selected": True,
+                "enabled_in_sap": False,
+            }
+        ],
+    )
+    aip.scaffold_from_params(p_bad, target_dir=t_bad, allow_outside_repo=True)
+    val_bad = aip.validate_scaffold(t_bad, p_bad)
+    assert val_bad["overall_pass"] is False
+    sc_chk = next(c for c in val_bad["checks"] if "CHAR 40" in c["name"])
+    assert sc_chk["passed"] is False
+    assert "46 chars" in sc_chk["detail"]
 
+    # 2. Scope containing spaces also fails validation
+    t_space = tmp_path / "bad-scope-space"
+    p_space = _base_params("nobtp")
+    p_space["apis"][0]["oauth_scope"] = "ZAPI SALES ORDER_0001"
+    aip.scaffold_from_params(p_space, target_dir=t_space, allow_outside_repo=True)
+    val_space = aip.validate_scaffold(t_space, p_space)
+    assert val_space["overall_pass"] is False
+    sc_chk2 = next(c for c in val_space["checks"] if "CHAR 40" in c["name"])
+    assert sc_chk2["passed"] is False
+    assert "invalid characters/spaces" in sc_chk2["detail"]
 
-
-
+    # 3. Basis Handoff promotes >15-char /nSICF handler check + Basis Admin Quick-Start Runbook + Reply Table
+    basis_md = (t_bad / "SAP_BASIS_HANDOFF.md").read_text(encoding="utf-8")
+    assert "## 0. SAP Basis Admin Quick-Start Runbook (Execution Order)" in basis_md
+    assert "REQUIRED Handler Fix for `>15-char` Services" in basis_md
+    assert "`API_GLACCOUNTINCHARTOFACCOUNTS_SRV`" in basis_md
+    assert "⚠️ >15 chars: switch `/nSICF` Handler" in basis_md
+    assert "| Field Needed by Cloud / AI Team | Expected Format / Notes | Basis Confirmed Value |" in basis_md
