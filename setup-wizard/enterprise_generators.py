@@ -465,6 +465,7 @@ resource "google_project_iam_member" "runtime_model_armor_user" {{
             ("RATE_LIMIT_PER_USER_PER_MIN", '"60"'),
             ("CIRCUIT_BREAKER_FAIL_THRESHOLD", '"5"'),
             ("CIRCUIT_BREAKER_OPEN_S", '"30"'),
+            ("ALLOW_PROMPT_PREVIEW_LOGGING", '"true"' if bool((params.get("metering") or {}).get("log_prompt_preview", False)) else '"false"'),
             ("MODEL_ARMOR_TEMPLATE", "var.model_armor_template"),
             ("MODEL_ARMOR_SCOPE", "var.model_armor_scope"),
             ("MODEL_ARMOR_FAIL_CLOSED", 'var.model_armor_fail_closed ? "true" : "false"'),
@@ -1886,25 +1887,29 @@ if [[ -n "${{CLOUD_RUN_SERVICE}}" ]]; then
   SVC_FILTER="AND cloud_run_service = '${{CLOUD_RUN_SERVICE}}'"
 fi
 
-QUERY_FLAT="SELECT event_ts, cloud_run_service, gcp_region, principal_hash, trace_id, correlation_id,
-  sap_service, mcp_method, mcp_tool, autonomy_mode, crud_verb, digital_access_category,
-  billable_items, policy_decision, http_status, latency_ms, response_bytes, estimated_llm_tokens
-FROM \\`${{PROJECT_ID}}.${{DATASET}}.v_sap_byomcp_bi_flat_telemetry\\`
-WHERE event_ts >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL ${{LOOKBACK_DAYS}} DAY)
+QUERY_FLAT="SELECT FORMAT_TIMESTAMP('%Y-%m-%dT%H:%M:%E3SZ', t.event_ts) AS event_ts, t.* EXCEPT(event_ts)
+FROM \\`${{PROJECT_ID}}.${{DATASET}}.v_sap_byomcp_bi_flat_telemetry\\` AS t
+WHERE t.event_ts >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL ${{LOOKBACK_DAYS}} DAY)
   ${{SVC_FILTER}}
-ORDER BY event_ts DESC
+ORDER BY t.event_ts DESC
 LIMIT 5000"
 
 RAW_SVC_FILTER=""
 if [[ -n "${{CLOUD_RUN_SERVICE}}" ]]; then
   RAW_SVC_FILTER="AND resource.labels.service_name = '${{CLOUD_RUN_SERVICE}}'"
 fi
-QUERY_RAW="SELECT timestamp AS event_ts,
+QUERY_RAW="SELECT FORMAT_TIMESTAMP('%Y-%m-%dT%H:%M:%E3SZ', timestamp) AS event_ts,
   resource.labels.service_name AS cloud_run_service,
   resource.labels.location AS gcp_region,
   jsonPayload.caller_hash AS principal_hash,
   COALESCE(JSON_VALUE(TO_JSON(jsonPayload), '\\$.trace_id'), '') AS trace_id,
   COALESCE(JSON_VALUE(TO_JSON(jsonPayload), '\\$.correlation_id'), '') AS correlation_id,
+  COALESCE(JSON_VALUE(TO_JSON(jsonPayload), '\\$.session_id'), '') AS session_id,
+  COALESCE(JSON_VALUE(TO_JSON(jsonPayload), '\\$.invocation_id'), '') AS invocation_id,
+  COALESCE(JSON_VALUE(TO_JSON(jsonPayload), '\\$.prompt_hash'), '') AS prompt_hash,
+  COALESCE(JSON_VALUE(TO_JSON(jsonPayload), '\\$.prompt_preview'), '') AS prompt_preview,
+  COALESCE(JSON_VALUE(TO_JSON(jsonPayload), '\\$.odata_target'), '') AS odata_target,
+  COALESCE(JSON_VALUE(TO_JSON(jsonPayload), '\\$.decision_detail'), '') AS decision_detail,
   jsonPayload.service_slug AS sap_service,
   COALESCE(JSON_VALUE(TO_JSON(jsonPayload), '\\$.mcp_method'), '') AS mcp_method,
   jsonPayload.tool_name AS mcp_tool,

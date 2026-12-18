@@ -151,7 +151,8 @@ function createInitialState() {
       bq_location: '',
       sink_name: '',
       dashboard_display_name: '',
-      provision_monitoring_dashboard: true
+      provision_monitoring_dashboard: true,
+      log_prompt_preview: false
     },
     recordDraft: {
       status: 'live',
@@ -682,7 +683,8 @@ function buildInstallParams() {
       sink_name: state.metering.sink_name || 'sap-byomcp-telemetry-sink',
       dashboard_display_name:
         state.metering.dashboard_display_name || 'SAP BYO-MCP Governance, Latency & Digital Access Cockpit',
-      provision_monitoring_dashboard: state.metering.provision_monitoring_dashboard !== false
+      provision_monitoring_dashboard: state.metering.provision_monitoring_dashboard !== false,
+      log_prompt_preview: Boolean(state.metering.log_prompt_preview)
     }
   };
 }
@@ -2427,6 +2429,26 @@ function renderStep4() {
                  </div>
                </div>
 
+               <div style="margin-top:12px;padding:12px 14px;border-radius:12px;border:1px solid ${state.metering.log_prompt_preview ? '#f9ab00' : 'var(--md-sys-color-outline-variant)'};background:${state.metering.log_prompt_preview ? 'rgba(249,171,0,0.06)' : 'var(--md-sys-color-surface-container-low, #f8fafd)'}">
+                 <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:8px">
+                   <div style="display:flex;align-items:center;gap:6px;font-size:12.5px;font-weight:700;color:var(--md-sys-color-on-surface)">
+                     <span class="material-symbols-outlined" style="font-size:17px;color:${state.metering.log_prompt_preview ? '#b06000' : 'var(--md-sys-color-primary)'}">policy</span>
+                     <span>Prompt-to-SAP Log Triage &amp; Privacy Policy</span>
+                   </div>
+                   <span class="pill-tag ${state.metering.log_prompt_preview ? 'amber' : 'green'}">${state.metering.log_prompt_preview ? 'Opt-In: Redacted 160-Char Prompt Preview ON' : 'Zero-PII Metadata Only (Default · Prod Recommended)'}</span>
+                 </div>
+                 <div class="field-hint" style="margin-bottom:10px;line-height:1.45">
+                   <strong>Always On (Zero PII):</strong> Every SAP MCP call logged to BigQuery &amp; the <code>/governance</code> cockpit automatically records <code>session_id</code>, <code>invocation_id</code> (groups all SAP calls made by a single prompt turn), <code>prompt_hash</code>, <code>odata_target</code>, <code>decision_detail</code>, and W3C <code>trace_id</code> with 1-click links to Cloud Trace &amp; Agent Engine Traces — <strong>zero user prompt text leaves Agent Engine</strong>.
+                 </div>
+                 <label class="checkbox-banner ${state.metering.log_prompt_preview ? 'checked' : ''}" style="padding:10px 12px;margin:0">
+                   <input type="checkbox" data-bind-bool="metering.log_prompt_preview" data-rerender="true" ${state.metering.log_prompt_preview ? 'checked' : ''}>
+                   <div style="font-size:12px;line-height:1.45">
+                     <strong>Opt-In: Also log scrubbed 160-char Prompt Preview to BigQuery (Off by Default — Dev / UAT Triage Only)</strong>
+                     <div class="field-hint">Keep <strong>unchecked</strong> for strict GDPR/HIPAA/SOX production. When checked, enables dual opt-in (<code>LOG_PROMPT_PREVIEW=true</code> on ADK + <code>ALLOW_PROMPT_PREVIEW_LOGGING=true</code> on Cloud Run): emails, JWTs/tokens, SSNs, IBANs, and 9+ digit account numbers are automatically redacted and truncated to 160 characters before logging so you can see the triggering prompt directly inside <code>/governance</code>.</div>
+                   </div>
+                 </label>
+               </div>
+
                <details id="details-enterprise-hardening" class="doc-drawer" style="margin-top:14px" ${state.enterpriseHardeningOpen || state.gcp.enterprise_gateway === 'apigee_mcp' || state.gcp.model_armor_template ? 'open' : ''}>
                  <summary>
                    <span class="doc-summary-left">
@@ -3667,6 +3689,8 @@ function attachStageEvents() {
     chk.addEventListener('change', (e) => {
       const [section, key] = chk.dataset.bindBool.split('.');
       state[section][key] = e.target.checked;
+      saveDraftToLocal();
+      if (chk.dataset.rerender === 'true') render();
     });
   });
 

@@ -458,6 +458,34 @@ def test_cloud_monitoring_6tile_cockpit_and_bq_only_mode(tmp_path: pathlib.Path)
     assert "principal_93b5a562859c" in rendered_html
     assert "</script><script>alert(1)</script>" not in rendered_html
     assert "\\u003c/script\\u003e" in rendered_html
+    assert "triage-backdrop" in rendered_html
+    assert 'data-audit-view="turns"' in rendered_html
+
+
+def test_prompt_preview_opt_in_default_off_and_enabled(tmp_path: pathlib.Path):
+    # Default OFF (Zero-PII prod posture)
+    t_off = tmp_path / "prompt-off-sandbox"
+    aip.scaffold_from_params(_base_params("nobtp"), target_dir=t_off, allow_outside_repo=True)
+    deploy_off = (t_off / "deploy_commands.sh").read_text(encoding="utf-8")
+    tf_off = (t_off / "terraform" / "cloudrun.tf").read_text(encoding="utf-8")
+    assert "ALLOW_PROMPT_PREVIEW_LOGGING=false" in deploy_off
+    assert 'LOG_PROMPT_PREVIEW="false"' in deploy_off
+    assert '"ALLOW_PROMPT_PREVIEW_LOGGING"' in tf_off
+    assert 'value = "false"' in tf_off
+
+    # Explicit opt-in ON (Dev/UAT triage)
+    t_on = tmp_path / "prompt-on-sandbox"
+    aip.scaffold_from_params(
+        _base_params("nobtp", metering={"bq_dataset": "sap_mcp_governance", "log_prompt_preview": True}),
+        target_dir=t_on,
+        allow_outside_repo=True,
+    )
+    deploy_on = (t_on / "deploy_commands.sh").read_text(encoding="utf-8")
+    tf_on = (t_on / "terraform" / "cloudrun.tf").read_text(encoding="utf-8")
+    assert "ALLOW_PROMPT_PREVIEW_LOGGING=true" in deploy_on
+    assert 'LOG_PROMPT_PREVIEW="true"' in deploy_on
+    assert 'value = "true"' in tf_on
+
 
 
 

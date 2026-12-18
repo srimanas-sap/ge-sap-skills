@@ -78,6 +78,7 @@ def main() -> None:
     agent_description = os.environ.get("AGENT_DESCRIPTION") or file_cfg.get("agent_description", "")
     autonomy_mode = os.environ.get("AUTONOMY_MODE", "read_only").strip().lower()
     autonomous_max_amount = os.environ.get("AUTONOMOUS_MAX_AMOUNT", "5000").strip()
+    log_prompt_preview = "true" if os.environ.get("LOG_PROMPT_PREVIEW", "false").strip().lower() == "true" else "false"
     enable_memory_bank = os.environ.get("ENABLE_MEMORY_BANK", "true").strip().lower() != "false"
     vertex_api_version = os.environ.get("VERTEX_API_VERSION", "v1beta1")
 
@@ -104,6 +105,7 @@ def main() -> None:
     os.environ["AGENT_NAME"] = agent_name
     os.environ["AUTONOMY_MODE"] = autonomy_mode
     os.environ["AUTONOMOUS_MAX_AMOUNT"] = autonomous_max_amount
+    os.environ["LOG_PROMPT_PREVIEW"] = log_prompt_preview
     if agent_description:
         os.environ["AGENT_DESCRIPTION"] = agent_description
     playbook_file = pathlib.Path("usecase_playbook.txt")
@@ -132,6 +134,7 @@ def main() -> None:
         "AGENT_NAME": agent_name,
         "AUTONOMY_MODE": autonomy_mode,
         "AUTONOMOUS_MAX_AMOUNT": autonomous_max_amount,
+        "LOG_PROMPT_PREVIEW": log_prompt_preview,
         "GOOGLE_CLOUD_AGENT_ENGINE_ENABLE_TELEMETRY": os.environ.get("ENABLE_TELEMETRY", "true"),
     }
     if is_ecc_rfc:

@@ -376,10 +376,7 @@ def query_governance_bigquery(
     sql = (
         "SELECT "
         "FORMAT_TIMESTAMP('%Y-%m-%dT%H:%M:%E3SZ', t.event_ts) AS event_ts, "
-        "t.cloud_run_service, t.gcp_region, t.principal_hash, t.trace_id, t.correlation_id, "
-        "t.sap_service, t.mcp_method, t.mcp_tool, t.autonomy_mode, t.crud_verb, "
-        "t.digital_access_category, t.billable_items, t.policy_decision, t.http_status, "
-        "t.latency_ms, t.response_bytes, t.estimated_llm_tokens "
+        "t.* EXCEPT(event_ts) "
         f"FROM `{project}.{dataset}.{view}` AS t "
         "WHERE t.event_ts >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL @days DAY) "
         "AND (@service = '' OR t.cloud_run_service = @service) "

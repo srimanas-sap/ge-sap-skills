@@ -10,6 +10,7 @@ Connects Gemini Enterprise to a private (--no-allow-unauthenticated) Cloud Run
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import subprocess
@@ -42,6 +43,20 @@ AUTONOMOUS_MAX_AMOUNT = os.environ.get("AUTONOMOUS_MAX_AMOUNT", "5000")
 MCP_TIMEOUT_S = float(os.environ.get("SAP_MCP_TIMEOUT_S", "45.0"))
 MCP_SSE_READ_TIMEOUT_S = float(os.environ.get("SAP_MCP_SSE_READ_TIMEOUT_S", "120.0"))
 ID_TOKEN_TTL_S = float(os.environ.get("SAP_ID_TOKEN_TTL_S", "3000.0"))
+# Opt-in Prompt Preview logging (OFF by default for strict GDPR/PII/SOX compliance).
+# Even when OFF, Zero-PII correlation IDs (X-Agent-Session-ID, X-Agent-Invocation-ID, X-Prompt-Hash) are always sent.
+LOG_PROMPT_PREVIEW = os.environ.get("LOG_PROMPT_PREVIEW", "false").strip().lower() == "true"
+
+_SAFE_HEADER_ID_RE = re.compile(r"[^A-Za-z0-9._:-]+")
+_PROMPT_PII_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"Bearer\s+[A-Za-z0-9\-_.~+/=]{8,}", re.I), "Bearer [REDACTED_TOKEN]"),
+    (re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\b"), "[REDACTED_JWT]"),
+    (re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"), "[REDACTED_EMAIL]"),
+    (re.compile(r"\b\d{3}-\d{2}-\d{4}\b"), "[REDACTED_ID]"),
+    (re.compile(r"\b[A-Z]{2}\d{2}[A-Z0-9]{10,30}\b"), "[REDACTED_IBAN]"),
+    (re.compile(r"\b(?:\d[ -]?){12,19}\b"), "[REDACTED_NUM]"),
+    (re.compile(r"\b\d{9,}\b"), "[REDACTED_NUM]"),
+)
 
 
 try:
@@ -137,11 +152,69 @@ def _extract_delegated_sap_token(readonly_context: ReadonlyContext) -> str | Non
     return _search_mapping(state_dict)
 
 
+def _extract_user_prompt_text(readonly_context: ReadonlyContext) -> str:
+    """Safely extract raw text of the current user prompt turn from ADK ReadonlyContext."""
+    content = getattr(readonly_context, "user_content", None)
+    if content is None:
+        return ""
+    parts = getattr(content, "parts", None) or []
+    chunks: list[str] = []
+    for part in parts:
+        txt = getattr(part, "text", None)
+        if isinstance(txt, str) and txt.strip():
+            chunks.append(txt.strip())
+    return " ".join(chunks).strip()
+
+
+def _scrub_prompt_preview(raw_text: str, max_chars: int = 160) -> str:
+    """Redact PII/secrets, strip control/non-ASCII header bytes, and truncate to max_chars."""
+    cleaned = re.sub(r"[\r\n\t]+", " ", raw_text or "").strip()
+    if not cleaned:
+        return ""
+    for pat, repl in _PROMPT_PII_PATTERNS:
+        cleaned = pat.sub(repl, cleaned)
+    # Keep strictly HTTP-header-safe printable ASCII
+    cleaned = cleaned.encode("ascii", errors="ignore").decode("ascii")
+    cleaned = re.sub(r"\s{2,}", " ", cleaned).strip()
+    if len(cleaned) > max_chars:
+        cleaned = cleaned[: max_chars - 3].rstrip() + "..."
+    return cleaned
+
+
+def _extract_prompt_triage_headers(readonly_context: ReadonlyContext) -> dict[str, str]:
+    """Build Zero-PII prompt-turn correlation headers (+ opt-in scrubbed preview when enabled)."""
+    headers: dict[str, str] = {}
+    session = getattr(readonly_context, "session", None)
+    sess_id = str(getattr(session, "id", "") or "").strip()
+    if sess_id:
+        safe_sess = _SAFE_HEADER_ID_RE.sub("_", sess_id)[:96]
+        if safe_sess:
+            headers["X-Agent-Session-ID"] = safe_sess
+
+    inv_id = str(getattr(readonly_context, "invocation_id", "") or "").strip()
+    if inv_id:
+        safe_inv = _SAFE_HEADER_ID_RE.sub("_", inv_id)[:96]
+        if safe_inv:
+            headers["X-Agent-Invocation-ID"] = safe_inv
+
+    prompt_text = _extract_user_prompt_text(readonly_context)
+    if prompt_text:
+        norm = re.sub(r"\s+", " ", prompt_text.strip().lower())
+        digest = hashlib.sha256(norm.encode("utf-8")).hexdigest()[:12]
+        headers["X-Prompt-Hash"] = f"prompt_{digest}"
+        if LOG_PROMPT_PREVIEW:
+            preview = _scrub_prompt_preview(prompt_text, max_chars=160)
+            if preview:
+                headers["X-Prompt-Preview"] = preview
+    return headers
+
+
 def _sap_delegated_header_provider(readonly_context: ReadonlyContext) -> dict[str, str]:
+    headers = _extract_prompt_triage_headers(readonly_context)
     sap_tok = _extract_delegated_sap_token(readonly_context)
     if sap_tok:
-        return {"Authorization": f"Bearer {sap_tok}"}
-    return {}
+        headers["Authorization"] = f"Bearer {sap_tok}"
+    return headers
 
 
 class _SapMcpClientFactory:

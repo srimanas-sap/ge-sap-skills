@@ -527,6 +527,52 @@ def test_rfc8693_token_exchange_caches_and_isolates_users(monkeypatch):
     _run(_exercise())
 
 
+def test_prompt_triage_headers_zero_pii_default_and_opt_in_scrubbing(monkeypatch):
+    # 1. Default OFF: X-Prompt-Preview must be discarded even if supplied by caller
+    monkeypatch.setattr(mrp, "ALLOW_PROMPT_PREVIEW_LOGGING", False)
+    ctx_off = mrp._extract_prompt_triage_context({
+        "x-agent-session-id": "sess-1234",
+        "x-agent-invocation-id": "inv-9988",
+        "x-prompt-hash": "prompt_abcdef123456",
+        "x-prompt-preview": "Check invoice for alice@corp.com account 123456789012",
+    })
+    assert ctx_off["session_id"] == "sess-1234"
+    assert ctx_off["invocation_id"] == "inv-9988"
+    assert ctx_off["prompt_hash"] == "prompt_abcdef123456"
+    assert ctx_off["prompt_preview"] == ""
+
+    # 2. Opt-in ON: scrubs emails, JWTs, IBANs, SSNs, and 9+ digit account numbers + caps at 160 chars
+    monkeypatch.setattr(mrp, "ALLOW_PROMPT_PREVIEW_LOGGING", True)
+    long_prompt = (
+        "Triage vendor alice@corp.com IBAN DE89370400440532013000 SSN 123-45-6789 "
+        "acct 987654321098 Bearer supersecret_token_9999 " + ("x" * 180)
+    )
+    ctx_on = mrp._extract_prompt_triage_context({"x-prompt-preview": long_prompt})
+    prev = ctx_on["prompt_preview"]
+    assert len(prev) <= 160
+    assert "alice@corp.com" not in prev
+    assert "DE89370400440532013000" not in prev
+    assert "123-45-6789" not in prev
+    assert "987654321098" not in prev
+    assert "supersecret_token_9999" not in prev
+    assert "[REDACTED_EMAIL]" in prev
+
+    # 3. OData target summarizer handles nested JSON string params cleanly
+    summary = mrp._summarize_odata_target(
+        "tools/call",
+        "OData_for_sap",
+        {
+            "action": "list",
+            "target": "A_JournalEntryItemBasic",
+            "params": json.dumps({"$top": 50, "$filter": "CompanyCode eq '1710' and Ledger eq '0L'"}),
+        },
+    )
+    assert summary.startswith("list A_JournalEntryItemBasic")
+    assert "$top=50" in summary
+    assert "CompanyCode eq '1710'" in summary
+
+
 if __name__ == "__main__":
     unittest.main()
+
 

@@ -101,6 +101,18 @@ SAP_VHOST = os.environ.get("SAP_VHOST", "").strip()
 SAP_CLIENT = os.environ.get("SAP_CLIENT", "").strip()
 SAP_CA_CERT_PATH = os.environ.get("SAP_CA_CERT_PATH", "/app/certs/sap_icm_cert.crt").strip()
 TELEMETRY_EVENT_TYPE = os.environ.get("TELEMETRY_EVENT_TYPE", "sap_byomcp_telemetry").strip()
+# Dual opt-in defense-in-depth: OFF by default so prompt text is never logged to BigQuery/Cloud Logging
+# unless BOTH ADK (LOG_PROMPT_PREVIEW=true) AND Cloud Run (ALLOW_PROMPT_PREVIEW_LOGGING=true) opt in.
+ALLOW_PROMPT_PREVIEW_LOGGING = os.environ.get("ALLOW_PROMPT_PREVIEW_LOGGING", "false").strip().lower() == "true"
+
+_TRIAGE_ID_RE = re.compile(r"[^A-Za-z0-9._:-]+")
+_PROMPT_EXTRA_PII_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"), "[REDACTED_EMAIL]"),
+    (re.compile(r"\b\d{3}-\d{2}-\d{4}\b"), "[REDACTED_ID]"),
+    (re.compile(r"\b[A-Z]{2}\d{2}[A-Z0-9]{10,30}\b"), "[REDACTED_IBAN]"),
+    (re.compile(r"\b(?:\d[ -]?){12,19}\b"), "[REDACTED_NUM]"),
+    (re.compile(r"\b\d{9,}\b"), "[REDACTED_NUM]"),
+)
 
 BTP_DEST_TIMEOUT_S = float(os.environ.get("BTP_DEST_TIMEOUT_S", "20.0"))
 BTP_USER_CACHE_TTL_S = max(0, int(os.environ.get("BTP_USER_CACHE_TTL_S", "120")))
@@ -1079,6 +1091,89 @@ def _verb_permitted_for_service(slug: str, verb: str) -> bool:
     return verb in ("create", "update", "call")
 
 
+def _extract_prompt_triage_context(headers: Any) -> dict[str, str]:
+    """Extract Zero-PII ADK prompt-turn correlation headers (+ scrubbed preview only if explicitly enabled)."""
+    def _clean_id(val: str) -> str:
+        s = _TRIAGE_ID_RE.sub("_", (val or "").strip())
+        return s[:96]
+
+    ctx = {
+        "session_id": _clean_id(headers.get("x-agent-session-id") or ""),
+        "invocation_id": _clean_id(headers.get("x-agent-invocation-id") or ""),
+        "prompt_hash": _clean_id(headers.get("x-prompt-hash") or ""),
+        "prompt_preview": "",
+    }
+    if ALLOW_PROMPT_PREVIEW_LOGGING:
+        raw_prev = (headers.get("x-prompt-preview") or "").strip()
+        if raw_prev:
+            scrubbed = redact(re.sub(r"[\r\n\t]+", " ", raw_prev))
+            for pat, repl in _PROMPT_EXTRA_PII_PATTERNS:
+                scrubbed = pat.sub(repl, scrubbed)
+            scrubbed = re.sub(r"\s{2,}", " ", scrubbed).strip()
+            ctx["prompt_preview"] = (scrubbed[:157].rstrip() + "...") if len(scrubbed) > 160 else scrubbed
+    return ctx
+
+
+def _summarize_odata_target(mcp_method: str, tool_name: str, tool_args: Any) -> str:
+    """Build a concise, Zero-JWT-Leak summary of the OData entity/action/filter for fast triage."""
+    if mcp_method != "tools/call":
+        return mcp_method or ""
+    if not isinstance(tool_args, dict):
+        return tool_name or ""
+
+    action = str(tool_args.get("action") or "").strip()
+    target = str(
+        tool_args.get("target")
+        or tool_args.get("entity")
+        or tool_args.get("entity_set")
+        or tool_args.get("entitySet")
+        or ""
+    ).strip()
+
+    # Inspect optional nested params/options/query dict or JSON string for $top/$filter hints
+    nested: dict[str, Any] = {}
+    for k in ("params", "options", "query", "parameters"):
+        v = tool_args.get(k)
+        if isinstance(v, str) and v.strip().startswith("{"):
+            try:
+                parsed = json.loads(v)
+                if isinstance(parsed, dict):
+                    nested.update(parsed)
+            except Exception:
+                pass
+        elif isinstance(v, dict):
+            nested.update(v)
+    merged = {**nested, **tool_args}
+    top_val = merged.get("top") or merged.get("$top")
+    flt_val = merged.get("filter") or merged.get("$filter")
+
+    parts: list[str] = []
+    if action:
+        parts.append(action)
+    if target:
+        parts.append(target)
+    elif tool_name and not parts:
+        parts.append(tool_name)
+
+    hints: list[str] = []
+    if top_val is not None and str(top_val).strip() != "":
+        hints.append(f"$top={str(top_val).strip()[:16]}")
+    if flt_val:
+        f_str = re.sub(r"\s+", " ", str(flt_val)).strip()
+        hints.append(f"$filter={f_str[:65]}{'...' if len(f_str) > 65 else ''}")
+    summary = " ".join(parts)
+    if hints:
+        summary = f"{summary} ({', '.join(hints)})" if summary else f"({', '.join(hints)})"
+    summary = redact(summary or tool_name or "")
+    return (summary[:137].rstrip() + "...") if len(summary) > 140 else summary
+
+
+def _clean_decision_detail(msg: str, max_chars: int = 200) -> str:
+    cleaned = redact(re.sub(r"[\r\n\t]+", " ", (msg or "").strip()))
+    cleaned = re.sub(r"\s{2,}", " ", cleaned).strip()
+    return (cleaned[: max_chars - 3].rstrip() + "...") if len(cleaned) > max_chars else cleaned
+
+
 def _emit_structured_telemetry(event: dict[str, Any]) -> None:
     """Emit structured JSON to stdout for Cloud Logging -> BigQuery Sink ingestion (0 secrets)."""
     payload = {
@@ -1114,6 +1209,7 @@ async def healthz(_req: Request) -> JSONResponse:
         "autonomous_max_amount": AUTONOMOUS_MAX_AMOUNT,
         "zero_jwt_leak": True,
         "model_armor_enabled": bool(MODEL_ARMOR_TEMPLATE),
+        "prompt_preview_logging": ALLOW_PROMPT_PREVIEW_LOGGING,
         "mounted_services": sorted(UPSTREAM_ROUTES.keys()),
     }
     if SKIP_WORKER_HEALTH_PROBE:
@@ -1157,20 +1253,32 @@ async def proxy_mcp(request: Request) -> Response:
 
     mcp_method, tool_name, crud_verb, da_category, is_mutating = _classify_mcp_call(slug, rpc_json)
     policy_decision = "ALLOWED"
+    decision_detail = ""
     tool_args = (rpc_json.get("params") or {}).get("arguments")
+    prompt_ctx = _extract_prompt_triage_context(request.headers)
+    odata_target = _summarize_odata_target(mcp_method, tool_name, tool_args)
+    triage_base: dict[str, Any] = {
+        "caller_hash": caller_ref,
+        "trace_id": trace_id,
+        "correlation_id": corr_id,
+        "session_id": prompt_ctx["session_id"],
+        "invocation_id": prompt_ctx["invocation_id"],
+        "prompt_hash": prompt_ctx["prompt_hash"],
+        "prompt_preview": prompt_ctx["prompt_preview"],
+        "odata_target": odata_target,
+        "service_slug": slug,
+        "mcp_method": mcp_method,
+        "tool_name": tool_name,
+        "crud_verb": crud_verb,
+    }
 
     # Gate 0A: Per-user sliding-window rate limiter (SAP Ref Arch 137800)
     if mcp_method == "tools/call":
         rl_ok, rl_retry = check_user_rate_limit(caller_ref)
         if not rl_ok:
+            rl_msg = f"Per-user SAP MCP rate limit ({RATE_LIMIT_PER_USER_PER_MIN}/min) exceeded. Retry in {rl_retry}s."
             _emit_structured_telemetry({
-                "caller_hash": caller_ref,
-                "trace_id": trace_id,
-                "correlation_id": corr_id,
-                "service_slug": slug,
-                "mcp_method": mcp_method,
-                "tool_name": tool_name,
-                "crud_verb": crud_verb,
+                **triage_base,
                 "digital_access_category": "BLOCKED_RATE_LIMIT",
                 "billable_items": 0,
                 "status_code": 429,
@@ -1178,9 +1286,10 @@ async def proxy_mcp(request: Request) -> Response:
                 "response_bytes": 0,
                 "estimated_llm_tokens": 0,
                 "policy_decision": "BLOCKED_RATE_LIMIT",
+                "decision_detail": _clean_decision_detail(rl_msg),
             })
             return JSONResponse(
-                {"error": f"Per-user SAP MCP rate limit ({RATE_LIMIT_PER_USER_PER_MIN}/min) exceeded. Retry in {rl_retry}s."},
+                {"error": rl_msg},
                 status_code=429,
                 headers={"Retry-After": str(rl_retry), "X-Correlation-ID": corr_id},
             )
@@ -1188,14 +1297,9 @@ async def proxy_mcp(request: Request) -> Response:
         # Gate 0B: Automatic per-service circuit breaker protecting SAP ICM
         cb_ok, cb_retry = check_circuit_breaker(slug)
         if not cb_ok:
+            cb_msg = f"Circuit breaker open for SAP service '/mcp/{slug}' due to upstream failures. Retry in {cb_retry}s."
             _emit_structured_telemetry({
-                "caller_hash": caller_ref,
-                "trace_id": trace_id,
-                "correlation_id": corr_id,
-                "service_slug": slug,
-                "mcp_method": mcp_method,
-                "tool_name": tool_name,
-                "crud_verb": crud_verb,
+                **triage_base,
                 "digital_access_category": "BLOCKED_CIRCUIT_OPEN",
                 "billable_items": 0,
                 "status_code": 503,
@@ -1203,9 +1307,10 @@ async def proxy_mcp(request: Request) -> Response:
                 "response_bytes": 0,
                 "estimated_llm_tokens": 0,
                 "policy_decision": "BLOCKED_CIRCUIT_OPEN",
+                "decision_detail": _clean_decision_detail(cb_msg),
             })
             return JSONResponse(
-                {"error": f"Circuit breaker open for SAP service '/mcp/{slug}' due to upstream failures. Retry in {cb_retry}s."},
+                {"error": cb_msg},
                 status_code=503,
                 headers={"Retry-After": str(cb_retry), "X-Correlation-ID": corr_id},
             )
@@ -1215,13 +1320,7 @@ async def proxy_mcp(request: Request) -> Response:
             scrape_err = check_anti_scraping_mcp(tool_name, tool_args)
             if scrape_err:
                 _emit_structured_telemetry({
-                    "caller_hash": caller_ref,
-                    "trace_id": trace_id,
-                    "correlation_id": corr_id,
-                    "service_slug": slug,
-                    "mcp_method": mcp_method,
-                    "tool_name": tool_name,
-                    "crud_verb": crud_verb,
+                    **triage_base,
                     "digital_access_category": "BLOCKED_READ",
                     "billable_items": 0,
                     "status_code": 403,
@@ -1229,6 +1328,7 @@ async def proxy_mcp(request: Request) -> Response:
                     "response_bytes": 0,
                     "estimated_llm_tokens": 0,
                     "policy_decision": "BLOCKED_UNFILTERED_SCAN",
+                    "decision_detail": _clean_decision_detail(scrape_err),
                 })
                 if ANTI_SCRAPING_MCP_SOFT_ERROR and rpc_json.get("jsonrpc") == "2.0" and rpc_json.get("id") is not None:
                     return JSONResponse(
@@ -1258,12 +1358,9 @@ async def proxy_mcp(request: Request) -> Response:
     if is_mutating:
         # Gate 1: Global read_only mode
         if AUTONOMY_MODE == "read_only":
+            ro_msg = "Write/mutation blocked because AUTONOMY_MODE=read_only is enforced."
             _emit_structured_telemetry({
-                "caller_hash": caller_ref,
-                "service_slug": slug,
-                "mcp_method": mcp_method,
-                "tool_name": tool_name,
-                "crud_verb": crud_verb,
+                **triage_base,
                 "digital_access_category": "BLOCKED_MUTATION",
                 "billable_items": 0,
                 "status_code": 403,
@@ -1271,20 +1368,19 @@ async def proxy_mcp(request: Request) -> Response:
                 "response_bytes": 0,
                 "estimated_llm_tokens": 0,
                 "policy_decision": "BLOCKED_READ_ONLY_MODE",
+                "decision_detail": _clean_decision_detail(ro_msg),
             })
             return JSONResponse(
-                {"error": "Write/mutation blocked because AUTONOMY_MODE=read_only is enforced."},
+                {"error": ro_msg},
                 status_code=403,
+                headers={"X-Correlation-ID": corr_id},
             )
 
         # Gate 2: Per-service SoD verb matrix (DELETE blocked unless explicitly granted)
         if not _verb_permitted_for_service(slug, crud_verb):
+            sod_msg = f"CRUD verb '{crud_verb}' is not permitted on service '/mcp/{slug}' by SoD policy."
             _emit_structured_telemetry({
-                "caller_hash": caller_ref,
-                "service_slug": slug,
-                "mcp_method": mcp_method,
-                "tool_name": tool_name,
-                "crud_verb": crud_verb,
+                **triage_base,
                 "digital_access_category": "BLOCKED_MUTATION",
                 "billable_items": 0,
                 "status_code": 403,
@@ -1292,21 +1388,20 @@ async def proxy_mcp(request: Request) -> Response:
                 "response_bytes": 0,
                 "estimated_llm_tokens": 0,
                 "policy_decision": "BLOCKED_SOD_METHOD",
+                "decision_detail": _clean_decision_detail(sod_msg),
             })
             return JSONResponse(
-                {"error": f"CRUD verb '{crud_verb}' is not permitted on service '/mcp/{slug}' by SoD policy."},
+                {"error": sod_msg},
                 status_code=403,
+                headers={"X-Correlation-ID": corr_id},
             )
 
         # Gate 3A: Layer-1 Indirect prompt-injection / bank-hijack screen on untrusted inputs
         injection_hit = scan_prompt_injection(tool_args)
         if injection_hit:
+            inj_msg = f"Mutating payload blocked by Indirect Prompt-Injection Shield ({injection_hit})."
             _emit_structured_telemetry({
-                "caller_hash": caller_ref,
-                "service_slug": slug,
-                "mcp_method": mcp_method,
-                "tool_name": tool_name,
-                "crud_verb": crud_verb,
+                **triage_base,
                 "digital_access_category": "BLOCKED_MUTATION",
                 "billable_items": 0,
                 "status_code": 403,
@@ -1314,22 +1409,21 @@ async def proxy_mcp(request: Request) -> Response:
                 "response_bytes": 0,
                 "estimated_llm_tokens": 0,
                 "policy_decision": "BLOCKED_PROMPT_INJECTION",
+                "decision_detail": _clean_decision_detail(inj_msg),
             })
             return JSONResponse(
                 {"error": "Mutating payload blocked by Indirect Prompt-Injection Shield."},
                 status_code=403,
+                headers={"X-Correlation-ID": corr_id},
             )
 
     # Gate 3B: Optional Layer-2 Google Cloud Model Armor screening (mutations only by default, or all tools/call)
     if MODEL_ARMOR_TEMPLATE and mcp_method == "tools/call" and (MODEL_ARMOR_SCOPE == "all" or is_mutating):
         ma_allowed, ma_reason = await screen_with_model_armor(tool_args)
         if not ma_allowed:
+            ma_msg = f"Request blocked by Google Cloud Model Armor ({ma_reason})."
             _emit_structured_telemetry({
-                "caller_hash": caller_ref,
-                "service_slug": slug,
-                "mcp_method": mcp_method,
-                "tool_name": tool_name,
-                "crud_verb": crud_verb,
+                **triage_base,
                 "digital_access_category": "BLOCKED_MUTATION" if is_mutating else "BLOCKED_READ",
                 "billable_items": 0,
                 "status_code": 403,
@@ -1337,10 +1431,12 @@ async def proxy_mcp(request: Request) -> Response:
                 "response_bytes": 0,
                 "estimated_llm_tokens": 0,
                 "policy_decision": "BLOCKED_MODEL_ARMOR",
+                "decision_detail": _clean_decision_detail(ma_msg),
             })
             return JSONResponse(
-                {"error": f"Request blocked by Google Cloud Model Armor ({ma_reason})."},
+                {"error": ma_msg},
                 status_code=403,
+                headers={"X-Correlation-ID": corr_id},
             )
 
     if is_mutating:
@@ -1376,11 +1472,7 @@ async def proxy_mcp(request: Request) -> Response:
                         status_code=500,
                     )
                 _emit_structured_telemetry({
-                    "caller_hash": caller_ref,
-                    "service_slug": slug,
-                    "mcp_method": mcp_method,
-                    "tool_name": tool_name,
-                    "crud_verb": crud_verb,
+                    **triage_base,
                     "digital_access_category": "PREFLIGHT_CONFIRMATION_REQUIRED",
                     "billable_items": 0,
                     "status_code": 409,
@@ -1388,6 +1480,9 @@ async def proxy_mcp(request: Request) -> Response:
                     "response_bytes": 0,
                     "estimated_llm_tokens": 0,
                     "policy_decision": "HITL_CONFIRMATION_REQUIRED",
+                    "decision_detail": _clean_decision_detail(
+                        f"Human-in-the-loop confirmation required (autonomy={AUTONOMY_MODE}, amount={amount})."
+                    ),
                 })
                 return JSONResponse(
                     {
@@ -1480,13 +1575,7 @@ async def proxy_mcp(request: Request) -> Response:
         }
         err_bytes = json.dumps(synthesized).encode("utf-8")
         _emit_structured_telemetry({
-            "caller_hash": caller_ref,
-            "trace_id": trace_id,
-            "correlation_id": corr_id,
-            "service_slug": slug,
-            "mcp_method": mcp_method,
-            "tool_name": tool_name,
-            "crud_verb": crud_verb,
+            **triage_base,
             "digital_access_category": da_category,
             "billable_items": 0,
             "status_code": err_status,
@@ -1494,6 +1583,7 @@ async def proxy_mcp(request: Request) -> Response:
             "response_bytes": len(err_bytes),
             "estimated_llm_tokens": round(len(err_bytes) / 4),
             "policy_decision": err_decision,
+            "decision_detail": _clean_decision_detail(err_msg),
         })
         return Response(
             content=err_bytes,
@@ -1532,6 +1622,7 @@ async def proxy_mcp(request: Request) -> Response:
                 f"{sap_msg or 'SAP Gateway returned an empty or malformed OData error frame'}. "
                 "Inspect entity schema with action='info' or check Cloud Run [egress] logs."
             )
+        decision_detail = _clean_decision_detail(sap_msg or err_text)
         synthesized = {
             "jsonrpc": "2.0",
             "id": rpc_json.get("id", 0),
@@ -1547,13 +1638,7 @@ async def proxy_mcp(request: Request) -> Response:
     billable = 1 if (da_category == "BILLABLE_DOCUMENT_CREATE" and effective_status < 400) else 0
 
     _emit_structured_telemetry({
-        "caller_hash": caller_ref,
-        "trace_id": trace_id,
-        "correlation_id": corr_id,
-        "service_slug": slug,
-        "mcp_method": mcp_method,
-        "tool_name": tool_name,
-        "crud_verb": crud_verb,
+        **triage_base,
         "digital_access_category": da_category,
         "billable_items": billable,
         "status_code": effective_status,
@@ -1561,6 +1646,7 @@ async def proxy_mcp(request: Request) -> Response:
         "response_bytes": resp_bytes,
         "estimated_llm_tokens": round(resp_bytes / 4),
         "policy_decision": policy_decision,
+        "decision_detail": decision_detail,
     })
 
     out_headers = {

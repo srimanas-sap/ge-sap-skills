@@ -98,6 +98,12 @@ def _normalize_row(row: dict[str, Any]) -> dict[str, Any]:
         "principal_hash": str(_pick("principal_hash", "caller_hash", default="anonymous")).strip(),
         "trace_id": str(_pick("trace_id", default="")).strip(),
         "correlation_id": str(_pick("correlation_id", default="")).strip(),
+        "session_id": str(_pick("session_id", default="")).strip(),
+        "invocation_id": str(_pick("invocation_id", default="")).strip(),
+        "prompt_hash": str(_pick("prompt_hash", default="")).strip(),
+        "prompt_preview": str(_pick("prompt_preview", default="")).strip(),
+        "odata_target": str(_pick("odata_target", default="")).strip(),
+        "decision_detail": str(_pick("decision_detail", default="")).strip(),
         "sap_service": str(_pick("sap_service", "service_slug", default="odata")).strip(),
         "mcp_method": str(_pick("mcp_method", default="")).strip(),
         "mcp_tool": str(_pick("mcp_tool", "tool_name", default="")).strip(),
@@ -644,8 +650,190 @@ def build_dashboard_html(
       transition: opacity 0.2s ease;
     }}
     .toast.show {{ opacity: 1; }}
+    tbody tr[data-triage-idx] {{ cursor: pointer; }}
+    .target-cell {{
+      max-width: 240px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }}
+    .turn-list {{ display: flex; flex-direction: column; gap: 12px; }}
+    .turn-card {{
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      background: var(--surface-alt);
+      padding: 13px 15px;
+      cursor: pointer;
+      transition: border-color 0.15s ease, background 0.15s ease;
+    }}
+    .turn-card:hover {{ border-color: var(--primary); background: var(--surface-hover); }}
+    .turn-head {{
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      margin-bottom: 8px;
+    }}
+    .turn-prompt {{
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--text);
+      line-height: 1.4;
+      word-break: break-word;
+    }}
+    .turn-meta {{
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+      font-size: 11.5px;
+      color: var(--text-muted);
+      margin-top: 4px;
+    }}
+    .turn-steps {{
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-top: 8px;
+    }}
+    .step-chip {{
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 3px 9px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      font-size: 11px;
+      font-family: var(--font-mono);
+      color: var(--text);
+    }}
+    .triage-backdrop {{
+      position: fixed;
+      inset: 0;
+      background: rgba(15, 23, 42, 0.48);
+      backdrop-filter: blur(2px);
+      z-index: 900;
+      display: none;
+      justify-content: flex-end;
+    }}
+    .triage-backdrop.open {{ display: flex; }}
+    .triage-drawer {{
+      width: min(560px, 96vw);
+      height: 100%;
+      background: var(--surface);
+      color: var(--text);
+      box-shadow: -8px 0 32px rgba(15, 23, 42, 0.22);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }}
+    .triage-head {{
+      padding: 16px 20px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      background: var(--surface-alt);
+    }}
+    .triage-body {{
+      padding: 18px 20px 28px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }}
+    .triage-sec {{
+      border: 1px solid var(--border-soft);
+      border-radius: 12px;
+      padding: 13px 15px;
+      background: var(--surface-alt);
+    }}
+    .triage-sec-title {{
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--text-muted);
+      margin-bottom: 8px;
+    }}
+    .prompt-box {{
+      padding: 10px 12px;
+      border-radius: 10px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      font-size: 12.5px;
+      line-height: 1.5;
+      color: var(--text);
+      word-break: break-word;
+    }}
+    .prompt-box.zero-pii {{
+      border-color: var(--green);
+      background: var(--green-bg);
+      color: var(--green);
+      font-size: 12px;
+    }}
+    .triage-kv-grid {{
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 8px;
+      margin-top: 10px;
+    }}
+    .triage-kv {{
+      background: var(--surface);
+      border: 1px solid var(--border-soft);
+      border-radius: 8px;
+      padding: 7px 9px;
+      min-width: 0;
+    }}
+    .triage-k {{ font-size: 10px; text-transform: uppercase; color: var(--text-subtle); font-weight: 700; }}
+    .triage-v {{
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      color: var(--text);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      margin-top: 2px;
+    }}
+    .wf-item {{
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 8px 10px;
+      border-radius: 9px;
+      border: 1px solid var(--border-soft);
+      background: var(--surface);
+      margin-top: 6px;
+      cursor: pointer;
+      font-size: 12px;
+    }}
+    .wf-item.active {{ border-color: var(--primary); box-shadow: 0 0 0 2px var(--primary-soft); }}
+    .triage-links {{
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }}
+    .triage-link-btn {{
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 7px 12px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--primary);
+      font-size: 12px;
+      font-weight: 600;
+      text-decoration: none;
+      cursor: pointer;
+    }}
+    .triage-link-btn:hover {{ background: var(--primary-soft); border-color: var(--primary); }}
     @media print {{
-      .filter-bar, .top-actions, .toast {{ display: none !important; }}
+      .filter-bar, .top-actions, .toast, .triage-backdrop {{ display: none !important; }}
       body {{ background: #fff !important; color: #000 !important; }}
       .shell {{ padding: 0; max-width: none; }}
       .card, .kpi-card {{ box-shadow: none !important; break-inside: avoid; }}
@@ -755,15 +943,22 @@ def build_dashboard_html(
 
     <section class="card">
       <div class="card-head">
-        <h2 class="card-title">Zero-JWT-Leak Governance Audit Trail</h2>
-        <span class="card-badge" id="badge-table-count">0 events</span>
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+          <h2 class="card-title">Zero-JWT-Leak Governance Audit Trail</h2>
+          <div class="seg-group" role="group" aria-label="Audit view mode">
+            <button type="button" class="seg-btn active" data-audit-view="table">All Events</button>
+            <button type="button" class="seg-btn" data-audit-view="turns">Group by Prompt Turn</button>
+          </div>
+        </div>
+        <span class="card-badge" id="badge-table-count">0 events · Click any row to triage</span>
       </div>
-      <div class="table-wrap">
+      <div id="audit-table-wrap" class="table-wrap">
         <table>
           <thead>
             <tr>
               <th>Timestamp (UTC)</th>
               <th>SAP Service</th>
+              <th>Prompt / OData Target</th>
               <th>Principal Hash</th>
               <th>Verb</th>
               <th>Digital Access</th>
@@ -771,18 +966,32 @@ def build_dashboard_html(
               <th>HTTP</th>
               <th>Latency</th>
               <th>Est. Tokens</th>
-              <th>Trace ID</th>
+              <th>Trace / Triage</th>
             </tr>
           </thead>
           <tbody id="audit-tbody"></tbody>
         </table>
       </div>
+      <div id="audit-turns-wrap" class="turn-list" style="display:none"></div>
     </section>
 
     <footer class="footer-note">
       <span id="footer-source"></span>
       <span>Powered by Customer-Owned BigQuery Sink (<code>v_sap_byomcp_bi_flat_telemetry</code>) · Zero Plaintext JWTs / Secrets · Ref Arch 137800 Pattern 1</span>
     </footer>
+  </div>
+
+  <div class="triage-backdrop" id="triage-backdrop" role="dialog" aria-modal="true" aria-label="Prompt and Trace Triage">
+    <aside class="triage-drawer">
+      <div class="triage-head">
+        <div>
+          <div style="font-size:15px;font-weight:700">Prompt &amp; Trace Triage Inspector</div>
+          <div style="font-size:11.5px;color:var(--text-muted)" id="triage-subtitle">Correlating Gemini Enterprise prompt turn → SAP OData call</div>
+        </div>
+        <button type="button" class="btn btn-surface" id="btn-close-triage">Close &times;</button>
+      </div>
+      <div class="triage-body" id="triage-body"></div>
+    </aside>
   </div>
 
   <div class="toast" id="toast"></div>
@@ -798,7 +1007,8 @@ def build_dashboard_html(
       service: '',
       decision: '',
       hideControlPlane: false,
-      search: ''
+      search: '',
+      auditView: 'table'
     }};
 
     const PALETTE = ['#1a73e8', '#7627bb', '#007b83', '#137333', '#e37400', '#c5221f', '#3c4043', '#0b57d0'];
@@ -875,7 +1085,7 @@ def build_dashboard_html(
         if (state.decision && r.policy_decision !== state.decision) return false;
         if (state.hideControlPlane && r.digital_access_category === 'MCP_CONTROL_PLANE') return false;
         if (q) {{
-          const hay = `${{r.cloud_run_service}} ${{r.sap_service}} ${{r.mcp_tool}} ${{r.principal_hash}} ${{r.policy_decision}} ${{r.digital_access_category}} ${{r.trace_id}} ${{r.correlation_id}} ${{r.http_status}}`.toLowerCase();
+          const hay = `${{r.cloud_run_service}} ${{r.sap_service}} ${{r.mcp_tool}} ${{r.principal_hash}} ${{r.policy_decision}} ${{r.digital_access_category}} ${{r.trace_id}} ${{r.correlation_id}} ${{r.session_id}} ${{r.invocation_id}} ${{r.prompt_hash}} ${{r.prompt_preview}} ${{r.odata_target}} ${{r.decision_detail}} ${{r.http_status}}`.toLowerCase();
           if (!hay.includes(q)) return false;
         }}
         return true;
@@ -1079,17 +1289,35 @@ def build_dashboard_html(
       // Timeline
       renderTimeline(rows);
 
-      // Audit Table (top 200 filtered rows)
-      document.getElementById('badge-table-count').textContent = `${{fmtNum(rows.length)}} event(s)${{rows.length > 200 ? ' (showing latest 200)' : ''}}`;
+      // Audit Table & Group-by-Prompt-Turn View
+      const visibleRows = rows.slice(0, 200);
+      window.__VISIBLE_AUDIT_ROWS = visibleRows;
+      document.getElementById('badge-table-count').textContent = `${{fmtNum(rows.length)}} event(s)${{rows.length > 200 ? ' (showing latest 200)' : ''}} · Click any row to triage`;
+
+      const tableWrap = document.getElementById('audit-table-wrap');
+      const turnsWrap = document.getElementById('audit-turns-wrap');
+      if (tableWrap && turnsWrap) {{
+        tableWrap.style.display = state.auditView === 'table' ? 'block' : 'none';
+        turnsWrap.style.display = state.auditView === 'turns' ? 'flex' : 'none';
+      }}
+
       const tbody = document.getElementById('audit-tbody');
-      tbody.innerHTML = rows.length
-        ? rows.slice(0, 200).map((r) => {{
+      tbody.innerHTML = visibleRows.length
+        ? visibleRows.map((r, idx) => {{
             const shortTs = String(r.event_ts || '').replace('T', ' ').slice(0, 19);
-            const shortTrace = r.trace_id ? r.trace_id.slice(0, 12) + '…' : '—';
+            const shortTrace = r.trace_id ? r.trace_id.slice(0, 10) + '…' : '—';
             const httpCls = r.http_status >= 500 ? 'red' : r.http_status >= 400 ? 'amber' : 'green';
-            return `<tr>
+            const targetLine = r.odata_target || r.mcp_tool || r.mcp_method || '—';
+            const promptLine = r.prompt_preview
+              ? `Prompt: "${{r.prompt_preview}}"`
+              : (r.prompt_hash ? `${{r.prompt_hash}}${{r.invocation_id ? ' · inv ' + r.invocation_id.slice(0, 10) : ''}}` : (r.decision_detail || ''));
+            return `<tr data-triage-idx="${{idx}}" title="Click to open Prompt & Trace Triage Inspector">
               <td class="mono">${{esc(shortTs)}}</td>
               <td class="mono" style="font-weight:600">${{esc(r.sap_service)}}${{r.cloud_run_service ? `<div style="font-size:10px;font-weight:500;color:var(--text-subtle)">${{esc(r.cloud_run_service)}}</div>` : ''}}</td>
+              <td class="target-cell">
+                <div class="mono" style="font-weight:600;overflow:hidden;text-overflow:ellipsis" title="${{esc(targetLine)}}">${{esc(targetLine)}}</div>
+                ${{promptLine ? `<div style="font-size:10.5px;color:var(--text-muted);overflow:hidden;text-overflow:ellipsis" title="${{esc(promptLine)}}">${{esc(promptLine)}}</div>` : ''}}
+              </td>
               <td class="mono">${{esc(r.principal_hash)}}</td>
               <td class="mono">${{esc(r.crud_verb)}}</td>
               <td><span class="pill teal">${{esc(r.digital_access_category)}}</span></td>
@@ -1097,12 +1325,71 @@ def build_dashboard_html(
               <td><span class="pill ${{httpCls}}">${{r.http_status}}</span></td>
               <td class="mono">${{fmtNum(r.latency_ms)}} ms</td>
               <td class="mono">${{fmtNum(r.estimated_llm_tokens)}}</td>
-              <td>${{r.trace_id ? `<button type="button" class="trace-btn" data-copy-trace="${{esc(r.trace_id)}}" title="Click to copy full W3C trace_id">${{esc(shortTrace)}}</button>` : '—'}}</td>
+              <td>
+                <button type="button" class="trace-btn" data-open-triage="${{idx}}" title="Inspect prompt turn, sibling SAP calls & Cloud Trace">${{esc(shortTrace)}} &rarr;</button>
+              </td>
             </tr>`;
           }}).join('')
-        : '<tr><td colspan="10"><div class="empty-state">No telemetry events match your filters. Run a prompt in Gemini Enterprise or click Reset.</div></td></tr>';
+        : '<tr><td colspan="11"><div class="empty-state">No telemetry events match your filters. Run a prompt in Gemini Enterprise or click Reset.</div></td></tr>';
 
-      // Bind interactive click-to-filter on bars/donuts & trace copy
+      // Grouped by Prompt Turn (invocation_id -> trace_id fallback)
+      if (turnsWrap) {{
+        const groups = new Map();
+        visibleRows.forEach((r, idx) => {{
+          const key = r.invocation_id || r.trace_id || `single_${{idx}}`;
+          if (!groups.has(key)) groups.set(key, {{ key, isInvocation: Boolean(r.invocation_id), rows: [], firstIdx: idx }});
+          groups.get(key).rows.push({{ r, idx }});
+        }});
+        const turnArr = [...groups.values()];
+        turnsWrap.innerHTML = turnArr.length
+          ? turnArr.map((g) => {{
+              const chronological = [...g.rows].reverse();
+              const headRow = g.rows[0].r;
+              const promptPreview = g.rows.find((x) => x.r.prompt_preview)?.r.prompt_preview || '';
+              const promptHash = g.rows.find((x) => x.r.prompt_hash)?.r.prompt_hash || '';
+              const sessId = g.rows.find((x) => x.r.session_id)?.r.session_id || '';
+              const totalLat = Math.round(g.rows.reduce((a, x) => a + (x.r.latency_ms || 0), 0));
+              const totalTok = g.rows.reduce((a, x) => a + (x.r.estimated_llm_tokens || 0), 0);
+              const blockedCnt = g.rows.filter((x) => (x.r.policy_decision || '').startsWith('BLOCKED') || x.r.http_status >= 400).length;
+              const badgeCls = blockedCnt > 0 ? 'amber' : 'green';
+              const badgeLbl = blockedCnt > 0 ? `${{blockedCnt}} block / err` : 'All allowed';
+              const titleHtml = promptPreview
+                ? `<div class="turn-prompt">&ldquo;${{esc(promptPreview)}}&rdquo;</div>`
+                : `<div class="turn-prompt">${{g.isInvocation ? 'Zero-PII Prompt Turn' : 'Trace Group (Pre-Invocation Header)'}} <span class="mono" style="color:var(--primary)">${{esc(promptHash || g.key.slice(0, 18))}}</span></div>`;
+              const stepsHtml = chronological.slice(0, 10).map((x, stepNo) => {{
+                const col = decisionColor(x.r.policy_decision);
+                const lbl = x.r.odata_target || x.r.sap_service;
+                return `<span class="step-chip" title="${{esc(x.r.policy_decision + (x.r.decision_detail ? ': ' + x.r.decision_detail : ''))}}">
+                  <span style="width:7px;height:7px;border-radius:50%;background:${{col}}"></span>
+                  <span>#${{stepNo + 1}} ${{esc(x.r.sap_service)}}</span>
+                  <span style="color:var(--text-subtle)">${{esc(lbl.slice(0, 26))}}</span>
+                  <strong>${{x.r.http_status}}</strong>
+                </span>`;
+              }}).join('');
+              return `<div class="turn-card" data-triage-idx="${{g.firstIdx}}">
+                <div class="turn-head">
+                  <div style="min-width:0;flex:1">
+                    ${{titleHtml}}
+                    <div class="turn-meta">
+                      <span class="mono">${{esc(String(headRow.event_ts || '').replace('T', ' ').slice(0, 19))}} UTC</span>
+                      <span>&middot; ${{g.rows.length}} SAP call(s)</span>
+                      <span>&middot; ${{fmtNum(totalLat)}} ms total</span>
+                      <span>&middot; ${{fmtNum(totalTok)}} est. tokens</span>
+                      ${{sessId ? `<span class="mono">&middot; session ${{esc(sessId.slice(0, 14))}}</span>` : ''}}
+                    </div>
+                  </div>
+                  <div style="display:flex;align-items:center;gap:8px;flex-shrink:0">
+                    <span class="pill ${{badgeCls}}">${{badgeLbl}}</span>
+                    <span class="pill blue">Triage &rarr;</span>
+                  </div>
+                </div>
+                <div class="turn-steps">${{stepsHtml}}${{chronological.length > 10 ? `<span class="step-chip">+${{chronological.length - 10}} more</span>` : ''}}</div>
+              </div>`;
+            }}).join('')
+          : '<div class="empty-state">No prompt turns match your filters.</div>';
+      }}
+
+      // Bind interactive click-to-filter on bars/donuts & triage drawer
       document.querySelectorAll('[data-click-service]').forEach((n) => {{
         n.addEventListener('click', () => {{
           const v = n.dataset.clickService;
@@ -1119,13 +1406,200 @@ def build_dashboard_html(
           render();
         }});
       }});
-      document.querySelectorAll('[data-copy-trace]').forEach((btn) => {{
-        btn.addEventListener('click', () => {{
-          navigator.clipboard?.writeText(btn.dataset.copyTrace);
-          showToast('Copied full W3C trace_id');
+      document.querySelectorAll('[data-triage-idx]').forEach((el) => {{
+        el.addEventListener('click', () => {{
+          const idx = Number(el.dataset.triageIdx);
+          if (Number.isFinite(idx) && visibleRows[idx]) openTriageDrawer(visibleRows[idx]);
+        }});
+      }});
+      document.querySelectorAll('[data-open-triage]').forEach((btn) => {{
+        btn.addEventListener('click', (e) => {{
+          e.stopPropagation();
+          const idx = Number(btn.dataset.openTriage);
+          if (Number.isFinite(idx) && visibleRows[idx]) openTriageDrawer(visibleRows[idx]);
         }});
       }});
     }}
+
+    function buildGcpConsoleUrls(r) {{
+      const proj = (META.project_id && !META.project_id.includes(' ') && META.project_id !== '<PROJECT_ID>') ? META.project_id : '';
+      if (!proj) return {{ proj: '', traceUrl: '', logsUrl: '', agentUrl: '', gcloudCmd: '' }};
+      const tid = r.trace_id || '';
+      const cid = r.correlation_id || '';
+      const svc = r.cloud_run_service || '';
+      const tsMs = parseTs(r.event_ts);
+      const startIso = !Number.isNaN(tsMs) ? new Date(tsMs - 120000).toISOString() : '';
+      const endIso = !Number.isNaN(tsMs) ? new Date(tsMs + 120000).toISOString() : '';
+
+      const traceUrl = tid
+        ? `https://console.cloud.google.com/traces/list?project=${{encodeURIComponent(proj)}}&tid=${{encodeURIComponent(tid)}}`
+        : `https://console.cloud.google.com/traces/list?project=${{encodeURIComponent(proj)}}`;
+
+      const logClauses = ['resource.type="cloud_run_revision"'];
+      if (svc) logClauses.push(`resource.labels.service_name="${{svc}}"`);
+      if (r.invocation_id) logClauses.push(`(jsonPayload.invocation_id="${{r.invocation_id}}" OR textPayload:"[egress]")`);
+      else if (tid) logClauses.push(`(jsonPayload.trace_id="${{tid}}" OR trace:"${{tid}}" OR textPayload:"[egress]")`);
+      else if (cid) logClauses.push(`"${{cid}}"`);
+      if (startIso && endIso) logClauses.push(`timestamp>="${{startIso}}" AND timestamp<="${{endIso}}"`);
+      const logQuery = logClauses.join(' AND ');
+      const logsUrl = `https://console.cloud.google.com/logs/query;query=${{encodeURIComponent(logQuery)}}?project=${{encodeURIComponent(proj)}}`;
+      const agentUrl = `https://console.cloud.google.com/vertex-ai/agents/agent-engines?project=${{encodeURIComponent(proj)}}`;
+
+      const cliFilter = logQuery.replace(/'/g, "'\\''");
+      const gcloudCmd = `gcloud logging read '${{cliFilter}}' --project=${{proj}} --limit=30 --format="table(timestamp.date('%H:%M:%S'),severity,jsonPayload.service_slug,jsonPayload.policy_decision,jsonPayload.odata_target,jsonPayload.decision_detail,textPayload)"`;
+      return {{ proj, traceUrl, logsUrl, agentUrl, gcloudCmd }};
+    }}
+
+    function openTriageDrawer(row) {{
+      const backdrop = document.getElementById('triage-backdrop');
+      const body = document.getElementById('triage-body');
+      const sub = document.getElementById('triage-subtitle');
+      if (!backdrop || !body) return;
+
+      // Find all sibling SAP calls in the same prompt turn (invocation_id preferred, else trace_id)
+      const groupKey = row.invocation_id || row.trace_id || '';
+      const siblings = groupKey
+        ? ALL_ROWS.filter((x) => (row.invocation_id ? x.invocation_id === row.invocation_id : x.trace_id === row.trace_id))
+            .slice()
+            .sort((a, b) => String(a.event_ts || '').localeCompare(String(b.event_ts || '')))
+        : [row];
+      window.__TRIAGE_SIBLINGS = siblings;
+
+      const anyPreview = row.prompt_preview || siblings.find((x) => x.prompt_preview)?.prompt_preview || '';
+      const anyPromptHash = row.prompt_hash || siblings.find((x) => x.prompt_hash)?.prompt_hash || '';
+      const anySession = row.session_id || siblings.find((x) => x.session_id)?.session_id || '';
+      const anyInv = row.invocation_id || '';
+      const gcp = buildGcpConsoleUrls(row);
+
+      if (sub) {{
+        sub.textContent = `${{row.sap_service}} · ${{String(row.event_ts || '').replace('T', ' ').slice(0, 19)}} UTC · ${{siblings.length}} call(s) in turn`;
+      }}
+
+      const promptBoxHtml = anyPreview
+        ? `<div class="prompt-box">
+             <div style="margin-bottom:6px"><span class="pill amber">Opt-In Redacted Prompt Preview (160 chars)</span></div>
+             <div>&ldquo;${{esc(anyPreview)}}&rdquo;</div>
+           </div>`
+        : `<div class="prompt-box zero-pii">
+             <strong>&#10003; Zero-PII Privacy Active (Default):</strong> User prompt text is intentionally withheld from BigQuery &amp; Cloud Run logs. Use <code>invocation_id</code> / <code>session_id</code> or click <strong>Vertex AI Agent Engine</strong> / <strong>Cloud Trace</strong> below to view the full prompt &amp; LLM reasoning inside your GCP project.
+           </div>`;
+
+      const detailBanner = row.decision_detail
+        ? `<div style="margin-top:10px;padding:9px 11px;border-radius:9px;border:1px solid var(--border);background:var(--surface);font-size:12px;line-height:1.45">
+             <div style="font-size:10px;font-weight:700;text-transform:uppercase;color:var(--text-subtle);margin-bottom:3px">Policy / SAP Diagnostic Detail</div>
+             <div class="mono" style="white-space:normal;word-break:break-word">${{esc(row.decision_detail)}}</div>
+           </div>`
+        : '';
+
+      const wfHtml = siblings.map((s, i) => {{
+        const isCurrent = s === row || (s.event_ts === row.event_ts && s.correlation_id === row.correlation_id && s.sap_service === row.sap_service);
+        const tsShort = String(s.event_ts || '').replace('T', ' ').slice(11, 19);
+        const httpCls = s.http_status >= 500 ? 'red' : s.http_status >= 400 ? 'amber' : 'green';
+        return `<div class="wf-item ${{isCurrent ? 'active' : ''}}" data-sibling-idx="${{i}}">
+          <div style="min-width:0;flex:1">
+            <div class="mono" style="font-weight:600">#${{i + 1}} ${{esc(s.sap_service)}} <span style="color:var(--text-muted);font-weight:400">${{esc(s.odata_target || s.mcp_tool || s.mcp_method)}}</span></div>
+            <div style="font-size:11px;color:var(--text-subtle)">${{esc(tsShort)}} UTC &middot; ${{fmtNum(s.latency_ms)}} ms &middot; ${{fmtNum(s.estimated_llm_tokens)}} tok</div>
+          </div>
+          <div style="display:flex;align-items:center;gap:6px;flex-shrink:0">
+            <span class="pill ${{decisionPillClass(s.policy_decision)}}">${{esc(s.policy_decision)}}</span>
+            <span class="pill ${{httpCls}}">${{s.http_status}}</span>
+          </div>
+        </div>`;
+      }}).join('');
+
+      const linksHtml = gcp.proj
+        ? `<div class="triage-links">
+             <a class="triage-link-btn" href="${{esc(gcp.traceUrl)}}" target="_blank" rel="noopener noreferrer">Open in Cloud Trace &#8599;</a>
+             <a class="triage-link-btn" href="${{esc(gcp.logsUrl)}}" target="_blank" rel="noopener noreferrer">Open Cloud Run Logs + [egress] &#8599;</a>
+             <a class="triage-link-btn" href="${{esc(gcp.agentUrl)}}" target="_blank" rel="noopener noreferrer">Open Agent Engine Traces &#8599;</a>
+             <button type="button" class="triage-link-btn" id="btn-copy-gcloud-triage">Copy gcloud Triage Command</button>
+           </div>`
+        : `<div style="font-size:12px;color:var(--text-muted)">Connect this dashboard to a GCP project to unlock 1-click Cloud Trace, Cloud Logging, and Vertex AI Agent Engine deep links.</div>`;
+
+      body.innerHTML = `
+        <div class="triage-sec">
+          <div class="triage-sec-title">1. Triggering Prompt Turn &amp; Correlation IDs</div>
+          ${{promptBoxHtml}}
+          <div class="triage-kv-grid">
+            <div class="triage-kv"><div class="triage-k">Invocation ID (Prompt Turn)</div><div class="triage-v" title="${{esc(anyInv || 'Not present (pre-upgrade agent)')}}">${{esc(anyInv || '— (upgrade ADK to tag)')}}</div></div>
+            <div class="triage-kv"><div class="triage-k">Session ID</div><div class="triage-v" title="${{esc(anySession || '—')}}">${{esc(anySession || '—')}}</div></div>
+            <div class="triage-kv"><div class="triage-k">Prompt Hash (Zero PII)</div><div class="triage-v">${{esc(anyPromptHash || '—')}}</div></div>
+            <div class="triage-kv"><div class="triage-k">Named Principal Hash</div><div class="triage-v">${{esc(row.principal_hash || 'anonymous')}}</div></div>
+            <div class="triage-kv"><div class="triage-k">W3C Trace ID</div><div class="triage-v" title="${{esc(row.trace_id)}}">${{esc(row.trace_id || '—')}}</div></div>
+            <div class="triage-kv"><div class="triage-k">Correlation ID</div><div class="triage-v" title="${{esc(row.correlation_id)}}">${{esc(row.correlation_id || '—')}}</div></div>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px">
+            ${{row.trace_id ? `<button type="button" class="btn btn-surface" data-copy-val="${{esc(row.trace_id)}}">Copy Trace ID</button>` : ''}}
+            ${{anyInv ? `<button type="button" class="btn btn-surface" data-copy-val="${{esc(anyInv)}}">Copy Invocation ID</button>` : ''}}
+            ${{anySession ? `<button type="button" class="btn btn-surface" data-copy-val="${{esc(anySession)}}">Copy Session ID</button>` : ''}}
+          </div>
+        </div>
+
+        <div class="triage-sec">
+          <div class="triage-sec-title">2. Selected SAP OData Call &amp; Governance Verdict</div>
+          <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px">
+            <span class="pill ${{decisionPillClass(row.policy_decision)}}">${{esc(row.policy_decision)}}</span>
+            <span class="pill teal">${{esc(row.digital_access_category)}}</span>
+            <span class="pill blue">HTTP ${{row.http_status}}</span>
+            <span class="pill blue">${{fmtNum(row.latency_ms)}} ms</span>
+          </div>
+          <div class="triage-kv-grid">
+            <div class="triage-kv"><div class="triage-k">SAP Service / Cloud Run</div><div class="triage-v">${{esc(row.sap_service)}} · ${{esc(row.cloud_run_service || '—')}}</div></div>
+            <div class="triage-kv"><div class="triage-k">OData Target &amp; Params</div><div class="triage-v" title="${{esc(row.odata_target || row.mcp_tool || '—')}}">${{esc(row.odata_target || row.mcp_tool || '—')}}</div></div>
+          </div>
+          ${{detailBanner}}
+        </div>
+
+        <div class="triage-sec">
+          <div class="triage-sec-title">3. Prompt Turn Waterfall (${{siblings.length}} correlated SAP call${{siblings.length === 1 ? '' : 's'}})</div>
+          <div>${{wfHtml}}</div>
+        </div>
+
+        <div class="triage-sec">
+          <div class="triage-sec-title">4. Jump to Full Logs &amp; LLM Reasoning in Google Cloud</div>
+          ${{linksHtml}}
+        </div>
+      `;
+
+      body.querySelectorAll('[data-copy-val]').forEach((b) => {{
+        b.addEventListener('click', () => {{
+          navigator.clipboard?.writeText(b.dataset.copyVal);
+          showToast('Copied to clipboard');
+        }});
+      }});
+      body.querySelectorAll('[data-sibling-idx]').forEach((el) => {{
+        el.addEventListener('click', () => {{
+          const sIdx = Number(el.dataset.siblingIdx);
+          if (Number.isFinite(sIdx) && siblings[sIdx]) openTriageDrawer(siblings[sIdx]);
+        }});
+      }});
+      document.getElementById('btn-copy-gcloud-triage')?.addEventListener('click', () => {{
+        navigator.clipboard?.writeText(gcp.gcloudCmd);
+        showToast('Copied gcloud logging read triage command');
+      }});
+
+      backdrop.classList.add('open');
+    }}
+
+    function closeTriageDrawer() {{
+      document.getElementById('triage-backdrop')?.classList.remove('open');
+    }}
+    document.getElementById('btn-close-triage')?.addEventListener('click', closeTriageDrawer);
+    document.getElementById('triage-backdrop')?.addEventListener('click', (e) => {{
+      if (e.target && e.target.id === 'triage-backdrop') closeTriageDrawer();
+    }});
+    document.addEventListener('keydown', (e) => {{
+      if (e.key === 'Escape') closeTriageDrawer();
+    }});
+
+    document.querySelectorAll('[data-audit-view]').forEach((btn) => {{
+      btn.addEventListener('click', () => {{
+        document.querySelectorAll('[data-audit-view]').forEach((b) => b.classList.remove('active'));
+        btn.classList.add('active');
+        state.auditView = btn.dataset.auditView;
+        render();
+      }});
+    }});
 
     function updateHeaderMeta() {{
       document.getElementById('sub-usecase').textContent = `${{META.use_case_name}} · Customer-Owned BigQuery & Zero-JWT-Leak Telemetry`;
@@ -1171,7 +1645,7 @@ def build_dashboard_html(
     document.getElementById('btn-print').addEventListener('click', () => window.print());
     document.getElementById('btn-export-csv').addEventListener('click', () => {{
       const rows = getFilteredRows();
-      const cols = ['event_ts', 'cloud_run_service', 'sap_service', 'principal_hash', 'crud_verb', 'digital_access_category', 'billable_items', 'policy_decision', 'http_status', 'latency_ms', 'estimated_llm_tokens', 'trace_id'];
+      const cols = ['event_ts', 'cloud_run_service', 'sap_service', 'odata_target', 'principal_hash', 'session_id', 'invocation_id', 'prompt_hash', 'prompt_preview', 'crud_verb', 'digital_access_category', 'billable_items', 'policy_decision', 'decision_detail', 'http_status', 'latency_ms', 'estimated_llm_tokens', 'trace_id'];
       const csv = [cols.join(','), ...rows.map((r) => cols.map((c) => `"${{String(r[c] ?? '').replace(/"/g, '""')}}"`).join(','))].join('\\n');
       const blob = new Blob([csv], {{ type: 'text/csv;charset=utf-8' }});
       const a = document.createElement('a');
@@ -1192,6 +1666,12 @@ def build_dashboard_html(
           principal_hash: r.principal_hash || r.caller_hash || 'anonymous',
           trace_id: r.trace_id || '',
           correlation_id: r.correlation_id || '',
+          session_id: r.session_id || '',
+          invocation_id: r.invocation_id || '',
+          prompt_hash: r.prompt_hash || '',
+          prompt_preview: r.prompt_preview || '',
+          odata_target: r.odata_target || '',
+          decision_detail: r.decision_detail || '',
           sap_service: r.sap_service || r.service_slug || 'odata',
           mcp_tool: r.mcp_tool || r.tool_name || '',
           crud_verb: String(r.crud_verb || 'read').toLowerCase(),
@@ -1285,13 +1765,20 @@ def build_dashboard_html(
       }});
       document.getElementById('btn-load-sample')?.addEventListener('click', () => {{
         const now = Date.now();
-        const mk = (minsAgo, svc, dec, da, http, lat, tok) => ({{
+        const mk = (minsAgo, svc, dec, da, http, lat, tok, inv, phash, target, detail) => ({{
           event_ts: new Date(now - minsAgo * 60000).toISOString(),
           cloud_run_service: 'sap-trial-balance-mcp',
           principal_hash: 'principal_demo_cfo01',
-          trace_id: '4bf92f3577b34da6a3ce929d0e0e4736',
+          trace_id: inv === 'inv_close_triage_01' ? '4bf92f3577b34da6a3ce929d0e0e4736' : '8ac12d7709e44ba19fa8410c2b91e002',
+          correlation_id: `corr_${{inv}}_${{minsAgo}}`,
+          session_id: 'sess_ge_cfo_demo_01',
+          invocation_id: inv,
+          prompt_hash: phash,
+          prompt_preview: '',
+          odata_target: target,
+          decision_detail: detail,
           sap_service: svc,
-          crud_verb: dec === 'BLOCKED_READ_ONLY' ? 'create' : 'read',
+          crud_verb: dec === 'BLOCKED_READ_ONLY_MODE' ? 'create' : 'read',
           digital_access_category: da,
           billable_items: 0,
           policy_decision: dec,
@@ -1301,16 +1788,16 @@ def build_dashboard_html(
           estimated_llm_tokens: tok
         }});
         ALL_ROWS = [
-          mk(2, 'journal_items', 'ALLOWED', 'FREE_READ', 200, 412, 1850),
-          mk(3, 'gl_accounts', 'ALLOWED', 'FREE_READ', 200, 290, 920),
-          mk(4, 'profit_center', 'ALLOWED', 'FREE_READ', 200, 245, 640),
-          mk(5, 'journal_items', 'BLOCKED_UNFILTERED_SCAN', 'BLOCKED_READ', 403, 1.2, 0),
-          mk(7, 'company_code', 'ALLOWED', 'FREE_READ', 200, 198, 410),
-          mk(12, 'supplier_invoice', 'BLOCKED_READ_ONLY', 'BLOCKED_MUTATION', 403, 0.9, 0)
+          mk(2, 'journal_items', 'ALLOWED', 'FREE_READ', 200, 412, 1850, 'inv_close_triage_01', 'prompt_8f2a9c41b0e7', "list A_JournalEntryItemBasic ($top=50, $filter=CompanyCode eq '1710' and Ledger eq '0L')", ''),
+          mk(3, 'gl_accounts', 'ALLOWED', 'FREE_READ', 200, 290, 920, 'inv_close_triage_01', 'prompt_8f2a9c41b0e7', "list A_GLAccountInChartOfAccounts ($top=25, $filter=ChartOfAccounts eq 'YCOA')", ''),
+          mk(4, 'profit_center', 'ALLOWED', 'FREE_READ', 200, 245, 640, 'inv_close_triage_01', 'prompt_8f2a9c41b0e7', "list A_ProfitCenter ($top=25, $filter=ControllingArea eq 'A000')", ''),
+          mk(5, 'journal_items', 'BLOCKED_UNFILTERED_SCAN', 'BLOCKED_READ', 403, 1.2, 0, 'inv_close_triage_01', 'prompt_8f2a9c41b0e7', 'list A_JournalEntryItemBasic', 'Blocked unfiltered read on high-volume SAP entity A_JournalEntryItemBasic — add $filter.'),
+          mk(7, 'company_code', 'ALLOWED', 'FREE_READ', 200, 198, 410, 'inv_close_triage_01', 'prompt_8f2a9c41b0e7', "list A_CompanyCode ($filter=CompanyCode eq '1710')", ''),
+          mk(12, 'supplier_invoice', 'BLOCKED_READ_ONLY_MODE', 'BLOCKED_MUTATION', 403, 0.9, 0, 'inv_write_test_02', 'prompt_3e91d40ac712', 'create A_SupplierInvoice', 'Write/mutation blocked because AUTONOMY_MODE=read_only is enforced.')
         ];
         populateFilterOptions();
         render();
-        showToast('Loaded 6 illustrative preview events');
+        showToast('Loaded 6 illustrative preview events (2 prompt turns)');
       }});
       refreshFromLiveApi(true);
     }}

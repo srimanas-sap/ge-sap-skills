@@ -1089,6 +1089,7 @@ def render_deploy_commands(
     ])
 
     if opt in BYO_MCP_OPTIONS:
+        log_prompt_preview = bool(metering.get("log_prompt_preview", False))
         env_pairs = [
             f"AUTH_MODE={opt}",
             f"AUTONOMY_MODE={autonomy_mode}",
@@ -1101,6 +1102,7 @@ def render_deploy_commands(
             "RATE_LIMIT_PER_USER_PER_MIN=60",
             "CIRCUIT_BREAKER_FAIL_THRESHOLD=5",
             "CIRCUIT_BREAKER_OPEN_S=30",
+            f"ALLOW_PROMPT_PREVIEW_LOGGING={'true' if log_prompt_preview else 'false'}",
         ]
         sap_client_val = str(auth.get("sap_client") or "").strip()
         if sap_client_val or opt in ("nobtp", "basic_sbx"):
@@ -1296,6 +1298,7 @@ def render_deploy_commands(
             f'  AGENT_MODEL_LOCATION="{gcp.get("agent_model_location") or "global"}" \\',
             f'  SAP_MCP_SKIP_CLOUD_RUN_IAM="{skip_iam_flag}" \\',
             *ecc_env_lines,
+            f'  LOG_PROMPT_PREVIEW="{"true" if bool(metering.get("log_prompt_preview", False)) else "false"}" \\',
             '  AUTONOMY_MODE="${AUTONOMY_MODE}" \\',
             '  AUTONOMOUS_MAX_AMOUNT="${AUTONOMOUS_MAX_AMOUNT}" \\',
             '  "${ADK_PYTHON}" deploy_to_agent_engine.py',
