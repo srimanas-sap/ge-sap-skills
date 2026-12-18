@@ -68,7 +68,7 @@ VERIFIED_SAP_API_INDEX: list[dict[str, Any]] = [
         "ecc_bapi": "BAPI_SALESORDER_GETLIST / BAPI_SALESORDER_GETSTATUS",
         "note": "Pad numeric SalesOrder keys to 10 characters (ALPHA) and filter by SalesOrganization or CreationDate.",
         "phrases": ["sales order", "order to cash", "o2c", "otif", "backorder", "credit block", "credit hold", "delivery block", "order status", "order fulfillment", "customer order"],
-        "keywords": ["sales", "order", "orders", "backorder", "backorders", "otif", "allocation", "atp", "fulfillment", "credit", "vbak", "vbap", "va01", "va02", "va03", "va05", "sd"],
+        "keywords": ["sales", "backorder", "backorders", "otif", "allocation", "atp", "fulfillment", "credit", "vbak", "vbap", "va01", "va02", "va03", "va05", "sd"],
     },
     {
         "slug": "order_sim",
@@ -106,7 +106,7 @@ VERIFIED_SAP_API_INDEX: list[dict[str, Any]] = [
         "domain": "Logistics Execution (LE-SHP)",
         "ecc_bapi": "BAPI_INB_DELIVERY_GETLIST",
         "note": "Use API_INBOUND_DELIVERY_SRV;v=0002 to track supplier ASNs, dock receiving queues, and putaway status.",
-        "phrases": ["inbound delivery", "advance shipping notice", "asn", "receiving dock", "supplier shipment", "putaway"],
+        "phrases": ["inbound delivery", "advance shipping notice", "asn", "receiving dock", "supplier shipment", "supplier delivery", "supplier deliveries", "vendor delivery", "late supplier", "putaway"],
         "keywords": ["inbound", "asn", "receiving", "dock", "putaway", "vl31n", "vl33n", "vl32n"],
     },
     {
@@ -172,7 +172,7 @@ VERIFIED_SAP_API_INDEX: list[dict[str, Any]] = [
         "domain": "Procure-to-Pay (MM-PUR)",
         "ecc_bapi": "BAPI_PO_GETDETAIL1 / BAPI_PO_GETITEMS",
         "note": "Pad PurchaseOrder to 10 characters (ALPHA); enforce PurchasingOrganization and PurchasingGroup in PFCG.",
-        "phrases": ["purchase order", "procure to pay", "p2p", "3-way match", "three way match", "subcontracting po", "supplier order", "po backlog", "open po", "spend analysis"],
+        "phrases": ["purchase order", "procure to pay", "p2p", "3-way match", "three way match", "subcontracting po", "supplier order", "supplier po", "po delay", "po delays", "po backlog", "open po", "spend analysis"],
         "keywords": ["po", "pos", "purchase", "purchasing", "procurement", "sourcing", "p2p", "subcontract", "subcontracting", "ekko", "ekpo", "me21n", "me22n", "me23n", "me2n", "mm"],
     },
     {
@@ -383,7 +383,7 @@ VERIFIED_SAP_API_INDEX: list[dict[str, Any]] = [
         "ecc_bapi": "BAPI_PRODORD_GET_DETAIL / BAPI_PRODORD_GET_LIST",
         "note": "Pad ManufacturingOrder to 12 characters (ALPHA) and filter by ProductionPlant and MfgOrderScheduledStartDate.",
         "phrases": ["production order", "shop floor", "manufacturing bottleneck", "work center", "component shortage", "yield variance", "production schedule", "factory floor"],
-        "keywords": ["production", "manufacturing", "shop", "factory", "plant", "yield", "bottleneck", "afko", "afpo", "co01", "co03", "coois", "pp"],
+        "keywords": ["production", "manufacturing", "shop", "factory", "yield", "bottleneck", "afko", "afpo", "co01", "co03", "coois", "pp"],
     },
     {
         "slug": "bom",
@@ -449,8 +449,8 @@ VERIFIED_SAP_API_INDEX: list[dict[str, Any]] = [
         "domain": "Asset Management & Recall (PM-EQM)",
         "ecc_bapi": "BAPI_EQUI_GETDETAIL / BAPI_EQUI_GETLIST",
         "note": "Pad numeric Equipment (EQUNR) keys to 18 characters (ALPHA); filter by MaintenancePlant or SerialNumber.",
-        "phrases": ["serialized equipment", "vin lookup", "installed base", "asset health", "asset downtime", "vehicle recall", "warranty claim", "fleet asset"],
-        "keywords": ["equipment", "asset", "assets", "serial", "serialized", "vin", "machine", "machinery", "fleet", "warranty", "equnr", "ie03", "eam", "pm"],
+        "phrases": ["serialized equipment", "serial number", "serial numbers", "equipment breakdown", "vin lookup", "installed base", "asset health", "asset downtime", "vehicle recall", "warranty claim", "fleet asset"],
+        "keywords": ["equipment", "asset", "assets", "serial", "serialized", "vin", "breakdown", "machine", "machinery", "fleet", "warranty", "equnr", "ie03", "eam", "pm"],
     },
     {
         "slug": "maint_order",
@@ -536,9 +536,12 @@ def _derive_name_and_industry(
 ) -> tuple[str, str]:
     clean_name = (use_case_name or "").strip()
     if not clean_name or clean_name.lower().startswith("custom sap use case"):
-        # Build a concise, title-cased name from the first clause of the description
+        # Build a concise, clean title from the first clause (never ending on dangling prepositions)
         first_clause = re.split(r"[.!?\n;]", description.strip())[0]
         words = [w for w in first_clause.split() if len(w) > 0][:7]
+        dangling = {"in", "on", "of", "for", "and", "or", "to", "with", "by", "from", "the", "a", "an", "open", "against"}
+        while len(words) > 3 and words[-1].strip(" ,:-").lower() in dangling:
+            words.pop()
         clean_name = " ".join(words).strip(" ,:-")
         if clean_name:
             clean_name = clean_name[0].upper() + clean_name[1:]
@@ -552,7 +555,12 @@ def _derive_name_and_industry(
             dom = str(api.get("domain") or "").strip()
             if dom and dom not in domains:
                 domains.append(dom)
-        clean_ind = " / ".join(domains[:2]) if domains else "Cross-Industry SAP"
+        if not domains:
+            clean_ind = "Cross-Industry SAP"
+        elif len(domains) >= 2 and len(f"{domains[0]} / {domains[1]}") <= 64:
+            clean_ind = f"{domains[0]} / {domains[1]}"
+        else:
+            clean_ind = domains[0]
     return clean_name[:72], clean_ind[:64]
 
 
@@ -730,9 +738,12 @@ def discover_apis_offline(
             score += 12.0
             reasons.append(f"explicitly mentions {entry['service_name']}")
 
-        # Multi-word phrase matches (high precision)
+        # Multi-word / acronym phrase matches (word-boundary precision — avoids 'otif' in 'notifications'
+        # while cleanly matching plurals like 'purchase orders' and hyphenated forms like 'three-way match')
+        phrase_hay = re.sub(r"[-]+", " ", lowered)
         for phrase in entry["phrases"]:
-            if phrase in lowered:
+            norm_phrase = re.sub(r"[-]+", " ", phrase)
+            if re.search(rf"\b{re.escape(norm_phrase)}(?:s|es)?\b", phrase_hay):
                 score += 4.5
                 reasons.append(f"matches '{phrase}'")
 
@@ -807,7 +818,7 @@ def discover_apis_offline(
     if sap_edition == "SAP ECC 6.0":
         notes.insert(
             0,
-            "SAP ECC 6.0 mode: either wrap the listed BAPIs via /nSEGW OData v2 (for per-user sy-uname OAuth), or choose Option 6 (Google Cloud Application Integration RFC/BAPI Connector) for zero-ABAP BAPI execution.",
+            "SAP ECC 6.0 mode: wrap the listed BAPIs via /nSEGW OData v2 (or CDS views) for full per-user sy-uname OAuth principal propagation.",
         )
     if low_confidence:
         notes.insert(
