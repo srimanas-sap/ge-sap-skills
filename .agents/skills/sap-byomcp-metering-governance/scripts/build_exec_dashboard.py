@@ -957,7 +957,7 @@ def build_dashboard_html(
         <table>
           <thead>
             <tr>
-              <th>Timestamp (UTC)</th>
+              <th id="th-timestamp">Timestamp (Local)</th>
               <th>SAP Service</th>
               <th>Prompt / OData Target</th>
               <th>Principal Hash</th>
@@ -1061,8 +1061,40 @@ def build_dashboard_html(
 
     function parseTs(ts) {{
       if (!ts) return NaN;
-      const normalized = String(ts).includes('T') ? ts : String(ts).replace(' ', 'T').replace(/ UTC$/, 'Z');
+      const raw = String(ts).trim();
+      const normalized = raw.includes('T') ? raw : raw.replace(' ', 'T').replace(/ UTC$/, 'Z');
       return Date.parse(normalized);
+    }}
+
+    const LOCAL_TZ_SHORT = (() => {{
+      try {{
+        const parts = new Intl.DateTimeFormat(undefined, {{ timeZoneName: 'short' }}).formatToParts(new Date());
+        return parts.find((p) => p.type === 'timeZoneName')?.value || 'Local';
+      }} catch {{
+        return 'Local';
+      }}
+    }})();
+
+    function _pad2(n) {{ return String(n).padStart(2, '0'); }}
+
+    function fmtLocalDateTime(ts, includeSeconds = true, includeTz = false) {{
+      const ms = typeof ts === 'number' ? ts : parseTs(ts);
+      if (Number.isNaN(ms)) return String(ts || '—');
+      const d = new Date(ms);
+      const base = `${{d.getFullYear()}}-${{_pad2(d.getMonth() + 1)}}-${{_pad2(d.getDate())}} ${{_pad2(d.getHours())}}:${{_pad2(d.getMinutes())}}${{includeSeconds ? ':' + _pad2(d.getSeconds()) : ''}}`;
+      return includeTz ? `${{base}} ${{LOCAL_TZ_SHORT}}` : base;
+    }}
+
+    function fmtLocalTime(ts, includeSeconds = true) {{
+      const ms = typeof ts === 'number' ? ts : parseTs(ts);
+      if (Number.isNaN(ms)) return '—';
+      const d = new Date(ms);
+      return `${{_pad2(d.getHours())}}:${{_pad2(d.getMinutes())}}${{includeSeconds ? ':' + _pad2(d.getSeconds()) : ''}}`;
+    }}
+
+    function fmtLocalMonthDay(ms) {{
+      const d = new Date(ms);
+      return `${{_pad2(d.getMonth() + 1)}}-${{_pad2(d.getDate())}}`;
     }}
 
     function percentile(arr, p) {{
@@ -1170,12 +1202,11 @@ def build_dashboard_html(
         const yOk = padT + plotH - hOk;
         const yGuard = yOk - hGuard;
         const yErr = yGuard - hErr;
-        const d = new Date(k);
         const lbl = bucketMs >= 86400e3
-          ? d.toISOString().slice(5, 10)
-          : d.toISOString().slice(11, 16);
+          ? fmtLocalMonthDay(k)
+          : fmtLocalTime(k, false);
         const showLbl = keys.length <= 12 || i % Math.ceil(keys.length / 10) === 0;
-        const tip = `${{d.toISOString().slice(0, 16).replace('T', ' ')}} UTC — Allowed: ${{b.ok}}, Guardrail Blocked: ${{b.guard}}, Error: ${{b.err}}`;
+        const tip = `${{fmtLocalDateTime(k, false, true)}} — Allowed: ${{b.ok}}, Guardrail Blocked: ${{b.guard}}, Error: ${{b.err}}`;
         return `<g>
           <title>${{tip}}</title>
           ${{hOk ? `<rect x="${{x.toFixed(1)}}" y="${{yOk.toFixed(1)}}" width="${{barW.toFixed(1)}}" height="${{hOk.toFixed(1)}}" rx="3" fill="#1a73e8"/>` : ''}}
@@ -1305,7 +1336,8 @@ def build_dashboard_html(
       const tbody = document.getElementById('audit-tbody');
       tbody.innerHTML = visibleRows.length
         ? visibleRows.map((r, idx) => {{
-            const shortTs = String(r.event_ts || '').replace('T', ' ').slice(0, 19);
+            const localTs = fmtLocalDateTime(r.event_ts, true, false);
+            const utcTip = String(r.event_ts || '').replace('T', ' ').slice(0, 19) + ' UTC';
             const shortTrace = r.trace_id ? r.trace_id.slice(0, 10) + '…' : '—';
             const httpCls = r.http_status >= 500 ? 'red' : r.http_status >= 400 ? 'amber' : 'green';
             const targetLine = r.odata_target || r.mcp_tool || r.mcp_method || '—';
@@ -1313,7 +1345,7 @@ def build_dashboard_html(
               ? `Prompt: "${{r.prompt_preview}}"`
               : (r.prompt_hash ? `${{r.prompt_hash}}${{r.invocation_id ? ' · inv ' + r.invocation_id.slice(0, 10) : ''}}` : (r.decision_detail || ''));
             return `<tr data-triage-idx="${{idx}}" title="Click to open Prompt & Trace Triage Inspector">
-              <td class="mono">${{esc(shortTs)}}</td>
+              <td class="mono" title="UTC: ${{esc(utcTip)}}">${{esc(localTs)}}</td>
               <td class="mono" style="font-weight:600">${{esc(r.sap_service)}}${{r.cloud_run_service ? `<div style="font-size:10px;font-weight:500;color:var(--text-subtle)">${{esc(r.cloud_run_service)}}</div>` : ''}}</td>
               <td class="target-cell">
                 <div class="mono" style="font-weight:600;overflow:hidden;text-overflow:ellipsis" title="${{esc(targetLine)}}">${{esc(targetLine)}}</div>
@@ -1372,7 +1404,7 @@ def build_dashboard_html(
                   <div style="min-width:0;flex:1">
                     ${{titleHtml}}
                     <div class="turn-meta">
-                      <span class="mono">${{esc(String(headRow.event_ts || '').replace('T', ' ').slice(0, 19))}} UTC</span>
+                      <span class="mono" title="UTC: ${{esc(String(headRow.event_ts || ''))}}">${{esc(fmtLocalDateTime(headRow.event_ts, true, true))}}</span>
                       <span>&middot; ${{g.rows.length}} SAP call(s)</span>
                       <span>&middot; ${{fmtNum(totalLat)}} ms total</span>
                       <span>&middot; ${{fmtNum(totalTok)}} est. tokens</span>
@@ -1473,7 +1505,7 @@ def build_dashboard_html(
       const gcp = buildGcpConsoleUrls(row);
 
       if (sub) {{
-        sub.textContent = `${{row.sap_service}} · ${{String(row.event_ts || '').replace('T', ' ').slice(0, 19)}} UTC · ${{siblings.length}} call(s) in turn`;
+        sub.textContent = `${{row.sap_service}} · ${{fmtLocalDateTime(row.event_ts, true, true)}} · ${{siblings.length}} call(s) in turn`;
       }}
 
       const promptBoxHtml = anyPreview
@@ -1494,12 +1526,12 @@ def build_dashboard_html(
 
       const wfHtml = siblings.map((s, i) => {{
         const isCurrent = s === row || (s.event_ts === row.event_ts && s.correlation_id === row.correlation_id && s.sap_service === row.sap_service);
-        const tsShort = String(s.event_ts || '').replace('T', ' ').slice(11, 19);
+        const tsShort = fmtLocalTime(s.event_ts, true);
         const httpCls = s.http_status >= 500 ? 'red' : s.http_status >= 400 ? 'amber' : 'green';
         return `<div class="wf-item ${{isCurrent ? 'active' : ''}}" data-sibling-idx="${{i}}">
           <div style="min-width:0;flex:1">
             <div class="mono" style="font-weight:600">#${{i + 1}} ${{esc(s.sap_service)}} <span style="color:var(--text-muted);font-weight:400">${{esc(s.odata_target || s.mcp_tool || s.mcp_method)}}</span></div>
-            <div style="font-size:11px;color:var(--text-subtle)">${{esc(tsShort)}} UTC &middot; ${{fmtNum(s.latency_ms)}} ms &middot; ${{fmtNum(s.estimated_llm_tokens)}} tok</div>
+            <div style="font-size:11px;color:var(--text-subtle)">${{esc(tsShort)}} ${{esc(LOCAL_TZ_SHORT)}} &middot; ${{fmtNum(s.latency_ms)}} ms &middot; ${{fmtNum(s.estimated_llm_tokens)}} tok</div>
           </div>
           <div style="display:flex;align-items:center;gap:6px;flex-shrink:0">
             <span class="pill ${{decisionPillClass(s.policy_decision)}}">${{esc(s.policy_decision)}}</span>
@@ -1604,6 +1636,9 @@ def build_dashboard_html(
 
     function updateHeaderMeta() {{
       document.getElementById('sub-usecase').textContent = `${{META.use_case_name}} · Customer-Owned BigQuery & Zero-JWT-Leak Telemetry`;
+      const thTs = document.getElementById('th-timestamp');
+      if (thTs) thTs.textContent = `Timestamp (${{LOCAL_TZ_SHORT}})`;
+      const updatedLocal = fmtLocalDateTime(META.generated_utc, false, true);
       document.getElementById('meta-pills').innerHTML = [
         `<span class="meta-pill">Project: ${{esc(META.project_id)}}</span>`,
         `<span class="meta-pill">Dataset: ${{esc(META.dataset)}}</span>`,
@@ -1611,7 +1646,7 @@ def build_dashboard_html(
         META.live_bq_enabled
           ? `<span class="meta-pill ok">&#9679; Live BigQuery</span>`
           : `<span class="meta-pill ok">&#10003; Zero-JWT-Leak · Ref Arch 137800</span>`,
-        `<span class="meta-pill" id="pill-updated">Updated: ${{esc(META.generated_utc)}}</span>`
+        `<span class="meta-pill" id="pill-updated" title="UTC: ${{esc(META.generated_utc)}}">Updated: ${{esc(updatedLocal)}}</span>`
       ].join('');
       document.getElementById('footer-source').textContent = `BigQuery Source: ${{META.project_id}}.${{META.dataset}}.v_sap_byomcp_bi_flat_telemetry`;
     }}
