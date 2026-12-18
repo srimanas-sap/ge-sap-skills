@@ -141,8 +141,10 @@ function createInitialState() {
       agent_model_location: 'global',
       agent_display_name: '',
       sharing_scope: 'ALL_USERS',
-      reasoning_engine_id: ''
+      reasoning_engine_id: '',
+      grounding_data_store_id: ''
     },
+    cleanCoreStrict: false,
     enterpriseHardeningOpen: false,
     step5ChecklistOpen: false,
     step5ArtifactsOpen: false,
@@ -647,6 +649,7 @@ function buildInstallParams() {
       industry: state.customIndustry || uc.industry,
       name: state.customUseCaseName || uc.name,
       sap_edition: state.sapEdition,
+      clean_core_policy: state.cleanCoreStrict ? 'strict_standard_only' : 'allow_tier1_z_wrappers',
       ecc_equivalent: (disc && disc.ecc_equivalent) || uc.ecc_equivalent,
       customizing_notes:
         disc && Array.isArray(disc.customizing_notes) && disc.customizing_notes.length
@@ -795,6 +798,25 @@ function buildBasisHandoffPreview(params) {
   const notes = (uc.customizing_notes || []).map((n) => `- ${n}`).join('\n') || '- Verify org-level PFCG restrictions (`BUKRS`, `VKORG`, `WERKS`).';
   const eccNote = uc.ecc_equivalent || 'Wrap corresponding `BAPI_*` / RFC function modules in `/nSEGW` or `@OData.publish: true` CDS views.';
 
+  const isPublicCloud = edition.toLowerCase().includes('public');
+  const isCustomZ = (name) => /^(Z|Y|\/)/i.test(String(name || '').trim());
+  const pubComMap = {
+    API_JOURNALENTRYITEMBASIC_SRV: 'SAP_COM_0302 (Finance - Accounting Document Read)',
+    C_TRIALBALANCE_CDS: 'SAP_COM_0302 (Finance - Trial Balance / General Ledger Read)',
+    API_GLACCOUNTINCHARTOFACCOUNTS_SRV: 'SAP_COM_0002 (Finance - Master Data Integration)',
+    API_COMPANYCODE_SRV: 'SAP_COM_0002 (Finance - Organization Master Data)',
+    API_PROFITCENTER_SRV: 'SAP_COM_0002 / SAP_COM_0179 (Profit Center Read)',
+    API_SALES_ORDER_SRV: 'SAP_COM_0109 (Sales Order Integration)',
+    API_MATERIAL_STOCK_SRV: 'SAP_COM_0108 (Material Stock Integration)',
+    API_SUPPLIERINVOICE_PROCESS_SRV: 'SAP_COM_0057 (Invoice Integration)',
+    API_PURCHASEORDER_PROCESS_SRV: 'SAP_COM_0053 (Purchase Order Integration)',
+    API_PURCHASEREQ_PROCESS_SRV: 'SAP_COM_0102 (Purchase Requisition Integration)',
+    API_BUSINESS_PARTNER: 'SAP_COM_0008 (Business Partner Integration)',
+    API_PRODUCT_SRV: 'SAP_COM_0009 (Product Integration)',
+    API_MAINTENANCEORDER: 'SAP_COM_0246 (Maintenance Order Integration)',
+    API_EQUIPMENT: 'SAP_COM_0247 (Equipment Integration)'
+  };
+
   let section1 = '';
   if (opt === 'joule_a2a') {
     section1 = `## 1. SAP Joule Managed Capabilities & Backend Connectivity
@@ -803,6 +825,28 @@ Option 4 federates directly with **SAP Joule via Open A2A** — no customer-host
 
 - Confirm SAP Joule is provisioned on SAP BTP and connected to the target SAP S/4HANA tenant for this use case.
 - Verify the Joule A2A Agent Card endpoint (Section 3) is active and advertises the expected skills.`;
+  } else if (isPublicCloud) {
+    const pubRows = (params.apis || [])
+      .map((a) => {
+        const svc = String(a.service_name || '').trim();
+        const verbs = autonomyMode === 'read_only' ? ['read'] : a.verbs || ['read'];
+        const com = pubComMap[svc.toUpperCase()] || (isCustomZ(svc) ? 'Custom Communication Scenario (RAP Developer Extensibility)' : 'Verify SAP_COM_* scenario on api.sap.com');
+        const tier = isCustomZ(svc) ? 'Custom Z* (Clean Core Tier-1)' : 'SAP Released Standard (`api.sap.com`)';
+        return `| \`${a.slug}\` | \`${svc}\` | ${tier} | \`${com}\` | ${verbs.join(', ')} |`;
+      })
+      .join('\n');
+    section1 = `## 1. SAP S/4HANA Cloud Public Edition — Communication Scenarios & Arrangements
+
+SAP S/4HANA Cloud Public Edition uses **Fiori Communication Management** (no SAP GUI \`/n/IWFND/MAINT_SERVICE\` or \`/nSOAUTH2\` t-codes). Activate these Communication Arrangements:
+
+| MCP Slug | Technical OData Service | Clean Core Tier | Required Communication Scenario (\`SAP_COM_*\`) | Permitted Verbs |
+| :--- | :--- | :--- | :--- | :--- |
+${pubRows || '| *(None)* | - | - | - | - |'}
+
+> **Public Cloud Steps (Fiori Launchpad → Communication Management)**:
+> 1. Configure **SAP Cloud Identity Services (\`IAS\`)** trust for OAuth 2.0 / Principal Propagation.
+> 2. Create an inbound **Communication System** and activate one **Communication Arrangement** per \`SAP_COM_*\` scenario above.
+> 3. Assign least-privilege **Business Roles** (Read-Only Business Catalogs on Day 1).`;
   } else {
     const sicfSample = sicfPaths.slice(0, 5).map((p) => `\`${p}\``).join(', ') || '`/sap/opu/odata/sap/<service>/`';
     const scopeHeader =
@@ -1389,11 +1433,16 @@ function renderStep1() {
         <td>
           <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
             ${
+              /^(Z|Y|\/)/i.test(String(a.service_name || '').trim())
+                ? `<span class="pill-tag amber" title="Customer-namespace Z*/Y* OData service — verify Clean Core Tier-1 (C1-released CDS/RAP or released BAPI wrapper) & SAP CoE allowlist">Custom Z* · Tier-1</span>`
+                : `<span class="pill-tag green" title="SAP-released standard OData service (SAP Business Accelerator Hub / api.sap.com)">SAP Released</span>`
+            }
+            ${
               a.discovered
-                ? `<span class="pill-tag green">Skill 0</span><button type="button" class="btn btn-outlined btn-sm" data-remove-api="${idx}">Remove</button>`
+                ? `<span class="pill-tag blue">Skill 0</span><button type="button" class="btn btn-outlined btn-sm" data-remove-api="${idx}">Remove</button>`
                 : a.isCustom
                 ? `<button type="button" class="btn btn-outlined btn-sm" data-remove-api="${idx}">Remove</button>`
-                : `<span class="pill-tag">Catalog</span>`
+                : ''
             }
           </div>
         </td>
@@ -1511,11 +1560,12 @@ function renderStep1() {
         </div>
       </div>
       <div class="edition-wrap">
-        <div class="segmented-group" role="group" aria-label="SAP Edition" title="Tailors SAP Basis Handoff and Custom Discovery for S/4HANA OData APIs vs. ECC 6.0 /nSEGW BAPI wrappers">
-          <button type="button" class="segmented-btn ${state.sapEdition === 'SAP S/4HANA' ? 'active' : ''}" data-edition="SAP S/4HANA">SAP S/4HANA</button>
+        <div class="segmented-group" role="group" aria-label="SAP Edition" title="Tailors SAP Basis Handoff and Custom Discovery for S/4HANA Private/On-Prem, S/4HANA Cloud Public Edition (SAP_COM_*), or ECC 6.0 /nSEGW BAPI wrappers">
+          <button type="button" class="segmented-btn ${state.sapEdition === 'SAP S/4HANA' ? 'active' : ''}" data-edition="SAP S/4HANA">S/4HANA</button>
+          <button type="button" class="segmented-btn ${state.sapEdition === 'SAP S/4HANA Cloud Public Edition' ? 'active' : ''}" data-edition="SAP S/4HANA Cloud Public Edition">S/4HANA Public Cloud</button>
           <button type="button" class="segmented-btn ${state.sapEdition === 'SAP ECC 6.0' ? 'active' : ''}" data-edition="SAP ECC 6.0">SAP ECC 6.0</button>
         </div>
-        <div class="edition-caption">Tailors Basis Handoff &amp; Discovery (S/4HANA OData vs. ECC <code>/nSEGW</code> BAPIs)</div>
+        <div class="edition-caption">Tailors Basis Handoff (On-Prem/PCE <code>SOAUTH2</code> · Public Cloud <code>SAP_COM_*</code> · ECC <code>/nSEGW</code>)</div>
       </div>
     </div>
 
@@ -1536,6 +1586,11 @@ function renderStep1() {
           ? `<div class="info-banner amber">
                <span class="material-symbols-outlined">info</span>
                <div><strong>SAP ECC 6.0 Guidance:</strong> ${esc((disc && disc.ecc_equivalent) || uc.ecc_equivalent)}</div>
+             </div>`
+          : state.sapEdition === 'SAP S/4HANA Cloud Public Edition'
+          ? `<div class="info-banner blue">
+               <span class="material-symbols-outlined">cloud_done</span>
+               <div><strong>SAP S/4HANA Cloud Public Edition:</strong> <code>SAP_BASIS_HANDOFF.md</code> automatically switches from SAP GUI t-codes to Fiori <strong>Communication Scenarios (<code>SAP_COM_*</code>)</strong>, Communication Arrangements, IAS Principal Propagation, and Business Roles.</div>
              </div>`
           : ''
       }
@@ -1562,19 +1617,34 @@ function renderStep1() {
         </table>
       </div>
 
-      <div class="grid-3" style="align-items:end;padding-top:6px;border-top:1px solid var(--md-sys-color-outline-variant)">
+      <div style="margin-top:8px;padding:10px 12px;border-radius:10px;border:1px solid var(--md-sys-color-outline-variant);background:var(--md-sys-color-surface-container-low, #f8fafd)">
+        <label class="checkbox-banner ${state.cleanCoreStrict ? 'checked' : ''}" style="padding:4px 6px;margin:0;border:none;background:transparent">
+          <input type="checkbox" id="chk-clean-core-strict" ${state.cleanCoreStrict ? 'checked' : ''}>
+          <div style="font-size:12px;line-height:1.4">
+            <strong>Enforce SAP-Released Standard APIs Only (Strict Clean Core Level A)</strong>
+            <div class="field-hint">Blocks custom <code>Z*</code>/<code>Y*</code> OData wrappers during selection &amp; validation. Leave unchecked only if your SAP CoE explicitly allowlists Clean Core Tier-1 <code>Z*</code> RAP / C1-released CDS or ECC <code>/nSEGW</code> BAPI wrappers.</div>
+          </div>
+        </label>
+        ${
+          state.cleanCoreStrict && getSelectedApis().some((a) => /^(Z|Y|\/)/i.test(String(a.service_name || '').trim()))
+            ? `<div class="info-banner amber" style="margin-top:8px;padding:8px 10px"><span class="material-symbols-outlined" style="font-size:17px">warning</span><div><strong>Strict Clean Core Alert:</strong> Uncheck or remove custom <code>Z*</code> service(s) above before validating, or switch back to Tier-1 Governed <code>Z*</code> mode.</div></div>`
+            : ''
+        }
+      </div>
+
+      <div class="grid-3" style="align-items:end;padding-top:10px;margin-top:8px;border-top:1px solid var(--md-sys-color-outline-variant)">
         <div class="field">
-          <label>Add Custom SAP Service (Name)</label>
-          <input type="text" id="new-api-name" class="mono" placeholder="e.g. ZAPI_WARRANTY_SRV">
+          <label>Add Additional SAP Service (Name)</label>
+          <input type="text" id="new-api-name" class="mono" placeholder="e.g. API_BUSINESS_PARTNER or ZAPI_WARRANTY_SRV">
         </div>
         <div class="field">
           <label>OData Path (v2 or v4)</label>
-          <input type="text" id="new-api-path" class="mono" placeholder="/sap/opu/odata/sap/ZAPI_WARRANTY_SRV/">
+          <input type="text" id="new-api-path" class="mono" placeholder="/sap/opu/odata/sap/API_BUSINESS_PARTNER/">
         </div>
         <div class="field">
           <label>OAuth Scope (S_SCOPE)</label>
           <div style="display:flex;gap:8px">
-            <input type="text" id="new-api-scope" class="mono" placeholder="ZAPI_WARRANTY_SRV_0001">
+            <input type="text" id="new-api-scope" class="mono" placeholder="ZAPI_BUSINESS_PARTNER_0001">
             <button type="button" id="btn-add-custom-api" class="btn btn-outlined btn-sm" style="white-space:nowrap">+ Add</button>
           </div>
         </div>
@@ -1583,8 +1653,7 @@ function renderStep1() {
       <div class="info-banner blue">
         <span class="material-symbols-outlined">extension</span>
         <div>
-          <strong>Modular SAP Focus (Release 1):</strong> This setup configures the SAP ERP layer cleanly.
-          Future non-SAP sources (${esc((uc.future_plugins || []).join(' · '))}) plug in later as peer ADK tools or Gemini Enterprise Data Stores without refactoring SAP.
+          <strong>Modular SAP Core + Optional Enterprise Grounding:</strong> This wizard configures your SAP ERP layer cleanly, and lets you optionally attach an Enterprise Policy / Document Data Store (Vertex AI Search — GCS, Drive, SharePoint) in Step 4 without touching SAP.
         </div>
       </div>
     </section>
@@ -2552,6 +2621,11 @@ function renderStep4() {
                    <span class="field-hint">Vertex AI global model ID used by the ADK specialist agent.</span>
                  </div>
                </div>
+               <div class="field" style="margin-top:10px">
+                 <label>Enterprise Policy / Document Grounding Data Store ID (Optional — Multi-Source Agentic Mode)</label>
+                 <input type="text" class="mono" data-bind="gcp.grounding_data_store_id" value="${esc(state.gcp.grounding_data_store_id)}" placeholder="projects/<PROJECT_ID>/locations/global/collections/default_collection/dataStores/<DATASTORE_ID>">
+                 <span class="field-hint">Leave blank for <strong>SAP-only mode</strong>. Supply a Vertex AI Search Data Store (GCS PDFs, Google Drive, SharePoint, accounting close policies, or vendor contracts) to automatically mount <code>VertexAiSearchTool</code> alongside live SAP OData tools and grant least-privilege <code>roles/discoveryengine.viewer</code>.</span>
+               </div>
              </div>`
           : ''
       }
@@ -3392,6 +3466,15 @@ function attachStageEvents() {
     });
   });
 
+  const chkCleanCore = document.getElementById('chk-clean-core-strict');
+  if (chkCleanCore) {
+    chkCleanCore.addEventListener('change', (e) => {
+      state.cleanCoreStrict = e.target.checked;
+      saveDraftToLocal();
+      render();
+    });
+  }
+
   const btnAddApi = document.getElementById('btn-add-custom-api');
   if (btnAddApi) {
     btnAddApi.addEventListener('click', () => {
@@ -3399,6 +3482,9 @@ function attachStageEvents() {
       let path = document.getElementById('new-api-path').value.trim();
       const scope = document.getElementById('new-api-scope').value.trim();
       if (!name) return showToast('Enter a technical SAP service name first');
+      if (state.cleanCoreStrict && /^(Z|Y|\/)/i.test(name)) {
+        return showToast('Blocked by Strict Clean Core policy — uncheck "SAP-Released Standard APIs Only" to add a Tier-1 Z* wrapper');
+      }
       if (!path) path = `/sap/opu/odata/sap/${name}/`;
       const slug = name.toLowerCase().replace(/^z?api_/, '').replace(/_srv.*$/, '').replace(/[^a-z0-9_]/g, '_') || 'custom_api';
       state.apis.push({
@@ -3942,6 +4028,7 @@ function applyParamsSnapshot(parsed) {
   if (parsed.use_case?.name) state.customUseCaseName = parsed.use_case.name;
   if (parsed.use_case?.industry) state.customIndustry = parsed.use_case.industry;
   if (parsed.use_case?.sap_edition) state.sapEdition = parsed.use_case.sap_edition;
+  state.cleanCoreStrict = parsed.use_case?.clean_core_policy === 'strict_standard_only';
   if (Array.isArray(parsed.apis) && parsed.apis.length) state.apis = parsed.apis;
   state.allApisEnabled = Boolean(parsed.all_apis_enabled);
   if (parsed.autonomy) state.autonomy = { ...state.autonomy, ...parsed.autonomy };

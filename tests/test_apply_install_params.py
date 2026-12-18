@@ -487,6 +487,153 @@ def test_prompt_preview_opt_in_default_off_and_enabled(tmp_path: pathlib.Path):
     assert 'value = "true"' in tf_on
 
 
+def test_metadata_xml_auto_parser_xxe_guard_and_playbook_injection(tmp_path: pathlib.Path):
+    # 1. XXE DOCTYPE/ENTITY must be rejected fail-closed
+    try:
+        aip.parse_sap_odata_metadata_xml('<!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><edmx:Edmx/>')
+        raise AssertionError("Expected XXE payload to be rejected")
+    except ValueError as exc:
+        assert "XXE" in str(exc) or "DOCTYPE" in str(exc)
+
+    # 2. Realistic S/4HANA OData v2 $metadata XML with both parameterized CDS & regular EntitySet
+    sample_xml = """<?xml version="1.0" encoding="utf-8"?>
+    <edmx:Edmx Version="1.0" xmlns:edmx="http://schemas.microsoft.com/ado/2007/06/edmx" xmlns:sap="http://www.sap.com/Protocols/SAPData">
+      <edmx:DataServices>
+        <Schema Namespace="C_TRIALBALANCE_CDS" xmlns="http://schemas.microsoft.com/ado/2008/09/edm">
+          <EntityType Name="C_TRIALBALANCEParameters" sap:semantics="parameters">
+            <Key><PropertyRef Name="P_FromPostingDate"/><PropertyRef Name="P_ToPostingDate"/></Key>
+            <Property Name="P_FromPostingDate" Type="Edm.DateTime"/>
+            <Property Name="P_ToPostingDate" Type="Edm.DateTime"/>
+            <NavigationProperty Name="Results" Relationship="C_TRIALBALANCE_CDS.assoc" FromRole="From" ToRole="To"/>
+          </EntityType>
+          <EntityType Name="C_TRIALBALANCEResult">
+            <Key><PropertyRef Name="CompanyCode"/><PropertyRef Name="Ledger"/><PropertyRef Name="GLAccount"/></Key>
+            <Property Name="CompanyCode" Type="Edm.String"/>
+            <Property Name="Ledger" Type="Edm.String"/>
+            <Property Name="GLAccount" Type="Edm.String"/>
+            <Property Name="EndingBalanceAmtInCoCodeCrcy" Type="Edm.Decimal"/>
+          </EntityType>
+          <EntityContainer Name="C_TRIALBALANCE_CDS_Entities">
+            <EntitySet Name="C_TRIALBALANCE" EntityType="C_TRIALBALANCE_CDS.C_TRIALBALANCEParameters"/>
+            <EntitySet Name="C_TRIALBALANCEResults" EntityType="C_TRIALBALANCE_CDS.C_TRIALBALANCEResult"/>
+          </EntityContainer>
+        </Schema>
+      </edmx:DataServices>
+    </edmx:Edmx>"""
+
+    target = tmp_path / "meta-parse-sandbox"
+    res = aip.scaffold_from_params(
+        _base_params("nobtp"),
+        target_dir=target,
+        allow_outside_repo=True,
+        metadata_xml_overrides={"trial_balance": sample_xml},
+    )
+    assert res["metadata_parsed_summary"]["trial_balance"]["entity_set_count"] == 2
+    hints_txt = (target / "hints.json").read_text(encoding="utf-8")
+    playbook_txt = (target / "usecase_playbook.txt").read_text(encoding="utf-8")
+    assert "P_FromPostingDate" in hints_txt
+    assert "EndingBalanceAmtInCoCodeCrcy" in hints_txt
+    assert "Verified Live SAP $metadata.xml Schema" in playbook_txt
+    assert "EndingBalanceAmtInCoCodeCrcy" in playbook_txt
+
+
+def test_clean_core_strict_public_cloud_grounding_and_alert_policy(tmp_path: pathlib.Path):
+    # 1. Strict Clean Core blocks custom Z* service during validation
+    z_params = _base_params(
+        "nobtp",
+        use_case={
+            "id": "z_test",
+            "industry": "Finance",
+            "name": "Z Test",
+            "sap_edition": "SAP S/4HANA",
+            "clean_core_policy": "strict_standard_only",
+        },
+        apis=[
+            {
+                "slug": "custom_z",
+                "service_name": "ZAPI_CUSTOM_LEDGER_SRV",
+                "odata_path": "/sap/opu/odata/sap/ZAPI_CUSTOM_LEDGER_SRV/",
+                "oauth_scope": "ZAPI_CUSTOM_LEDGER_SRV_0001",
+                "verbs": ["read"],
+                "selected": True,
+                "enabled_in_sap": True,
+            }
+        ],
+    )
+    t_z = tmp_path / "strict-z-sandbox"
+    aip.scaffold_from_params(z_params, target_dir=t_z, allow_outside_repo=True)
+    val_z = aip.validate_scaffold(t_z, z_params)
+    assert val_z["overall_pass"] is False
+    assert any("Clean Core" in c["name"] and not c["passed"] for c in val_z["checks"])
+    comp_z = (t_z / "SAP_POLICY_137800_COMPLIANCE.md").read_text(encoding="utf-8")
+    assert "Review Z* Tier-1 Attestation" in comp_z
+
+    # 2. S/4HANA Cloud Public Edition + Grounding Data Store + Alert Policy + Live Governance UI cleanup
+    ds_id = "projects/demo-proj/locations/global/collections/default_collection/dataStores/corp-policies"
+    pub_params = _base_params(
+        "btp_pp",
+        use_case={
+            "id": "pub_close",
+            "industry": "Finance",
+            "name": "Public Cloud Close",
+            "sap_edition": "SAP S/4HANA Cloud Public Edition",
+            "clean_core_policy": "strict_standard_only",
+        },
+        apis=[
+            {
+                "slug": "journal_items",
+                "service_name": "API_JOURNALENTRYITEMBASIC_SRV",
+                "odata_path": "/sap/opu/odata/sap/API_JOURNALENTRYITEMBASIC_SRV/",
+                "oauth_scope": "ZAPI_JOURNALENTRYITEMBASIC_SRV_0001",
+                "verbs": ["read"],
+                "selected": True,
+                "enabled_in_sap": True,
+            }
+        ],
+        gcp={
+            "project_id": "demo-proj",
+            "region": "us-central1",
+            "ge_location": "global",
+            "gemini_enterprise_engine_id": "ge-demo",
+            "cloud_run_service": "sap-pub-mcp",
+            "grounding_data_store_id": ds_id,
+        },
+    )
+    t_pub = tmp_path / "pub-cloud-sandbox"
+    aip.scaffold_from_params(pub_params, target_dir=t_pub, allow_outside_repo=True)
+    val_pub = aip.validate_scaffold(t_pub, pub_params)
+    assert val_pub["overall_pass"] is True, json.dumps(val_pub, indent=2)
+
+    basis_pub = (t_pub / "SAP_BASIS_HANDOFF.md").read_text(encoding="utf-8")
+    assert "SAP_COM_0302" in basis_pub
+    assert "Communication Arrangements" in basis_pub
+
+    deploy_pub = (t_pub / "deploy_commands.sh").read_text(encoding="utf-8")
+    assert f'GROUNDING_DATA_STORE_ID="{ds_id}"' in deploy_pub
+    assert "roles/discoveryengine.viewer" in deploy_pub
+
+    iam_tf = (t_pub / "terraform" / "iam.tf").read_text(encoding="utf-8")
+    assert "roles/discoveryengine.viewer" in iam_tf
+    mon_tf = (t_pub / "terraform" / "monitoring_bq.tf").read_text(encoding="utf-8")
+    assert "google_monitoring_alert_policy" in mon_tf
+    assert "sap_byomcp_guardrail_anomaly" in mon_tf
+
+    # 3. Decluttered live /governance header hides Upload BQ JSON & shows FinOps Est. Spend
+    import importlib.util
+
+    builder_path = (
+        REPO_ROOT / ".agents" / "skills" / "sap-byomcp-metering-governance" / "scripts" / "build_exec_dashboard.py"
+    )
+    spec = importlib.util.spec_from_file_location("build_exec_dashboard_live_chk", builder_path)
+    mod = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(mod)
+    live_html = mod.build_dashboard_html([], project_id="demo-proj", live_api_url="/api/governance/telemetry", live_bq_enabled=True)
+    assert 'id="lbl-upload-json" style="display:none"' in live_html
+    assert "FinOps Context &amp; Est. Spend" in live_html
+
+
+
 
 
 

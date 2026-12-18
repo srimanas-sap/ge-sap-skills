@@ -164,6 +164,7 @@ def build_dashboard_html(
         if live_api_url
         else ""
     )
+    upload_btn_style = ' style="display:none"' if live_bq_enabled else ""
 
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -861,13 +862,13 @@ def build_dashboard_html(
       <div class="top-actions">
         {back_btn_html}
         {live_controls_html}
-        <label class="btn" title="Load a fresh JSON export from BigQuery (bq query --format=json)">
+        <label class="btn" id="lbl-upload-json"{upload_btn_style} title="Offline mode: load a JSON export from bq query --format=json">
           <input type="file" id="file-json-upload" accept=".json,application/json" style="display:none">
           <span>Upload BQ JSON</span>
         </label>
         <button type="button" class="btn" id="btn-export-csv">Export CSV</button>
-        <button type="button" class="btn" id="btn-theme">Dark / Light</button>
         <button type="button" class="btn btn-light" id="btn-print">Print / PDF</button>
+        <button type="button" class="btn" id="btn-theme" title="Toggle Dark / Light theme" aria-label="Toggle Dark / Light theme">&#9790;</button>
       </div>
     </header>
 
@@ -1251,9 +1252,9 @@ def build_dashboard_html(
           <div class="kpi-sub">End-to-end Cloud Run → SAP ICM</div>
         </div>
         <div class="kpi-card" style="--accent:#007b83">
-          <div class="kpi-label">FinOps Context Volume</div>
-          <div class="kpi-value">${{fmtNum(totalTokens)}}</div>
-          <div class="kpi-sub">Est. LLM tokens (${{totalKb}} KB OData)</div>
+          <div class="kpi-label">FinOps Context &amp; Est. Spend</div>
+          <div class="kpi-value">${{fmtNum(totalTokens)}}<span style="font-size:14px;font-weight:600;color:var(--text-muted)"> tok</span></div>
+          <div class="kpi-sub">Est. ~$${{((totalTokens / 1e6) * 0.10).toFixed(4)}} LLM context &middot; ${{totalKb}} KB OData</div>
         </div>`;
 
       // Chart 1: SAP Services
@@ -1713,12 +1714,16 @@ def build_dashboard_html(
         if (data.dataset) META.dataset = data.dataset;
         if (data.generated_utc) META.generated_utc = data.generated_utc;
         META.live_bq_enabled = Boolean(data.live_bq_enabled);
+        const lblUpload = document.getElementById('lbl-upload-json');
         const banner = document.getElementById('live-status-banner');
         const bText = document.getElementById('live-status-text');
         const bSample = document.getElementById('btn-load-sample');
         if (META.live_bq_enabled) {{
           if (btn) btn.style.display = 'inline-flex';
           if (lblAuto) lblAuto.style.display = 'inline-flex';
+          if (lblUpload) lblUpload.style.display = 'none';
+        }} else {{
+          if (lblUpload) lblUpload.style.display = 'inline-flex';
         }}
         if (!data.live_bq_enabled) {{
           if (banner && bText) {{

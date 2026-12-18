@@ -25,6 +25,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import xml.etree.ElementTree as ET
 from typing import Any
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -144,13 +145,54 @@ def reject_plaintext_secrets(params: dict[str, Any]) -> None:
             )
 
 
+SAP_PUBLIC_CLOUD_COM_SCENARIOS: dict[str, str] = {
+    "API_JOURNALENTRYITEMBASIC_SRV": "SAP_COM_0302 (Finance - Accounting Document Read)",
+    "C_TRIALBALANCE_CDS": "SAP_COM_0302 (Finance - Trial Balance / General Ledger Read)",
+    "API_GLACCOUNTINCHARTOFACCOUNTS_SRV": "SAP_COM_0002 (Finance - Master Data Integration)",
+    "API_COMPANYCODE_SRV": "SAP_COM_0002 (Finance - Organization Master Data)",
+    "API_PROFITCENTER_SRV": "SAP_COM_0002 / SAP_COM_0179 (Profit Center Read)",
+    "API_SALES_ORDER_SRV": "SAP_COM_0109 (Sales Order Integration)",
+    "API_SALES_QUOTATION_SRV": "SAP_COM_0109 (Sales Quotation Integration)",
+    "API_MATERIAL_STOCK_SRV": "SAP_COM_0108 (Material Stock Integration)",
+    "API_OUTBOUND_DELIVERY_SRV": "SAP_COM_0106 (Outbound Delivery Integration)",
+    "API_SUPPLIERINVOICE_PROCESS_SRV": "SAP_COM_0057 (Invoice Integration)",
+    "API_PURCHASEORDER_PROCESS_SRV": "SAP_COM_0053 (Purchase Order Integration)",
+    "API_PURCHASEREQ_PROCESS_SRV": "SAP_COM_0102 (Purchase Requisition Integration)",
+    "API_BUSINESS_PARTNER": "SAP_COM_0008 (Business Partner Integration)",
+    "API_PRODUCT_SRV": "SAP_COM_0009 (Product Integration)",
+    "API_MAINTENANCEORDER": "SAP_COM_0246 (Maintenance Order Integration)",
+    "API_EQUIPMENT": "SAP_COM_0247 (Equipment Integration)",
+    "API_MATERIAL_DOCUMENT_SRV": "SAP_COM_0108 (Material Document Integration)",
+    "API_BATCH_SRV": "SAP_COM_0184 (Batch Integration)",
+    "API_INSPECTIONLOT_SRV": "SAP_COM_0244 (Quality Inspection Lot Integration)",
+}
+
+
+def is_custom_z_service(service_name: str) -> bool:
+    """Return True if an SAP OData technical service is a customer-namespace Z*/Y* service."""
+    s = (service_name or "").strip().upper()
+    return s.startswith(("Z", "Y", "/"))
+
+
+def lookup_public_cloud_scenario(service_name: str) -> str:
+    s = (service_name or "").strip().upper()
+    if s in SAP_PUBLIC_CLOUD_COM_SCENARIOS:
+        return SAP_PUBLIC_CLOUD_COM_SCENARIOS[s]
+    if is_custom_z_service(s):
+        return "Custom Communication Scenario (Developer Extensibility RAP Service Binding)"
+    return "Verify Communication Scenario on api.sap.com (SAP S/4HANA Cloud Public Edition)"
+
+
 def validate_metadata_xml(xml_text: str) -> None:
-    """Validate an exported SAP OData $metadata EDMX schema XML (schema-only, zero secrets)."""
+    """Validate an exported SAP OData $metadata EDMX schema XML (schema-only, zero secrets, XXE-safe)."""
     raw = (xml_text or "").strip()
     if not raw:
         raise ValueError("Empty OData $metadata XML.")
     if len(raw) > 3_000_000:
         raise ValueError("OData $metadata XML exceeds 3 MB limit.")
+    low_head = raw[:4000].lower()
+    if "<!entity" in low_head or "<!doctype" in low_head:
+        raise ValueError("XML DOCTYPE/ENTITY declarations are rejected for XXE security.")
     for pat in SECRET_VALUE_PATTERNS:
         if pat.search(raw):
             raise ValueError("Secret/credential pattern detected inside uploaded $metadata XML.")
@@ -160,6 +202,80 @@ def validate_metadata_xml(xml_text: str) -> None:
             "Uploaded file does not look like an SAP OData $metadata EDMX XML "
             "(expected <edmx:Edmx> or <Schema> root element)."
         )
+
+
+def parse_sap_odata_metadata_xml(xml_text: str, service_slug: str = "") -> dict[str, Any]:
+    """Parse SAP OData v2/v4 $metadata XML using stdlib ElementTree to extract exact EntitySets, Keys, P_* params & properties."""
+    validate_metadata_xml(xml_text)
+
+    def _local(tag: str) -> str:
+        return tag.split("}", 1)[-1] if "}" in tag else tag
+
+    root = ET.fromstring(xml_text.strip())
+    entity_types: dict[str, dict[str, Any]] = {}
+    entity_sets: list[dict[str, Any]] = []
+
+    for elem in root.iter():
+        lname = _local(elem.tag)
+        if lname == "EntityType":
+            et_name = (elem.attrib.get("Name") or "").strip()
+            if not et_name:
+                continue
+            semantics = ""
+            for ak, av in elem.attrib.items():
+                if _local(ak) == "semantics":
+                    semantics = av.strip().lower()
+            keys: list[str] = []
+            props: list[str] = []
+            navs: list[str] = []
+            for child in elem:
+                cl = _local(child.tag)
+                if cl == "Key":
+                    for pref in child:
+                        if _local(pref.tag) == "PropertyRef" and pref.attrib.get("Name"):
+                            keys.append(pref.attrib["Name"].strip())
+                elif cl == "Property" and child.attrib.get("Name"):
+                    props.append(child.attrib["Name"].strip())
+                elif cl == "NavigationProperty" and child.attrib.get("Name"):
+                    navs.append(child.attrib["Name"].strip())
+            entity_types[et_name] = {
+                "keys": keys,
+                "properties": props,
+                "navigation_properties": navs,
+                "semantics": semantics,
+            }
+
+    for elem in root.iter():
+        if _local(elem.tag) == "EntitySet":
+            es_name = (elem.attrib.get("Name") or "").strip()
+            et_full = (elem.attrib.get("EntityType") or "").strip()
+            et_short = et_full.rsplit(".", 1)[-1] if et_full else ""
+            et_info = entity_types.get(et_short) or {}
+            keys = list(et_info.get("keys") or [])
+            props = list(et_info.get("properties") or [])
+            navs = list(et_info.get("navigation_properties") or [])
+            p_params = [k for k in keys if k.startswith("P_")] or [p for p in props if p.startswith("P_")]
+            is_param_entity = et_info.get("semantics") == "parameters" or (
+                bool(p_params) and any(n in ("Results", "Set") for n in navs)
+            )
+            if es_name:
+                entity_sets.append({
+                    "name": es_name,
+                    "entity_type": et_short,
+                    "keys": keys[:10],
+                    "properties": props[:25],
+                    "total_properties": len(props),
+                    "navigation_properties": navs[:12],
+                    "is_parameterized_cds": is_param_entity,
+                    "mandatory_parameters": p_params[:10],
+                })
+
+    return {
+        "service_slug": service_slug,
+        "entity_sets": entity_sets[:30],
+        "entity_set_count": len(entity_sets),
+        "entity_type_count": len(entity_types),
+    }
 
 
 def _selected_apis(params: dict[str, Any]) -> list[dict[str, Any]]:
@@ -266,6 +382,10 @@ def render_basis_handoff(params: dict[str, Any]) -> str:
     ecc_note = uc.get("ecc_equivalent") or "Wrap corresponding `BAPI_*` / RFC function modules in `/nSEGW` or `@OData.publish: true` CDS views."
     edition = uc.get("sap_edition", "S/4HANA")
 
+    is_public_cloud = "public" in edition.lower()
+    clean_core_policy = str(uc.get("clean_core_policy") or "allow_tier1_z_wrappers").strip().lower()
+    custom_z_apis = [a.get("service_name", "") for a in apis if is_custom_z_service(str(a.get("service_name") or ""))]
+
     if opt == "app_integration_rfc":
         bapis = extract_ecc_bapi_actions(params)
         bapi_rows = "\n".join(
@@ -287,6 +407,27 @@ Option 4 federates directly with **SAP Joule via Open A2A** — no customer-host
 
 - Confirm SAP Joule is provisioned on SAP BTP and connected to the target SAP S/4HANA tenant for this use case.
 - Verify the Joule A2A Agent Card endpoint (Section 3) is active and advertises the expected skills."""
+    elif is_public_cloud:
+        pub_rows = "\n".join(
+            f"| `{a.get('slug', '')}` | `{a.get('service_name', '')}` | "
+            f"{'Custom Z* (Clean Core Tier-1)' if is_custom_z_service(str(a.get('service_name') or '')) else 'SAP Released Standard (`api.sap.com`)'} | "
+            f"`{lookup_public_cloud_scenario(str(a.get('service_name') or ''))}` | "
+            f"{', '.join(['read'] if autonomy_mode == 'read_only' else (a.get('verbs') or ['read']))} |"
+            for a in apis
+        ) or "| *(None)* | - | - | - | - |"
+        section_1 = f"""## 1. SAP S/4HANA Cloud Public Edition — Communication Scenarios & Arrangements
+
+SAP S/4HANA Cloud Public Edition uses **Fiori Communication Management** (no SAP GUI `/n/IWFND/MAINT_SERVICE` or `/nSOAUTH2` t-codes). Please activate these Communication Arrangements:
+
+| MCP Slug | Technical OData Service | Clean Core Tier | Required Communication Scenario (`SAP_COM_*`) | Permitted Verbs |
+| :--- | :--- | :--- | :--- | :--- |
+{pub_rows}
+
+> **Public Cloud Configuration Steps (Fiori Launchpad → Communication Management)**:
+> 1. **Identity Provider Trust (`IAS`)**: Configure **SAP Cloud Identity Services (IAS)** as corporate IdP with OAuth 2.0 / Principal Propagation (SAML Bearer / JWT Bearer) so every Gemini Enterprise call maps to the signed-in business user's **Business Role**.
+> 2. **Communication Systems**: Create an inbound Communication System for Google Cloud Gemini Enterprise / SAP BTP Destination with OAuth 2.0 / Principal Propagation enabled.
+> 3. **Communication Arrangements**: Create one Communication Arrangement per `SAP_COM_*` scenario above linked to your Communication System.
+> 4. **Maintain Business Roles**: Grant end users only the read/display Business Catalogs required (`Read Only` on Day 1) — never unrestricted Write catalogs."""
     else:
         sicf_sample = ", ".join(f"`{p}`" for p in sicf_odata_paths[:5]) or "`/sap/opu/odata/sap/<service>/`"
         scope_header = (
@@ -307,6 +448,11 @@ Option 4 federates directly with **SAP Joule via Open A2A** — no customer-host
             scope_note = "> **Sandbox PoC Note**: Activate each OData service in `/n/IWFND/MAINT_SERVICE` (v2) or `/n/IWFND/V4_ADMIN` (v4) and confirm `/nSICF` is **Active**. No `/nSOAUTH2` setup or `S_SCOPE` assignment is needed for Option 5 Sandbox Basic Auth."
         else:
             scope_note = "> **Gateway Activation Note**: Confirm these OData services are active in SAP Gateway (`/n/IWFND/MAINT_SERVICE` or `/n/IWFND/V4_ADMIN`) and exposed through your Managed SAP MCP Gateway on SAP BTP."
+        clean_core_note = (
+            f"\n\n> **Clean Core Governance Attestation (`{clean_core_policy}`)**: Custom `Z*` service(s) detected ({', '.join(f'`{z}`' for z in custom_z_apis)}). Confirm each `Z*` service is a Clean Core Tier-1 RAP / C1-released CDS or released BAPI wrapper (no direct reads of internal SAP tables) and explicitly approved on your SAP CoE allowlist."
+            if custom_z_apis
+            else f"\n\n> **Clean Core Status (`{clean_core_policy}`)**: 100% SAP-released standard OData services (zero custom `Z*` wrappers)."
+        )
         section_1 = f"""## 1. SAP OData Services & Gateway Activation (`/n/IWFND/MAINT_SERVICE` or `/n/IWFND/V4_ADMIN`)
 
 Please activate the following OData services and confirm their **`/nSICF`** nodes are **Active** ({sicf_sample}):
@@ -315,7 +461,7 @@ Please activate the following OData services and confirm their **`/nSICF`** node
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 {api_table}
 
-{scope_note}"""
+{scope_note}{clean_core_note}"""
 
     # Section 2 — Role & Authorization breakdown
     actvt_breakdown_lines = []
@@ -722,6 +868,7 @@ def build_frontdoor_config(params: dict[str, Any]) -> dict[str, Any]:
         ),
         "joule_agent_card_url": auth.get("joule_agent_card_url") or "https://joule.btp.customer.example.com/.well-known/agent.json",
         "sharing_scope": gcp.get("sharing_scope") or "ALL_USERS",
+        "grounding_data_store_id": str(gcp.get("grounding_data_store_id") or "").strip(),
         "unstructured_datastore_ids": gcp.get("unstructured_datastore_ids") or [],
     }
     if opt == "app_integration_rfc":
@@ -1019,6 +1166,8 @@ def render_deploy_commands(
 
     if fd_pattern == "adk_agent_engine":
         agent_roles_str = "roles/aiplatform.user roles/aiplatform.sessionUser roles/aiplatform.memoryUser roles/logging.logWriter roles/monitoring.metricWriter roles/cloudtrace.agent"
+        if str(gcp.get("grounding_data_store_id") or "").strip():
+            agent_roles_str += " roles/discoveryengine.viewer"
         if opt == "app_integration_rfc":
             agent_roles_str += " roles/connectors.invoker roles/integrations.integrationInvoker"
         lines.extend([
@@ -1298,6 +1447,11 @@ def render_deploy_commands(
             f'  AGENT_MODEL_LOCATION="{gcp.get("agent_model_location") or "global"}" \\',
             f'  SAP_MCP_SKIP_CLOUD_RUN_IAM="{skip_iam_flag}" \\',
             *ecc_env_lines,
+            *(
+                [f'  GROUNDING_DATA_STORE_ID="{str(gcp.get("grounding_data_store_id") or "").strip()}" \\']
+                if str(gcp.get("grounding_data_store_id") or "").strip()
+                else []
+            ),
             f'  LOG_PROMPT_PREVIEW="{"true" if bool(metering.get("log_prompt_preview", False)) else "false"}" \\',
             '  AUTONOMY_MODE="${AUTONOMY_MODE}" \\',
             '  AUTONOMOUS_MAX_AMOUNT="${AUTONOMOUS_MAX_AMOUNT}" \\',
@@ -1411,13 +1565,51 @@ def render_teardown_commands(params: dict[str, Any], target_dir_name: str) -> st
     return "\n".join(lines)
 
 
-def build_tailored_hints(params: dict[str, Any]) -> dict[str, Any]:
+def build_tailored_hints(
+    params: dict[str, Any],
+    parsed_metadata: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     base_hints_path = SKILLS_ROOT / "sap-odata-mcp-go" / "resources" / "sap-hints.json"
     hints = json.loads(base_hints_path.read_text(encoding="utf-8"))
     uc = params.get("use_case") or {}
     notes = uc.get("customizing_notes") or []
     if notes and hints.get("hints"):
         hints["hints"][0]["workarounds"] = list(dict.fromkeys(hints["hints"][0].get("workarounds", []) + list(notes)))
+
+    # Auto-inject exact schema facts extracted from any customer-uploaded SAP $metadata.xml
+    for slug, meta in (parsed_metadata or {}).items():
+        es_list = meta.get("entity_sets") or []
+        if not es_list:
+            continue
+        examples: list[str] = []
+        workarounds: list[str] = []
+        for es in es_list[:8]:
+            es_name = es["name"]
+            keys_str = ", ".join(es.get("keys") or [])
+            props_str = ", ".join((es.get("properties") or [])[:10])
+            navs_str = ", ".join((es.get("navigation_properties") or [])[:5])
+            if es.get("is_parameterized_cds"):
+                p_list = ", ".join(es.get("mandatory_parameters") or [])
+                nav_target = "Results" if "Results" in (es.get("navigation_properties") or []) else (es.get("navigation_properties") or ["Set"])[0]
+                workarounds.append(
+                    f"Parameterized SAP CDS EntitySet '{es_name}' requires key parameters ({p_list}) navigating to /{nav_target}."
+                )
+            else:
+                examples.append(
+                    f"EntitySet '{es_name}' (keys: {keys_str or 'see $metadata'}; verified $select fields: {props_str}"
+                    + (f"; nav: {navs_str}" if navs_str else "")
+                    + ")"
+                )
+        hints.setdefault("hints", []).append({
+            "pattern": f"*{slug}*",
+            "priority": 120,
+            "service_type": f"Parsed Live SAP $metadata.xml ({slug})",
+            "known_issues": [
+                "Use ONLY exact EntitySet names, key fields, and $select properties verified from this system's $metadata.xml."
+            ],
+            "workarounds": workarounds or [f"Verified {len(es_list)} EntitySet(s) directly from SAP $metadata.xml."],
+            "examples": examples[:8],
+        })
     return hints
 
 
@@ -1480,6 +1672,7 @@ def scaffold_from_params(
     generated_files.append("frontdoor_config.json")
 
     # 4. BYO-MCP Cloud Run artifacts (Options 1, 2, 5)
+    parsed_metadata_map: dict[str, dict[str, Any]] = {}
     if opt in BYO_MCP_OPTIONS:
         shutil.copy2(SKILLS_ROOT / "sap-odata-mcp-go" / "resources" / "Dockerfile.odata-mcp", target_dir / "Dockerfile")
         shutil.copy2(SKILLS_ROOT / "sap-odata-mcp-go" / "resources" / "entrypoint.sh", target_dir / "entrypoint.sh")
@@ -1488,7 +1681,6 @@ def scaffold_from_params(
             target_dir / "metering_reverse_proxy.py",
         )
         (target_dir / "requirements.txt").write_text("httpx>=0.27.0,<1.0.0\nstarlette>=0.37.0\nuvicorn>=0.30.0\n", encoding="utf-8")
-        (target_dir / "hints.json").write_text(json.dumps(build_tailored_hints(params), indent=2) + "\n", encoding="utf-8")
         (target_dir / ".dockerignore").write_text(
             ".venv*\n__pycache__/\n*.pyc\n*.tar.gz\nVALIDATION_REPORT.md\nTROUBLESHOOTING.md\n*_HANDOFF.md\ndeploy_commands.sh\nteardown_commands.sh\ninstall_params.json\nterraform/\napigee-proxy/\n",
             encoding="utf-8",
@@ -1520,21 +1712,33 @@ def scaffold_from_params(
         meta_dir = target_dir / "metadata"
         meta_dir.mkdir(exist_ok=True)
         (meta_dir / "README.txt").write_text(
-            "Optional: for OAuth-only SAP BTP API Management / OPProxy endpoints that reject technical Basic Auth on /$metadata, place exported OData schema XML here as <slug>.xml (schema only, zero business data).\n",
+            "Optional: upload exported SAP OData $metadata XML here as <slug>.xml (schema only, zero business data) to auto-parse exact EntitySets, Keys, and $select properties into hints.json & usecase_playbook.txt.\n",
             encoding="utf-8",
         )
         for raw_slug, xml_content in (metadata_xml_overrides or {}).items():
             if not xml_content or not str(xml_content).strip():
                 continue
-            validate_metadata_xml(str(xml_content))
             clean_slug = re.sub(r"[^a-zA-Z0-9_]", "_", str(raw_slug)).strip("_")
             if not clean_slug:
                 continue
+            parsed_metadata_map[clean_slug] = parse_sap_odata_metadata_xml(str(xml_content), service_slug=clean_slug)
             (meta_dir / f"{clean_slug}.xml").write_text(str(xml_content).strip() + "\n", encoding="utf-8")
             generated_files.append(f"metadata/{clean_slug}.xml")
             has_bundled_metadata = True
-        if any(meta_dir.glob("*.xml")):
+        for existing_xml in sorted(meta_dir.glob("*.xml")):
             has_bundled_metadata = True
+            if existing_xml.stem not in parsed_metadata_map:
+                try:
+                    parsed_metadata_map[existing_xml.stem] = parse_sap_odata_metadata_xml(
+                        existing_xml.read_text(encoding="utf-8", errors="replace"),
+                        service_slug=existing_xml.stem,
+                    )
+                except Exception:
+                    pass
+        (target_dir / "hints.json").write_text(
+            json.dumps(build_tailored_hints(params, parsed_metadata=parsed_metadata_map), indent=2) + "\n",
+            encoding="utf-8",
+        )
         generated_files.extend(["Dockerfile", ".dockerignore", "entrypoint.sh", "metering_reverse_proxy.py", "requirements.txt", "hints.json", "metadata/README.txt"])
         preflight_sap_path = target_dir / "preflight_sap.sh"
         preflight_sap_path.write_text(render_sap_preflight_script(params), encoding="utf-8")
@@ -1559,7 +1763,10 @@ def scaffold_from_params(
         adk_dir = SKILLS_ROOT / "sap-gemini-enterprise-frontdoor" / "examples" / "adk_sap_delegated_agent"
         shutil.copy2(adk_dir / "agent.py", target_dir / "agent.py")
         shutil.copy2(adk_dir / "deploy_to_agent_engine.py", target_dir / "deploy_to_agent_engine.py")
-        (target_dir / "usecase_playbook.txt").write_text(render_usecase_domain_playbook(params), encoding="utf-8")
+        (target_dir / "usecase_playbook.txt").write_text(
+            render_usecase_domain_playbook(params, parsed_metadata=parsed_metadata_map),
+            encoding="utf-8",
+        )
         generated_files.extend(["agent.py", "deploy_to_agent_engine.py", "usecase_playbook.txt"])
 
     # 6. Enterprise Production Artifacts: Terraform IaC (`terraform/`) + optional Apigee MCP Proxy (`apigee-proxy/`)
@@ -1652,13 +1859,35 @@ def scaffold_from_params(
         "all_apis_enabled": bool(params.get("all_apis_enabled")),
         "generated_files": generated_files,
         "frontdoor_config": fd_cfg,
+        "metadata_parsed_summary": {
+            slug: {
+                "entity_set_count": m.get("entity_set_count", 0),
+                "entity_sets": [e["name"] for e in (m.get("entity_sets") or [])[:10]],
+            }
+            for slug, m in parsed_metadata_map.items()
+        },
     }
 
 
 def validate_scaffold(target_dir: pathlib.Path, params: dict[str, Any]) -> dict[str, Any]:
     opt = str(params.get("integration_option") or "nobtp").strip().lower()
     apis = _selected_apis(params)
+    uc = params.get("use_case") or {}
     checks: list[dict[str, Any]] = []
+
+    # Check 0: SAP Clean Core API Allowlist enforcement
+    clean_core_policy = str(uc.get("clean_core_policy") or "allow_tier1_z_wrappers").strip().lower()
+    custom_z = [str(a.get("service_name") or "") for a in apis if is_custom_z_service(str(a.get("service_name") or ""))]
+    if clean_core_policy == "strict_standard_only":
+        checks.append({
+            "name": "SAP Clean Core API Allowlist (Strict Standard Only)",
+            "passed": len(custom_z) == 0,
+            "detail": (
+                "100% SAP-released standard OData APIs (0 custom Z*/Y* wrappers)."
+                if not custom_z
+                else f"Blocked by strict_standard_only Clean Core policy: remove custom Z*/Y* service(s) {', '.join(custom_z)} or switch policy to Tier-1 Governed Z* Wrappers."
+            ),
+        })
 
     # Check 1: Python compilation across scaffolded .py files
     py_files = sorted(target_dir.glob("*.py"))

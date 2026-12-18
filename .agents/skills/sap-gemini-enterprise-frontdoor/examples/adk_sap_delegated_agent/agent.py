@@ -46,6 +46,8 @@ ID_TOKEN_TTL_S = float(os.environ.get("SAP_ID_TOKEN_TTL_S", "3000.0"))
 # Opt-in Prompt Preview logging (OFF by default for strict GDPR/PII/SOX compliance).
 # Even when OFF, Zero-PII correlation IDs (X-Agent-Session-ID, X-Agent-Invocation-ID, X-Prompt-Hash) are always sent.
 LOG_PROMPT_PREVIEW = os.environ.get("LOG_PROMPT_PREVIEW", "false").strip().lower() == "true"
+# Optional Enterprise Policy / Document Knowledge Grounding (Vertex AI Search Data Store ID; blank = SAP-only).
+GROUNDING_DATA_STORE_ID = os.environ.get("GROUNDING_DATA_STORE_ID", "").strip()
 
 _SAFE_HEADER_ID_RE = re.compile(r"[^A-Za-z0-9._:-]+")
 _PROMPT_PII_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
@@ -349,6 +351,13 @@ AGENT_DESCRIPTION = os.environ.get(
 #   ]
 #
 EXTRA_TOOLS: list[Any] = []
+if GROUNDING_DATA_STORE_ID:
+    try:
+        from google.adk.tools import VertexAiSearchTool
+
+        EXTRA_TOOLS.append(VertexAiSearchTool(data_store_id=GROUNDING_DATA_STORE_ID))
+    except Exception:
+        pass
 
 root_agent = LlmAgent(
     name=AGENT_NAME,

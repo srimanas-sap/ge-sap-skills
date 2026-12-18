@@ -79,6 +79,7 @@ def main() -> None:
     autonomy_mode = os.environ.get("AUTONOMY_MODE", "read_only").strip().lower()
     autonomous_max_amount = os.environ.get("AUTONOMOUS_MAX_AMOUNT", "5000").strip()
     log_prompt_preview = "true" if os.environ.get("LOG_PROMPT_PREVIEW", "false").strip().lower() == "true" else "false"
+    grounding_ds = str(os.environ.get("GROUNDING_DATA_STORE_ID") or file_cfg.get("grounding_data_store_id") or "").strip()
     enable_memory_bank = os.environ.get("ENABLE_MEMORY_BANK", "true").strip().lower() != "false"
     vertex_api_version = os.environ.get("VERTEX_API_VERSION", "v1beta1")
 
@@ -106,6 +107,8 @@ def main() -> None:
     os.environ["AUTONOMY_MODE"] = autonomy_mode
     os.environ["AUTONOMOUS_MAX_AMOUNT"] = autonomous_max_amount
     os.environ["LOG_PROMPT_PREVIEW"] = log_prompt_preview
+    if grounding_ds:
+        os.environ["GROUNDING_DATA_STORE_ID"] = grounding_ds
     if agent_description:
         os.environ["AGENT_DESCRIPTION"] = agent_description
     playbook_file = pathlib.Path("usecase_playbook.txt")
@@ -159,6 +162,8 @@ def main() -> None:
         runtime_env["AGENT_SYSTEM_INSTRUCTION"] = os.environ["AGENT_SYSTEM_INSTRUCTION"]
     if domain_playbook:
         runtime_env["AGENT_DOMAIN_PLAYBOOK"] = domain_playbook
+    if grounding_ds:
+        runtime_env["GROUNDING_DATA_STORE_ID"] = grounding_ds
 
     extra_pkgs = ["agent.py"]
     if playbook_file.is_file():

@@ -104,16 +104,18 @@ python3 setup-wizard/server.py --open   # Opens http://127.0.0.1:8765 (zero pip 
 
 Open your Setup Studio URL and walk through the 5 tabs:
 
-1. **Use Case & SAP API Discovery**: Pick an industry scenario (e.g., *Trial Balance & Multi-Ledger Close Triage*, *Duplicate Invoice Detection*, *OTIF Backorders*, *P2P Sourcing*, *Plant Maintenance*, *Vehicle Recall*) or describe your own. Download **`SAP_BASIS_HANDOFF.md`** (formatted HTML/PDF or Markdown) to send to your SAP Basis/Security admin.
+1. **Use Case, SAP Edition & Clean Core API Allowlist**: Choose **`S/4HANA`** (Private/On-Prem), **`S/4HANA Public Cloud`** (generates `SAP_COM_*` Communication Arrangements), or **`SAP ECC 6.0`**. Pick an industry blueprint or auto-discover APIs; every API is badged **`SAP Released`** vs. **`Custom Z* · Tier-1`** with an optional **Strict Clean Core Level A** lock. Download **`SAP_BASIS_HANDOFF.md`** (formatted HTML/PDF or Markdown) for your SAP Basis/Security admin.
 2. **SAP API Readiness & Autonomy Mode**: Check off activated SAP OData services (or leave unchecked for an **Offline Dry-Run**) and choose **`Read-Only` (Day-1 default, `$0` SAP Digital Access)**, **`HITL CRUD`**, or **`Autonomous CRUD`**.
 3. **Integration Architecture (5 Ref Arch `137800` Paths)**: Choose **OAuth Direct (No-BTP)**, **SAP BTP Principal Propagation**, **Managed SAP MCP on BTP**, **SAP Joule A2A**, or **Basic Auth (SBX PoC only)**.
-4. **Endpoints, Secrets & Prompt-Triage Privacy Policy**:
+4. **Endpoints, Secrets, Grounding & Prompt-Triage Privacy Policy**:
    - Enter GCP project/region, Gemini Enterprise App ID, SAP host, and **Secret Manager secret names** (zero plaintext passwords ever enter config).
+   - *(Optional)* Upload SAP `$metadata.xml` schema files — Setup Studio automatically parses exact **EntitySets, Keys, mandatory `P_*` CDS parameters, and `$select` properties** into `hints.json` & `usecase_playbook.txt` to prevent OData hallucinations.
+   - *(Optional)* Enter an **Enterprise Policy / Document Grounding Data Store ID** (Vertex AI Search — GCS PDFs, Drive, SharePoint) to auto-mount `VertexAiSearchTool` alongside live SAP OData tools for true multi-source agentic workflows.
    - Review the **Prompt-to-SAP Log Triage & Privacy Policy**:
      - **Default (OFF · Recommended for Prod)**: **Zero-PII Metadata Only** — logs `session_id`, `invocation_id`, `prompt_hash`, `odata_target`, `decision_detail`, and W3C `trace_id` while keeping 100% of prompt text inside Vertex AI Agent Engine.
      - **Optional Opt-In (Dev/UAT)**: Enables dual opt-in scrubbed 160-char prompt previews (`LOG_PROMPT_PREVIEW=true` + `ALLOW_PROMPT_PREVIEW_LOGGING=true`, auto-redacting emails, JWTs, SSNs, IBANs, and 9+ digit numbers).
    - Optionally expand **Enterprise Production Hardening** to attach **Apigee X MCP Proxy**, **Google Cloud Model Armor**, or **BigQuery-Only** telemetry.
-5. **Validate & Download Cloud Shell Bundle**: Click **Validate Configuration** (runs offline Zero-JWT-Leak & autonomy smoke tests), then download `<usecase>-cloudshell-bundle.tar.gz`.
+5. **Validate & Download Cloud Shell Bundle**: Click **Validate Configuration** (runs offline Clean Core, Zero-JWT-Leak & autonomy smoke tests), then download `<usecase>-cloudshell-bundle.tar.gz`.
 
 ---
 

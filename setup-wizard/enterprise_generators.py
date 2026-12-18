@@ -389,6 +389,8 @@ resource "google_secret_manager_secret" "sap_secrets" {
             "roles/monitoring.metricWriter",
             "roles/cloudtrace.agent",
         ]
+        if str(gcp.get("grounding_data_store_id") or "").strip():
+            agent_roles.append("roles/discoveryengine.viewer")
         if opt == "app_integration_rfc":
             agent_roles.extend([
                 "roles/connectors.invoker",
@@ -885,6 +887,38 @@ resource "google_monitoring_dashboard" "sap_byomcp_cockpit" {{
     google_logging_metric.sap_byomcp_governance_events,
   ]
 }}
+
+resource "google_monitoring_alert_policy" "sap_byomcp_guardrail_anomaly" {{
+  count        = var.enable_cloud_monitoring_dashboard ? 1 : 0
+  project      = var.project_id
+  display_name = "SAP BYO-MCP Guardrail & PFCG 403 Anomaly Alert (${{var.cloud_run_service_name}})"
+  combiner     = "OR"
+
+  conditions {{
+    display_name = "SAP BYO-MCP Guardrail Blocks or PFCG 403 Spike"
+    condition_threshold {{
+      filter          = "resource.type=\\"cloud_run_revision\\" AND metric.type=\\"logging.googleapis.com/user/sap_byomcp_governance_events\\" AND metric.labels.policy_decision!=monitoring.regex.full_match(\\"ALLOWED.*\\")"
+      duration        = "60s"
+      comparison      = "COMPARISON_GT"
+      threshold_value = 10
+
+      aggregations {{
+        alignment_period   = "60s"
+        per_series_aligner = "ALIGN_DELTA"
+      }}
+    }}
+  }}
+
+  documentation {{
+    content   = "Elevated SAP BYO-MCP guardrail blocks, anti-scraping rejections, or SAP PFCG 403 denials detected. Open Setup Studio /governance -> Prompt & Trace Triage Inspector or query BigQuery v_sap_byomcp_bi_flat_telemetry."
+    mime_type = "text/markdown"
+  }}
+
+  depends_on = [
+    google_project_service.enabled_apis,
+    google_logging_metric.sap_byomcp_governance_events,
+  ]
+}}
 """
 
     # 8. outputs.tf
@@ -1371,13 +1405,39 @@ def render_sap_policy_137800_compliance(params: dict[str, Any]) -> str:
         else "Enforced (Proxy Layer-1 Prompt-Injection & SoD Shield + Hard Anti-Scraping `$filter`/`$top` Gate; optional Google Cloud Model Armor available in Step 4C)"
     )
 
+    clean_core_policy = str(uc.get("clean_core_policy") or "allow_tier1_z_wrappers").strip().lower()
+    custom_z_names = [
+        str(a.get("service_name") or "").strip()
+        for a in apis
+        if str(a.get("service_name") or "").strip().upper().startswith(("Z", "Y", "/"))
+    ]
+    if custom_z_names:
+        published_api_impl = (
+            f"Curated {len(apis)} API(s) ({api_names}). Custom `Z*` service(s) included: "
+            f"{', '.join(f'`{z}`' for z in custom_z_names)} — requires SAP CoE Clean Core Tier-1 attestation (C1-released CDS / RAP / released BAPI wrapper; no raw table reads)."
+        )
+        published_api_status = "Review Z* Tier-1 Attestation"
+    else:
+        published_api_impl = (
+            f"100% SAP-released standard OData APIs ({len(apis)} curated, policy=`{clean_core_policy}`): {api_names}."
+        )
+        published_api_status = "Confirmed Enabled"
+
+    prompt_log_on = bool((params.get("metering") or {}).get("log_prompt_preview", False))
+    prompt_privacy_note = (
+        "Opt-in redacted 160-char prompt preview enabled (Dev/UAT triage; emails/JWTs/SSNs/IBANs scrubbed)."
+        if prompt_log_on
+        else "Zero-PII Metadata Only (default — `session_id`, `invocation_id`, `prompt_hash`, `odata_target`, `decision_detail`; zero prompt text leaves Agent Engine)."
+    )
+
     return f"""# SAP API Policy & Ref Arch `137800` Governance Compliance Scorecard
 
 **Business Use Case**: {uc.get('name') or 'Enterprise SAP Agent'}  
 **SAP Target Edition**: {uc.get('sap_edition') or 'SAP S/4HANA'}  
 **Architecture Classification**: {pattern_label}  
 **Autonomy & Write Posture**: {write_posture}  
-**Curated Published SAP APIs ({len(apis)})**: {api_names}  
+**SAP Clean Core API Policy**: `{clean_core_policy}` ({'0 custom Z* services' if not custom_z_names else f'{len(custom_z_names)} custom Z* service(s) flagged for Tier-1 review'})  
+**Curated SAP APIs ({len(apis)})**: {api_names}  
 **Pinned Open-Source MCP Runtime**: `oisee/odata_mcp_go` v1.6.0 (immutable commit SHA `176ee05f8abc21ad9d29307b1c14538c3e4bdc6e`)
 
 > **Policy Reference Basis**: Mapped directly to **SAP Architecture Center Ref Arch `137800`** (*Third-Party MCP Access to SAP Solutions*, Pattern 1, Oct 2026), **SAP API Policy** (General API Controls / Section 2.2.2), **SAP API Policy FAQ v1.3 (Q56)**, and **OWASP MCP Top 10**. Customers/Legal should confirm contractual applicability of SAP API Policy to their specific S/4HANA / RISE Order Form.
@@ -1388,14 +1448,14 @@ def render_sap_policy_137800_compliance(params: dict[str, Any]) -> str:
 
 | Governance Control | SAP Policy / `137800` Requirement | Implementation in This Deployment | Status |
 | :--- | :--- | :--- | :--- |
-| **Published APIs Only** | Use only documented SAP Business Accelerator Hub APIs (no undocumented RFC/table scraping). | Curated {len(apis)} standard published OData API(s): {api_names}. | Confirmed Enabled |
+| **Published / Clean Core APIs Only** | Use SAP Business Accelerator Hub standard APIs (or Clean Core Tier-1 RAP/BAPI wrappers on SAP CoE allowlist — zero undocumented RFC/table scraping). | {published_api_impl} | {published_api_status} |
 | **Anti-Scraping & Bulk Extraction Guard (Sec. 2.2.2b)** | Prevent mass extraction / unfiltered scans on high-volume ERP tables (`ACDOCA`, `BSEG`, `MSEG`). | Two-layer proxy wall: self-healing MCP JSON-RPC `isError: true` guidance (`check_anti_scraping_mcp`, supporting stringified `params` & universal discovery) + hard HTTP `403` egress enforcement (`_loopback_sap_egress`) with `ODATA_MAX_ITEMS={max_items}` / `MAX_ODATA_TOP` ceiling. | Confirmed Enabled |
 | **AuthN, AuthZ & Secrets Hygiene** | Authenticate every inbound & outbound call; no long-lived credentials in MCP servers. | Private Cloud Run (`--no-allow-unauthenticated`, `0% allUsers`), per-user SAP `PFCG` enforcement, short-lived OAuth tokens (`900`s), secrets strictly in Google Secret Manager.{' For Prod Apigee ingress, add `VerifyAPIKey`/Cloud Armor or Internal PSC (see `APIGEE_HANDOFF.md`).' if has_apigee else ''} | Confirmed Enabled |
 | **Agent Identity & Token Exchange (RFC 8693)** | Attribute calls to calling agent + retain user context; avoid unconstrained raw token passthrough. | {agent_id_impl} | {agent_id_status} |
 | **Rate Limiting, Quotas & Circuit Breakers** | Protect SAP ICM from runaway agent loops; do not exceed underlying SAP API quotas. | {apigee_cell} | Confirmed Enabled |
 | **Input Validation & OWASP MCP Top 10** | Validate/sanitize untrusted AI tool arguments; mitigate prompt injection & unauthorized writes. | {ma_cell} | Confirmed Enabled |
 | **Transport Security (TLS 1.2+)** | Strict HTTPS end-to-end; zero plain HTTP exposure. | Strict TLS verification (`ssl.CERT_REQUIRED` pinned to `/nSTRUST` cert or Public CA); Direct VPC / Apigee / HTTPS-only ingress. | Confirmed Enabled |
-| **Observability, Tracing & Audit** | Log caller identity, tool, SAP API, status, latency (redact PII/tokens); propagate W3C `traceparent`. | Zero-JWT-Leak structured telemetry to Cloud Logging & **BigQuery audit/FinOps sink**, end-to-end W3C `traceparent` + `X-Correlation-ID` forwarded to SAP (correlating Gemini Enterprise → Apigee → BigQuery → SAP `SM20`), Cloud Monitoring `403`/`5xx`/latency alerts. | Confirmed Enabled |
+| **Observability, Prompt Triage & Audit** | Log caller identity, tool, SAP API, status, latency (redact PII/tokens); propagate W3C `traceparent`. | Zero-JWT-Leak telemetry to BigQuery + `/governance` Prompt Triage Inspector ({prompt_privacy_note}), W3C `traceparent` + `X-Correlation-ID` forwarded to SAP `SM20`, Cloud Monitoring `403`/guardrail anomaly alert policy. | Confirmed Enabled |
 | **Autonomy & Transaction Safety (Sec. 2.2.2a)** | Prevent uncontrolled autonomous AI mutation loops against ERP records. | {write_posture}. Every billable write is metered in BigQuery (`SAP Digital Access` tracking). | Confirmed Enabled |
 
 ---
@@ -1426,15 +1486,20 @@ Under SAP API Policy FAQ Q56 and Ref Arch `137800`, third-party / customer-opera
 """
 
 
-def render_usecase_domain_playbook(params: dict[str, Any]) -> str:
+def render_usecase_domain_playbook(
+    params: dict[str, Any],
+    parsed_metadata: dict[str, dict[str, Any]] | None = None,
+) -> str:
     """Build a concise, deterministic SAP use-case domain playbook auto-injected into ADK agent.py."""
     uc = params.get("use_case") or {}
+    gcp = params.get("gcp") or {}
     apis = [a for a in (params.get("apis") or []) if a.get("selected", True)]
     autonomy_mode = str((params.get("autonomy") or {}).get("mode") or "read_only").strip().lower()
     uc_name = str(uc.get("name") or "Enterprise SAP Specialist").strip()
     industry = str(uc.get("industry") or "Enterprise ERP").strip()
     edition = str(uc.get("sap_edition") or "SAP S/4HANA").strip()
     notes = [str(n).strip() for n in (uc.get("customizing_notes") or []) if str(n).strip()]
+    grounding_ds = str(gcp.get("grounding_data_store_id") or "").strip()
 
     lines = [
         f"## Use-Case Domain Playbook: {uc_name} ({industry} | {edition})",
@@ -1449,6 +1514,35 @@ def render_usecase_domain_playbook(params: dict[str, Any]) -> str:
         verbs = ["read"] if autonomy_mode == "read_only" else (a.get("verbs") or ["read"])
         ent_part = f" — Key entities: {entities}" if entities else ""
         lines.append(f"- `{slug}` (`{svc}`, permitted: {', '.join(verbs)}){ent_part}")
+
+    if parsed_metadata:
+        lines.extend([
+            "",
+            "### Verified Live SAP $metadata.xml Schema (Use ONLY Exact EntitySet & Property Names Below)",
+        ])
+        for slug, meta in parsed_metadata.items():
+            for es in (meta.get("entity_sets") or [])[:6]:
+                keys_s = ", ".join(es.get("keys") or []) or "none"
+                props_s = ", ".join((es.get("properties") or [])[:12])
+                navs_s = ", ".join((es.get("navigation_properties") or [])[:5])
+                if es.get("is_parameterized_cds"):
+                    p_s = ", ".join(es.get("mandatory_parameters") or [])
+                    lines.append(
+                        f"- `{slug}` / `{es['name']}` (Parameterized CDS — pass `{p_s}` navigating to `/Results`; properties: {props_s})"
+                    )
+                else:
+                    lines.append(
+                        f"- `{slug}` / `{es['name']}` (keys: `{keys_s}`; verified `$select`: `{props_s}`"
+                        + (f"; nav: `{navs_s}`" if navs_s else "")
+                        + ")"
+                    )
+
+    if grounding_ds:
+        lines.extend([
+            "",
+            "### Enterprise Knowledge Grounding (Vertex AI Search Data Store Mounted)",
+            f"- Cross-reference live SAP OData findings with corporate policies, contracts, and SOPs indexed in `{grounding_ds}` via the mounted Vertex AI Search tool, citing both SAP document IDs and policy sections.",
+        ])
 
     if notes:
         lines.extend(["", "### Domain Query & Business Rules"])
