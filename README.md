@@ -115,7 +115,17 @@ Open your Setup Studio URL and walk through the 5 tabs:
      - **Default (OFF · Recommended for Prod)**: **Zero-PII Metadata Only** — logs `session_id`, `invocation_id`, `prompt_hash`, `odata_target`, `decision_detail`, and W3C `trace_id` while keeping 100% of prompt text inside Vertex AI Agent Engine.
      - **Optional Opt-In (Dev/UAT)**: Enables dual opt-in scrubbed 160-char prompt previews (`LOG_PROMPT_PREVIEW=true` + `ALLOW_PROMPT_PREVIEW_LOGGING=true`, auto-redacting emails, JWTs, SSNs, IBANs, and 9+ digit numbers).
    - Optionally expand **Enterprise Production Hardening** to attach **Apigee X MCP Proxy**, **Google Cloud Model Armor**, or **BigQuery-Only** telemetry.
-5. **Validate & Download Cloud Shell Bundle**: Click **Validate Configuration** (runs offline Clean Core, Zero-JWT-Leak & autonomy smoke tests), then download `<usecase>-cloudshell-bundle.tar.gz`.
+5. **Validate & Download Cloud Shell Bundle**: Click **Validate Configuration** (runs offline Clean Core, `CHAR 40` scope, Zero-JWT-Leak & autonomy smoke tests), then download `<usecase>-cloudshell-bundle.tar.gz`.
+
+#### Setup Studio Visual Tour
+
+*Step 1 — Industry Blueprints, Clean Core API Allowlist (`SAP Released` badges) & Read-Only `CHAR 40` OAuth Scopes with inline `✎` override:*
+
+![GE-SAP Setup Studio Step 1: Industry Blueprints, Clean Core Allowlist, and SAP OData Services](docs/images/studio-step1-usecase-cleancore.png)
+
+*Step 3 — 5 SAP Reference Architecture `137800` Integration Paths (including Option 4 SAP Joule A2A for S/4HANA Cloud Public Edition):*
+
+![GE-SAP Setup Studio Step 3: Integration Architecture Selection](docs/images/studio-step3-architecture.png)
 
 ---
 
@@ -151,10 +161,24 @@ Every downloaded bundle also includes:
 
 Click **`Governance`** in the Setup Studio top bar (shows a green live dot when connected to BigQuery):
 
-- **6 Executive KPI Cards**: Total SAP MCP Calls, **`$0` SAP Digital Access Impact**, Guardrails Enforced, Unique Named SAP Principals (hashed `sy-uname`), p50/p95 SAP Latency, and FinOps Context Tokens.
-- **Interactive Charts & Multi-Agent Filters**: Filter by **Agent / Cloud Run**, **SAP OData Service**, **Policy Decision**, time window (`1h`/`24h`/`7d`/`30d`), **`Hide MCP Control Plane`**, **`Refresh Live`**, and **`Auto (30s)`**.
+- **6 Executive KPI Cards**: Total SAP MCP Calls, **`$0` SAP Digital Access Impact**, Guardrails Enforced, Unique Named SAP Principals (hashed `sy-uname`), p50/p95 SAP Latency, and **FinOps Context & Est. Spend**.
+- **Interactive Charts & Multi-Agent Filters**: Filter by **Agent / Cloud Run**, **SAP OData Service**, **Policy Decision**, time window (`1h`/`24h`/`7d`/`30d`), **`Hide MCP Control Plane`**, **`Refresh Live`**, and **`Auto (30s)`** (all timestamps automatically render in your browser's local timezone with canonical UTC on hover and CSV export).
 - **Prompt-to-SAP Triage Inspector**: Switch to **`Group by Prompt Turn`** or click **any audit row** to open the slide-over Triage Inspector showing the step-by-step SAP OData call waterfall (`#1 → #2 → #3`), exact `odata_target` and `decision_detail`, and **1-click deep links** to **Cloud Trace**, **Cloud Run `[egress]` Logs**, **Vertex AI Agent Engine Traces**, and a ready-to-copy `gcloud logging read` command.
 - **Offline / Shareable Executive Snapshot**: Prefer zero-infra static reports? Run `bash generate_exec_dashboard.sh` inside any bundle folder to export a single self-contained, interactive `SAP_GOVERNANCE_DASHBOARD.html` (works offline, CSV export, Print/PDF).
+
+#### Live `/governance` & Prompt-to-SAP Triage Screenshots
+
+*Executive SAP AI Governance, Digital Access & FinOps Cockpit (`/governance` inside Setup Studio):*
+
+![SAP AI Governance, Digital Access & FinOps Cockpit](docs/images/governance-cockpit.png)
+
+*Zero-JWT-Leak Governance Audit Trail — `Group by Prompt Turn` view correlating multi-call SAP OData turns with zero PII:*
+
+![Group by Prompt Turn Audit Trail](docs/images/governance-prompt-turns.png)
+
+*Prompt & Trace Triage Inspector slide-over drawer — Zero-PII correlation IDs, exact SAP OData target/verdict, and step-by-step call waterfall:*
+
+![Prompt & Trace Triage Inspector Drawer](docs/images/governance-triage-inspector.png)
 
 ---
 

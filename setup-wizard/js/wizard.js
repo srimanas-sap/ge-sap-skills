@@ -802,7 +802,7 @@ function buildBasisHandoffPreview(params) {
         `\`${a.odata_path}\`` +
         (opt === 'btp_pp' && apimOverride && apimOverride !== a.odata_path ? ` *(APIM: \`${apimOverride}\`)*` : '');
       const scopeCell = opt === 'basic_sbx' ? '*(N/A — SBX Basic Auth)*' : `\`${a.oauth_scope}\``;
-      const sicfFlag = opt === 'nobtp' && svcName.length > 15 ? '<br>*(⚠️ >15 chars: switch `/nSICF` Handler)*' : '';
+      const sicfFlag = opt === 'nobtp' && svcName.length > 15 ? ' *(⚠️ >15 chars: switch `/nSICF` Handler)*' : '';
       return `| \`${a.slug}\` | \`${svcName}\`${sicfFlag} | ${pathCell} | ${scopeCell} | \`${pfcgStr}\` | ${verbs.join(', ')} (${actvtCol}) | ${
         a.enabled_in_sap ? 'Confirmed Enabled' : 'Pending Basis Activation'
       } |`;

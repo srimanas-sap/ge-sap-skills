@@ -341,7 +341,7 @@ def render_basis_handoff(params: dict[str, Any]) -> str:
             if opt == "basic_sbx"
             else f"`{api.get('oauth_scope', '')}`"
         )
-        sicf_flag = "<br>*(⚠️ >15 chars: switch `/nSICF` Handler)*" if (opt == "nobtp" and len(svc_name) > 15) else ""
+        sicf_flag = " *(⚠️ >15 chars: switch `/nSICF` Handler)*" if (opt == "nobtp" and len(svc_name) > 15) else ""
         api_rows.append(
             f"| `{api.get('slug', '')}` | `{svc_name}`{sicf_flag} | "
             f"{path_cell} | {scope_cell} | `{pfcg_cell}` | "
