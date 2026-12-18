@@ -69,6 +69,7 @@ function createInitialState() {
     agentModelCustom: false,
     editingScopeIdx: null,
     useCaseId: defaultUc.id,
+    lastBlueprintId: defaultUc.id,
     customUseCaseName: defaultUc.name,
     customIndustry: defaultUc.industry,
     customProblemDesc: '',
@@ -1432,7 +1433,9 @@ function updateTopBarAndRail() {
 
 function renderStep1() {
   const uc = getCurrentUseCase();
-  const cards = INDUSTRY_USE_CASES.map((item) => {
+  const isCustomMode = state.useCaseId === 'custom_sap_usecase';
+  const blueprintItems = INDUSTRY_USE_CASES.filter((item) => item.id !== 'custom_sap_usecase');
+  const cards = blueprintItems.map((item) => {
     const existing = getRegistryEntriesForUseCase(item.id);
     const hasLive = existing.some((e) => e.status === 'live');
     const regPill = existing.length
@@ -1443,9 +1446,7 @@ function renderStep1() {
     const verifiedPill =
       item.maturity === 'verified'
         ? '<span class="pill-tag green" title="Tested end-to-end against live SAP S/4HANA 2022 & Gemini Enterprise">Live-Verified</span>'
-        : item.id !== 'custom_sap_usecase'
-        ? '<span class="pill-tag amber" title="Catalog blueprint — verify SAP OData API activation in your landscape">Preview</span>'
-        : '';
+        : '<span class="pill-tag amber" title="Catalog blueprint — verify SAP OData API activation in your landscape">Preview</span>';
     return `
       <button type="button" class="choice-card ${item.id === state.useCaseId ? 'selected' : ''}" data-select-uc="${item.id}">
         <div class="choice-card-top">
@@ -1517,7 +1518,7 @@ function renderStep1() {
             }
             ${
               a.discovered
-                ? `<span class="pill-tag blue">Skill 0</span><button type="button" class="btn btn-outlined btn-sm" data-remove-api="${idx}">Remove</button>`
+                ? `<span class="pill-tag blue">Auto-Discovered</span><button type="button" class="btn btn-outlined btn-sm" data-remove-api="${idx}">Remove</button>`
                 : a.isCustom
                 ? `<button type="button" class="btn btn-outlined btn-sm" data-remove-api="${idx}">Remove</button>`
                 : ''
@@ -1529,105 +1530,104 @@ function renderStep1() {
         .join('')
     : `<tr><td colspan="4" style="text-align:center;padding:18px;color:var(--md-sys-color-on-surface-variant)">No SAP OData services added yet — describe your scenario above and click <strong>Discover SAP APIs Automatically</strong>, or add a service manually below.</td></tr>`;
 
-  const disc = state.useCaseId === 'custom_sap_usecase' ? state.discoveryResult : null;
+  const disc = isCustomMode ? state.discoveryResult : null;
   const sourceLabels = {
-    offline_skill_catalog: 'sap-usecase-api-advisor (Offline Skill Catalog · $0 / 0 IAM)',
-    cloud_shell_vertex_ai: 'sap-usecase-api-advisor (Imported from Your Cloud Shell Vertex AI)',
-    byok_gemini_skill: 'sap-usecase-api-advisor (Ephemeral BYO Gemini Key)'
+    offline_skill_catalog: 'SAP API Catalog (Instant Offline Match)',
+    cloud_shell_vertex_ai: 'Cloud Shell Vertex AI Discovery',
+    byok_gemini_skill: 'BYO Gemini API Discovery'
   };
-  const customDiscoveryHtml =
-    state.useCaseId === 'custom_sap_usecase'
-      ? `<div class="discovery-panel">
-           <div class="discovery-header">
-             <div class="discovery-title">
-               <span class="material-symbols-outlined">auto_awesome</span>
-               Skill 0 Auto-Discovery (<code>sap-usecase-api-advisor</code>)
-             </div>
-             <span class="pill-tag green">0 Server IAM · $0 Cost</span>
+  const customDiscoveryHtml = isCustomMode
+    ? `<div class="discovery-panel" style="margin-top:0">
+         <div class="discovery-header">
+           <div class="discovery-title">
+             <span class="material-symbols-outlined">auto_awesome</span>
+             SAP API Auto-Discovery
            </div>
-           <div class="field">
-             <label for="input-custom-uc-desc">Describe Your SAP Business Problem (Plain English, T-Codes, or Modules)</label>
-             <textarea id="input-custom-uc-desc" rows="3" placeholder="e.g. Triage customer credit holds on sales orders, overdue AR invoices, and blocked billing documents across company codes...">${esc(state.customProblemDesc)}</textarea>
-           </div>
-           <div class="prompt-chips">
-             <span class="field-hint" style="margin-right:2px">Try example:</span>
-             ${DISCOVERY_EXAMPLE_PROMPTS.map(
-               (ex, i) => `<button type="button" class="prompt-chip" data-example-prompt="${i}">${esc(ex.label)}</button>`
-             ).join('')}
-           </div>
-           <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
-             <button type="button" id="btn-discover-apis-offline" class="btn btn-primary btn-sm" ${state.isDiscoveringApis ? 'disabled' : ''}>
-               <span class="material-symbols-outlined" style="font-size:17px">auto_awesome</span>
-               ${state.isDiscoveringApis ? 'Discovering SAP APIs…' : 'Discover SAP APIs Automatically'}
-             </button>
-             <span class="field-hint">Auto-fills the SAP OData table below, <code>ZAPI_*</code> scopes, <code>PFCG</code> objects &amp; <code>SAP_BASIS_HANDOFF.md</code>.</span>
-           </div>
-           ${
-             state.discoveryError
-               ? `<div class="info-banner red"><span class="material-symbols-outlined">error</span><div>${esc(state.discoveryError)}</div></div>`
-               : ''
-           }
-           ${
-             disc
-               ? `<div class="info-banner ${disc.low_confidence ? 'amber' : 'green'}">
-                    <span class="material-symbols-outlined">${disc.low_confidence ? 'info' : 'verified'}</span>
-                    <div>
-                      <strong>Populated ${disc.count} SAP OData APIs</strong> via <code>${esc(sourceLabels[disc.source] || disc.source)}</code>
-                      ${disc.matched_domains && disc.matched_domains.length ? ` · Modules: <strong>${esc(disc.matched_domains.join(', '))}</strong>` : ''}
-                      <div class="field-hint" style="margin-top:3px">Review, uncheck, or add custom <code>Z*</code> services in the table right below.</div>
-                    </div>
-                  </div>`
-               : ''
-           }
-           <details class="doc-drawer" style="margin-top:2px">
-             <summary>
-               <span class="material-symbols-outlined">psychology</span>
-               <span>Deep AI Discovery (Optional — Niche SAP Modules Using Your Own Credentials)</span>
-               <span class="doc-badge">Zero Server Liability</span>
-             </summary>
-             <div style="padding:10px 14px 14px">
-               <div class="field-hint">Because this public Setup Studio runs on a <strong>0-privilege Service Account</strong>, server-side LLM billing is disabled. For niche SAP modules (e.g. Treasury, IS-U, EWM, or custom ABAP), run Skill 0 with <strong>your own</strong> credentials:</div>
-               <div class="discovery-subgrid">
-                 <div class="discovery-subcard">
-                   <div style="font-weight:700;font-size:12.5px">Option A — Run in Your Cloud Shell (Vertex AI)</div>
-                   <div class="field-hint">Executes <code>gemini-2.5-flash</code> inside your own GCP project using your <code>gcloud</code> token, then paste the JSON output here:</div>
-                   <div style="display:flex;gap:8px;flex-wrap:wrap">
-                     <button type="button" id="btn-copy-cloudshell-discover" class="btn btn-outlined btn-sm">
-                       <span class="material-symbols-outlined" style="font-size:15px">content_copy</span>Copy Cloud Shell Command
-                     </button>
-                   </div>
-                   <textarea id="input-import-discovery-json" rows="3" class="mono" placeholder='Paste JSON output from Cloud Shell here ({"apis": [...]})'>${esc(state.importDiscoveryJsonText)}</textarea>
-                   <button type="button" id="btn-import-discovery-json" class="btn btn-tonal btn-sm" ${state.isDiscoveringApis ? 'disabled' : ''}>
-                     <span class="material-symbols-outlined" style="font-size:15px">download_done</span>Apply Cloud Shell JSON to Table
+           <span class="pill-tag green">Instant · Offline Catalog</span>
+         </div>
+         <div class="field">
+           <label for="input-custom-uc-desc">Describe Your SAP Business Problem (Plain English, T-Codes, or Modules)</label>
+           <textarea id="input-custom-uc-desc" rows="3" placeholder="e.g. Triage customer credit holds on sales orders, overdue AR invoices, and blocked billing documents across company codes...">${esc(state.customProblemDesc)}</textarea>
+         </div>
+         <div class="prompt-chips">
+           <span class="field-hint" style="margin-right:2px">Try example:</span>
+           ${DISCOVERY_EXAMPLE_PROMPTS.map(
+             (ex, i) => `<button type="button" class="prompt-chip" data-example-prompt="${i}">${esc(ex.label)}</button>`
+           ).join('')}
+         </div>
+         <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+           <button type="button" id="btn-discover-apis-offline" class="btn btn-primary btn-sm" ${state.isDiscoveringApis ? 'disabled' : ''}>
+             <span class="material-symbols-outlined" style="font-size:17px">auto_awesome</span>
+             ${state.isDiscoveringApis ? 'Discovering SAP APIs…' : 'Discover SAP APIs Automatically'}
+           </button>
+           <span class="field-hint">Auto-fills the SAP OData table below, <code>ZAPI_*</code> scopes, <code>PFCG</code> objects &amp; <code>SAP_BASIS_HANDOFF.md</code>.</span>
+         </div>
+         ${
+           state.discoveryError
+             ? `<div class="info-banner red"><span class="material-symbols-outlined">error</span><div>${esc(state.discoveryError)}</div></div>`
+             : ''
+         }
+         ${
+           disc
+             ? `<div class="info-banner ${disc.low_confidence ? 'amber' : 'green'}">
+                  <span class="material-symbols-outlined">${disc.low_confidence ? 'info' : 'verified'}</span>
+                  <div>
+                    <strong>Populated ${disc.count} SAP OData APIs</strong> via <code>${esc(sourceLabels[disc.source] || disc.source)}</code>
+                    ${disc.matched_domains && disc.matched_domains.length ? ` · Modules: <strong>${esc(disc.matched_domains.join(', '))}</strong>` : ''}
+                    <div class="field-hint" style="margin-top:3px">Review, uncheck, or add custom <code>Z*</code> services in the table right below.</div>
+                  </div>
+                </div>`
+             : ''
+         }
+         <details class="doc-drawer" style="margin-top:2px">
+           <summary>
+             <span class="material-symbols-outlined">psychology</span>
+             <span>Deep AI Discovery (Optional — Niche SAP Modules Using Your Own Credentials)</span>
+             <span class="doc-badge">Bring Your Own Key / Vertex AI</span>
+           </summary>
+           <div style="padding:10px 14px 14px">
+             <div class="field-hint">For niche SAP modules (e.g. Treasury, IS-U, EWM, or custom ABAP), run Deep AI Discovery using <strong>your own</strong> Vertex AI or Gemini API credentials:</div>
+             <div class="discovery-subgrid">
+               <div class="discovery-subcard">
+                 <div style="font-weight:700;font-size:12.5px">Option A — Run in Your Cloud Shell (Vertex AI)</div>
+                 <div class="field-hint">Executes <code>gemini-2.5-flash</code> inside your own GCP project using your <code>gcloud</code> token, then paste the JSON output here:</div>
+                 <div style="display:flex;gap:8px;flex-wrap:wrap">
+                   <button type="button" id="btn-copy-cloudshell-discover" class="btn btn-outlined btn-sm">
+                     <span class="material-symbols-outlined" style="font-size:15px">content_copy</span>Copy Cloud Shell Command
                    </button>
                  </div>
-                 <div class="discovery-subcard">
-                   <div style="font-weight:700;font-size:12.5px">Option B — Ephemeral BYO Gemini API Key</div>
-                   <div class="field-hint">Key stays strictly in browser RAM for this request only — never saved to <code>localStorage</code>, disk, or server logs.</div>
-                   <div class="field">
-                     <label for="input-byok-gemini-key">Your Gemini API Key (Google AI Studio)</label>
-                     <input type="password" id="input-byok-gemini-key" class="mono" autocomplete="off" placeholder="AIza..." value="${esc(ephemeralByokKey)}">
-                   </div>
-                   <button type="button" id="btn-discover-apis-byok" class="btn btn-outlined btn-sm" ${state.isDiscoveringApis ? 'disabled' : ''}>
-                     <span class="material-symbols-outlined" style="font-size:15px">key</span>Discover with My Gemini Key
-                   </button>
+                 <textarea id="input-import-discovery-json" rows="3" class="mono" placeholder='Paste JSON output from Cloud Shell here ({"apis": [...]})'>${esc(state.importDiscoveryJsonText)}</textarea>
+                 <button type="button" id="btn-import-discovery-json" class="btn btn-tonal btn-sm" ${state.isDiscoveringApis ? 'disabled' : ''}>
+                   <span class="material-symbols-outlined" style="font-size:15px">download_done</span>Apply Cloud Shell JSON to Table
+                 </button>
+               </div>
+               <div class="discovery-subcard">
+                 <div style="font-weight:700;font-size:12.5px">Option B — Ephemeral BYO Gemini API Key</div>
+                 <div class="field-hint">Key stays strictly in browser RAM for this request only — never saved to <code>localStorage</code>, disk, or server logs.</div>
+                 <div class="field">
+                   <label for="input-byok-gemini-key">Your Gemini API Key (Google AI Studio)</label>
+                   <input type="password" id="input-byok-gemini-key" class="mono" autocomplete="off" placeholder="AIza..." value="${esc(ephemeralByokKey)}">
                  </div>
+                 <button type="button" id="btn-discover-apis-byok" class="btn btn-outlined btn-sm" ${state.isDiscoveringApis ? 'disabled' : ''}>
+                   <span class="material-symbols-outlined" style="font-size:15px">key</span>Discover with My Gemini Key
+                 </button>
                </div>
              </div>
-           </details>
-           <div class="grid-2" style="margin-top:4px">
-             <div class="field"><label>Custom Use-Case Name</label><input type="text" id="input-custom-uc-name" value="${esc(state.customUseCaseName)}" placeholder="e.g. Sales Order BTP Specialist (auto-filled by Discovery)"></div>
-             <div class="field"><label>Industry / Domain</label><input type="text" id="input-custom-uc-industry" value="${esc(state.customIndustry)}" placeholder="e.g. Order-to-Cash / Finance (auto-filled by Discovery)"></div>
            </div>
-         </div>`
-      : '';
+         </details>
+         <div class="grid-2" style="margin-top:4px">
+           <div class="field"><label>Custom Use-Case Name</label><input type="text" id="input-custom-uc-name" value="${esc(state.customUseCaseName)}" placeholder="e.g. Sales Order BTP Specialist (auto-filled by Discovery)"></div>
+           <div class="field"><label>Industry / Domain</label><input type="text" id="input-custom-uc-industry" value="${esc(state.customIndustry)}" placeholder="e.g. Order-to-Cash / Finance (auto-filled by Discovery)"></div>
+         </div>
+       </div>`
+    : '';
 
   return `
     <div class="hero-header">
       <div>
         <div class="hero-kicker">Step 1 of 5 · Use Case &amp; SAP APIs</div>
         <h2 class="hero-title">Define Your Business Use Case &amp; Recommended SAP APIs</h2>
-        <p class="hero-desc">Choose an industry blueprint—or click <strong>Custom Use Case</strong> to auto-discover SAP S/4HANA or ECC OData APIs from a plain-English problem description.</p>
+        <p class="hero-desc">Choose a pre-built industry blueprint or switch to <strong>Describe Your Own Use Case</strong> to auto-discover SAP S/4HANA or ECC OData APIs from plain English.</p>
         <div class="how-it-works-strip" aria-label="How it works">
           <span><strong>How it works:</strong></span>
           <span class="how-step-pill"><b>1</b> Pick or discover SAP APIs</span>
@@ -1650,14 +1650,20 @@ function renderStep1() {
 
     <section class="m3-card">
       <div class="m3-card-header">
-        <div class="m3-card-title"><span class="material-symbols-outlined">category</span>Industry Use-Case Blueprints</div>
-        <button type="button" id="btn-jump-custom-uc" class="btn btn-tonal btn-sm">
-          <span class="material-symbols-outlined" style="font-size:16px">auto_awesome</span>
-          <span>+ Custom Use Case (Auto-Discover APIs)</span>
-        </button>
+        <div class="m3-card-title">
+          <span class="material-symbols-outlined">${isCustomMode ? 'auto_awesome' : 'category'}</span>
+          <span>${isCustomMode ? 'Custom SAP Use Case &amp; API Auto-Discovery' : 'Industry Use-Case Blueprints'}</span>
+        </div>
+        <div class="segmented-group" role="tablist" aria-label="Use-Case Selection Mode">
+          <button type="button" role="tab" aria-selected="${!isCustomMode}" class="segmented-btn ${!isCustomMode ? 'active' : ''}" data-uc-mode="blueprints">
+            Industry Blueprints (${blueprintItems.length})
+          </button>
+          <button type="button" role="tab" aria-selected="${isCustomMode}" class="segmented-btn ${isCustomMode ? 'active' : ''}" data-uc-mode="custom">
+            ✨ Describe Your Own Use Case
+          </button>
+        </div>
       </div>
-      <div class="grid-2">${cards}</div>
-      ${customDiscoveryHtml}
+      ${isCustomMode ? customDiscoveryHtml : `<div class="grid-2">${cards}</div>`}
       ${
         state.sapEdition === 'SAP ECC 6.0'
           ? `<div class="info-banner amber">
@@ -3218,6 +3224,7 @@ function attachStageEvents() {
       if (!uc) return;
       state.useCaseId = uc.id;
       const isCustomUc = uc.id === 'custom_sap_usecase';
+      if (!isCustomUc) state.lastBlueprintId = uc.id;
       state.customUseCaseName = isCustomUc ? '' : uc.name;
       state.customIndustry = isCustomUc ? '' : uc.industry;
       state.discoveryResult = null;
@@ -3226,34 +3233,51 @@ function attachStageEvents() {
       state.allApisEnabled = false;
       state.auth.oauth_scopes_override = '';
       state.lastRunResult = null;
+      state.editingScopeIdx = null;
       render();
     });
   });
 
-  const btnJumpCustom = document.getElementById('btn-jump-custom-uc');
-  if (btnJumpCustom) {
-    btnJumpCustom.addEventListener('click', () => {
-      const uc = INDUSTRY_USE_CASES.find((u) => u.id === 'custom_sap_usecase');
-      if (!uc) return;
-      state.useCaseId = uc.id;
-      state.customUseCaseName = '';
-      state.customIndustry = '';
-      state.discoveryResult = null;
-      state.discoveryError = '';
-      state.apis = cloneUseCaseApis(uc);
-      state.allApisEnabled = false;
-      state.auth.oauth_scopes_override = '';
-      state.lastRunResult = null;
-      render();
-      setTimeout(() => {
-        const descEl = document.getElementById('input-custom-uc-desc');
-        if (descEl) {
-          descEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
-          descEl.focus();
-        }
-      }, 40);
+  stage.querySelectorAll('[data-uc-mode]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const targetMode = btn.dataset.ucMode;
+      const isCurrentlyCustom = state.useCaseId === 'custom_sap_usecase';
+      if (targetMode === 'custom' && !isCurrentlyCustom) {
+        const uc = INDUSTRY_USE_CASES.find((u) => u.id === 'custom_sap_usecase');
+        if (!uc) return;
+        state.lastBlueprintId = state.useCaseId;
+        state.useCaseId = uc.id;
+        state.customUseCaseName = '';
+        state.customIndustry = '';
+        state.discoveryResult = null;
+        state.discoveryError = '';
+        state.apis = cloneUseCaseApis(uc);
+        state.allApisEnabled = false;
+        state.auth.oauth_scopes_override = '';
+        state.lastRunResult = null;
+        state.editingScopeIdx = null;
+        render();
+        setTimeout(() => {
+          const descEl = document.getElementById('input-custom-uc-desc');
+          if (descEl) descEl.focus();
+        }, 40);
+      } else if (targetMode === 'blueprints' && isCurrentlyCustom) {
+        const prevId = state.lastBlueprintId || INDUSTRY_USE_CASES[0].id;
+        const uc = INDUSTRY_USE_CASES.find((u) => u.id === prevId && u.id !== 'custom_sap_usecase') || INDUSTRY_USE_CASES[0];
+        state.useCaseId = uc.id;
+        state.customUseCaseName = uc.name;
+        state.customIndustry = uc.industry;
+        state.discoveryResult = null;
+        state.discoveryError = '';
+        state.apis = cloneUseCaseApis(uc);
+        state.allApisEnabled = false;
+        state.auth.oauth_scopes_override = '';
+        state.lastRunResult = null;
+        state.editingScopeIdx = null;
+        render();
+      }
     });
-  }
+  });
 
   const applyDiscoveredResult = (res) => {
     state.apis = (res.apis || []).map((a) => ({

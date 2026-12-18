@@ -141,7 +141,7 @@ export const STEP_DOCS = {
       {
         heading: 'Standard S/4HANA vs. SAP ECC 6.0',
         bullets: [
-          'Pick a pre-built industry blueprint—or choose Custom SAP Use Case, describe your business scenario in plain English, and click "Discover SAP APIs Automatically" to invoke Skill 0 (sap-usecase-api-advisor) at $0 cost / 0 server IAM.',
+          'Pick a pre-built industry blueprint—or switch to "Describe Your Own Use Case", enter your business scenario in plain English, and click "Discover SAP APIs Automatically" to match standard SAP S/4HANA or ECC OData APIs instantly.',
           'On SAP ECC 6.0, switch the edition toggle above — SAP_BASIS_HANDOFF.md automatically maps each discovered API to its /nSEGW or BAPI wrapper equivalent.',
           'Need niche SAP modules or custom ABAP Z* OData services? Expand "Deep AI Discovery" (Cloud Shell Vertex AI or ephemeral BYO Gemini key) or use "+ Add" at the bottom of the table.'
         ]
