@@ -1721,7 +1721,13 @@ function renderStep2() {
       <div class="api-table-wrap">
         <table class="api-table">
           <thead>
-            <tr><th>Enabled</th><th>SAP OData Service</th><th>OAuth Scope</th><th>SoD CRUD Matrix</th><th>Basis Status</th></tr>
+            <tr>
+              <th style="width:56px;text-align:center">Enabled</th>
+              <th>SAP OData Service &amp; Path</th>
+              <th style="width:31%">OAuth Scope</th>
+              <th style="width:175px;white-space:nowrap">SoD CRUD Matrix</th>
+              <th style="width:130px;white-space:nowrap">Basis Status</th>
+            </tr>
           </thead>
           <tbody>${apiCheckRows}</tbody>
         </table>
@@ -2860,6 +2866,20 @@ function renderStep5() {
   }
 
   const hasApigeeGw = (opt.id === 'nobtp' || opt.id === 'btp_pp' || opt.id === 'basic_sbx') && params.gcp?.enterprise_gateway === 'apigee_mcp';
+  const frontdoorLabels = {
+    adk_agent_engine: 'ADK Agent Engine',
+    joule_a2a: 'SAP Joule A2A Federation'
+  };
+  const autonomyLabels = {
+    read_only: 'Read-Only ($0 Digital Access)',
+    hitl_crud: 'HITL Governed CRUD',
+    autonomous_crud: 'Autonomous Guardrailed CRUD'
+  };
+  const frontdoorDisplay = frontdoorLabels[fdCfg.frontdoor_pattern] || fdCfg.frontdoor_pattern;
+  const autonomyDisplay = autonomyLabels[params.autonomy.mode] || params.autonomy.mode;
+  const targetDisplay = params.gcp.project_id
+    ? `${params.gcp.project_id} · ${params.gcp.region || 'us-central1'}`
+    : 'Dry-Run Mode · No GCP project set yet';
   return `
     <div class="hero-header">
       <div>
@@ -2872,26 +2892,36 @@ function renderStep5() {
     ${readinessBanner}
 
     <section class="m3-card">
+      <div class="m3-card-header" style="margin-bottom:2px">
+        <div class="m3-card-title"><span class="material-symbols-outlined">fact_check</span>Configuration Summary</div>
+        <span class="field-hint">Snapshot of your selections from Steps 1–4 before validating</span>
+      </div>
       <div class="grid-3">
-        <div class="choice-card" style="cursor:default">
-          <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
-            <span class="pill-tag ${opt.isNonProd ? 'amber' : 'blue'}" style="width:fit-content">Integration Path</span>
-            <span class="pill-tag ${opt.maturity === 'verified' ? 'green' : 'amber'}" style="width:fit-content">${esc(opt.maturity === 'verified' ? 'Live-Verified' : 'Preview')}</span>
+        <div class="review-tile">
+          <div class="review-tile-top">
+            <span class="pill-tag ${opt.isNonProd ? 'amber' : 'blue'}">Architecture</span>
+            <button type="button" class="review-edit-link" data-next-step="3">Edit Step 3</button>
           </div>
-          <div class="choice-card-title">${esc(opt.shortLabel)}${hasApigeeGw ? ' + Apigee X' : ''}</div>
-          <div class="choice-card-desc">Front Door: <code>${esc(fdCfg.frontdoor_pattern)}</code> · Env: <code>${esc(envSuffix)}</code></div>
+          <div class="review-tile-value">${esc(opt.shortLabel)}${hasApigeeGw ? ' + Apigee X' : ''}</div>
+          <div class="review-tile-meta">${esc(frontdoorDisplay)} · Env: <strong>${esc(envSuffix.toUpperCase())}</strong> · ${esc(state.sapEdition)}</div>
         </div>
-        <div class="choice-card" style="cursor:default">
-          <span class="pill-tag ${params.all_apis_enabled ? 'green' : 'amber'}" style="width:fit-content">${
-    params.all_apis_enabled ? 'APIs Confirmed Enabled' : 'Basis Pending · Dry-Run'
+        <div class="review-tile">
+          <div class="review-tile-top">
+            <span class="pill-tag ${params.all_apis_enabled ? 'green' : 'amber'}">${
+    params.all_apis_enabled ? 'Live SAP Ready' : 'Dry-Run · Basis Pending'
   }</span>
-          <div class="choice-card-title">${params.apis.length} SAP OData Service(s)</div>
-          <div class="choice-card-desc">${esc(params.use_case.name)}</div>
+            <button type="button" class="review-edit-link" data-next-step="1">Edit Step 1</button>
+          </div>
+          <div class="review-tile-value">${params.apis.length} SAP OData Service(s)</div>
+          <div class="review-tile-meta">${esc(params.use_case.name)}</div>
         </div>
-        <div class="choice-card" style="cursor:default">
-          <span class="pill-tag purple" style="width:fit-content">Autonomy &amp; Governance</span>
-          <div class="choice-card-title"><code>${esc(params.autonomy.mode)}</code></div>
-          <div class="choice-card-desc">Project: <code>${esc(params.gcp.project_id || 'Unset (Dry-Run)')}</code> (${esc(params.gcp.region || 'Region unset')})</div>
+        <div class="review-tile">
+          <div class="review-tile-top">
+            <span class="pill-tag purple">Autonomy &amp; Target</span>
+            <button type="button" class="review-edit-link" data-next-step="2">Edit Step 2</button>
+          </div>
+          <div class="review-tile-value">${esc(autonomyDisplay)}</div>
+          <div class="review-tile-meta">${esc(targetDisplay)}</div>
         </div>
       </div>
 
