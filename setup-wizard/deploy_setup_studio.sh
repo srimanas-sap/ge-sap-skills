@@ -7,8 +7,8 @@ set -euo pipefail
 # Hosted Mode on a dedicated Zero-Privilege Service Account (0 project IAM roles).
 #
 # Access Modes:
-#   1. --iap          (Recommended on @google.com-org GCP projects; 0% public exposure)
-#                     Combine with --iap-members "user:a@google.com,group:team@google.com"
+#   1. --iap          (Recommended on corporate-org GCP projects; 0% public exposure)
+#                     Combine with --iap-members "user:a@example.com,group:team@example.com"
 #   2. --google-oidc  (Controlled teammate pilot on isolated orgs like sandbox projects)
 #                     App-level Google OAuth 2.0 + PKCE + fail-closed email/domain allowlist
 #                     Requires: --google-client-id <ID> --allowed-emails "a@...,b@..."

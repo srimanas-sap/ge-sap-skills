@@ -20,19 +20,19 @@ def test_auth_gate_fail_closed_allowlist_and_domains():
     # Empty allowlist must fail closed for all users
     gate_empty = auth_gate.AuthGate(env={"WIZARD_AUTH_MODE": "google_oidc"})
     assert gate_empty.enabled is True
-    assert gate_empty.is_email_allowed("anyone@google.com") is False
+    assert gate_empty.is_email_allowed("anyone@example.com") is False
 
     # Exact email + domain matching
     gate = auth_gate.AuthGate(
         env={
             "WIZARD_AUTH_MODE": "google_oidc",
             "WIZARD_ALLOWED_EMAILS": "alice@partner.io",
-            "WIZARD_ALLOWED_DOMAINS": "@google.com",
+            "WIZARD_ALLOWED_DOMAINS": "@example.com",
             "WIZARD_SESSION_SECRET": "test-session-secret-key",
         }
     )
     assert gate.is_email_allowed("alice@partner.io") is True
-    assert gate.is_email_allowed("bob@google.com") is True
+    assert gate.is_email_allowed("bob@example.com") is True
     assert gate.is_email_allowed("mallory@evil.com") is False
     assert gate.is_email_allowed("not-an-email") is False
 
@@ -41,14 +41,14 @@ def test_auth_gate_signed_session_cookie_and_tamper_rejection():
     gate = auth_gate.AuthGate(
         env={
             "WIZARD_AUTH_MODE": "google_oidc",
-            "WIZARD_ALLOWED_DOMAINS": "google.com",
+            "WIZARD_ALLOWED_DOMAINS": "example.com",
             "WIZARD_SESSION_SECRET": "deterministic-test-secret",
         }
     )
-    cookie_val = gate._sign_token({"sub": "alice@google.com", "exp": 4102444800})
+    cookie_val = gate._sign_token({"sub": "alice@example.com", "exp": 4102444800})
     parsed = gate._verify_token(cookie_val)
     assert parsed is not None
-    assert parsed["sub"] == "alice@google.com"
+    assert parsed["sub"] == "alice@example.com"
 
     # Tampered signature must be rejected
     tampered = cookie_val[:-4] + "AAAA"

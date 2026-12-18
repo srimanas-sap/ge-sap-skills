@@ -1,91 +1,221 @@
-# Gemini Enterprise ↔ SAP S/4HANA & ECC Open-Source Skill Pack
+# GE ↔ SAP Setup Studio & Modular Skill Pack
 
-Customer-owned **Antigravity Skills** and step-by-step OAuth 2.0 configuration guides (both **Without SAP BTP** via native ABAP `SOAUTH2` and **With SAP BTP** via `XSUAA` + Destination Principal Propagation, plus **SAP Joule `A2A`**) to make **Google Cloud Gemini Enterprise** the secure business-user front door for SAP ERP alongside Google Workspace, GCS, and BigQuery.
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](./LICENSE)
+[![Open in Cloud Shell](https://gstatic.com/cloudssh/images/open-btn.svg)](https://shell.cloud.google.com/cloudshell/editor?cloudshell_git_repo=https://github.com/srimanas-sap/ge-sap-skills.git&cloudshell_open_in_editor=README.md)
+
+> **Community Open-Source Accelerator — Important Notice**
+>
+> This repository is an **independent, community open-source accelerator** licensed under the [Apache License 2.0](./LICENSE). It is **not an officially supported Google product or service**, nor an official SAP product, and reflects only the open-source contributions of its individual authors — not the official views, endorsements, warranties, or guidance of Google LLC, SAP SE, or any employer.
+>
+> All code, Terraform modules, and templates are provided **"AS IS"** without warranty or SLA. Customers are solely responsible for reviewing generated IAM policies, networking, SAP Basis/`PFCG` authorizations, and SAP Digital Access / named-user licensing with their own security and licensing teams before production use. All product names and trademarks belong to their respective owners.
 
 ---
 
-## Repository Layout (Modular 4-Skill Pipeline)
+## What This Accelerator Does
+
+Connect **SAP S/4HANA** or **SAP ECC 6.0** to **Google Cloud Gemini Enterprise** (`Discovery Engine`) in minutes — **With or Without SAP BTP** — with per-user SAP `PFCG` principal propagation (`sy-uname`), Day-1 Read-Only guardrails, BigQuery SAP Digital Access metering, and a built-in **Executive Governance & Prompt-to-SAP Triage Cockpit (`/governance`)**.
+
+```text
+Business User (Gemini Enterprise)
+   │  (Delegated Per-User SAP OAuth 2.0 Token + Zero-PII Turn IDs)
+   ▼
+Vertex AI Agent Engine (ADK SAP Specialist)
+   │  (Optional: Apigee X MCP Proxy — SpikeArrest, Quota, Cloud Run OIDC)
+   ▼
+Private Cloud Run (0% allUsers)
+   ├── Metering & Governance Reverse Proxy (Zero-JWT-Leak, Anti-Scraping, Model Armor, Autonomy Gates)
+   └── MIT oisee/odata_mcp_go (Pinned v1.6.0 SHA, Strict TLS) ──► SAP S/4HANA / ECC OData APIs (PFCG + SM20)
+   │
+   └──► Structured Telemetry (Cloud Logging → BigQuery `sap_mcp_governance`)
+           └──► Built-In Material 3 Governance & Prompt-Triage Cockpit (`/governance` inside Setup Studio)
+```
+
+---
+
+## Before You Start (Prerequisites)
+
+| Requirement | What You Need |
+| :--- | :--- |
+| **1. Google Cloud Project** | A GCP project with billing enabled and permissions to deploy Cloud Run, Secret Manager, BigQuery, Vertex AI Agent Engine, and Discovery Engine. |
+| **2. Google Cloud Shell** *(or local `gcloud`)* | Easiest path: click **Open in Cloud Shell** above (comes with `git`, `gcloud`, `python3`, `bq`, and `terraform` pre-installed). |
+| **3. Gemini Enterprise App** | An existing Gemini Enterprise (Discovery Engine) App / Engine ID in `global`, `us`, or `eu`. |
+| **4. SAP System & Basis Contact** | SAP S/4HANA (or ECC 6.0 with `/nSEGW` OData wrappers). **Don't know the SAP API names yet?** Step 1 of Setup Studio recommends them automatically and exports a shareable **`SAP_BASIS_HANDOFF.md`** checklist for your SAP Basis team. |
+
+---
+
+## Quickstart: Deploy in 4 Simple Steps
+
+### Step 1 — Launch **GE ↔ SAP Setup Studio**
+
+Choose **Option 1A** (recommended — gives your team a permanent Cloud Run URL + live `/governance` cockpit) or **Option 1B** (30-second local preview with zero cloud resources).
+
+#### Option 1A: Self-Host Setup Studio + Live `/governance` Cockpit on Your Own Cloud Run *(Recommended)*
+
+Run in **Google Cloud Shell** (replace `<YOUR_PROJECT_ID>` and choose your preferred access gate):
+
+```bash
+git clone --depth 1 https://github.com/srimanas-sap/ge-sap-skills.git ~/ge-sap-studio-src
+cd ~/ge-sap-studio-src
+
+# Choose ONE access mode for your Studio UI:
+
+# Mode 1 (Corporate Org — Recommended): Native Cloud Run IAP (0% public internet exposure)
+bash setup-wizard/deploy_setup_studio.sh \
+  --project <YOUR_PROJECT_ID> \
+  --region us-central1 \
+  --iap \
+  --iap-members "user:you@example.com" \
+  --governance-bq-project <YOUR_PROJECT_ID> \
+  --governance-bq-dataset sap_mcp_governance
+
+# Mode 2 (Fast Sandbox / Team Pilot): Secret-Manager Passcode Gate (5-attempt lockout)
+gcloud services enable secretmanager.googleapis.com --project=<YOUR_PROJECT_ID>
+printf '%s' '<CHOOSE_STRONG_PASSCODE>' | gcloud secrets create setup-studio-pilot-code \
+  --project=<YOUR_PROJECT_ID> --replication-policy=automatic --data-file=-
+bash setup-wizard/deploy_setup_studio.sh \
+  --project <YOUR_PROJECT_ID> \
+  --region us-central1 \
+  --passcode-gsm setup-studio-pilot-code \
+  --governance-bq-project <YOUR_PROJECT_ID> \
+  --governance-bq-dataset sap_mcp_governance
+```
+
+> **Least-Privilege by Design**: Without `--governance-bq-project`, Setup Studio runs with **0 project IAM roles**. Adding `--governance-bq-project` grants strictly `roles/bigquery.jobUser` + **dataset-only `READER`** on `sap_mcp_governance` (0% access to any other BigQuery dataset).
+>
+> **Updating Setup Studio later (preserving your existing auth/secrets):**
+> ```bash
+> git -C ~/ge-sap-studio-src pull --ff-only \
+>   && bash ~/ge-sap-studio-src/setup-wizard/deploy_setup_studio.sh \
+>        --project <YOUR_PROJECT_ID> --region us-central1 --preserve-auth \
+>        --governance-bq-project <YOUR_PROJECT_ID> --governance-bq-dataset sap_mcp_governance
+> ```
+
+#### Option 1B: Run Locally or in Cloud Shell Web Preview *(Zero Cloud Infra · 30 Seconds)*
+
+```bash
+git clone --depth 1 https://github.com/srimanas-sap/ge-sap-skills.git
+cd ge-sap-skills
+python3 setup-wizard/server.py --open   # Opens http://127.0.0.1:8765 (zero pip installs required)
+```
+
+---
+
+### Step 2 — Configure Your SAP Agent in the 5-Step Guided Studio
+
+Open your Setup Studio URL and walk through the 5 tabs:
+
+1. **Use Case & SAP API Discovery**: Pick an industry scenario (e.g., *Trial Balance & Multi-Ledger Close Triage*, *Duplicate Invoice Detection*, *OTIF Backorders*, *P2P Sourcing*, *Plant Maintenance*, *Vehicle Recall*) or describe your own. Download **`SAP_BASIS_HANDOFF.md`** (formatted HTML/PDF or Markdown) to send to your SAP Basis/Security admin.
+2. **SAP API Readiness & Autonomy Mode**: Check off activated SAP OData services (or leave unchecked for an **Offline Dry-Run**) and choose **`Read-Only` (Day-1 default, `$0` SAP Digital Access)**, **`HITL CRUD`**, or **`Autonomous CRUD`**.
+3. **Integration Architecture (5 Ref Arch `137800` Paths)**: Choose **OAuth Direct (No-BTP)**, **SAP BTP Principal Propagation**, **Managed SAP MCP on BTP**, **SAP Joule A2A**, or **Basic Auth (SBX PoC only)**.
+4. **Endpoints, Secrets & Prompt-Triage Privacy Policy**:
+   - Enter GCP project/region, Gemini Enterprise App ID, SAP host, and **Secret Manager secret names** (zero plaintext passwords ever enter config).
+   - Review the **Prompt-to-SAP Log Triage & Privacy Policy**:
+     - **Default (OFF · Recommended for Prod)**: **Zero-PII Metadata Only** — logs `session_id`, `invocation_id`, `prompt_hash`, `odata_target`, `decision_detail`, and W3C `trace_id` while keeping 100% of prompt text inside Vertex AI Agent Engine.
+     - **Optional Opt-In (Dev/UAT)**: Enables dual opt-in scrubbed 160-char prompt previews (`LOG_PROMPT_PREVIEW=true` + `ALLOW_PROMPT_PREVIEW_LOGGING=true`, auto-redacting emails, JWTs, SSNs, IBANs, and 9+ digit numbers).
+   - Optionally expand **Enterprise Production Hardening** to attach **Apigee X MCP Proxy**, **Google Cloud Model Armor**, or **BigQuery-Only** telemetry.
+5. **Validate & Download Cloud Shell Bundle**: Click **Validate Configuration** (runs offline Zero-JWT-Leak & autonomy smoke tests), then download `<usecase>-cloudshell-bundle.tar.gz`.
+
+---
+
+### Step 3 — Deploy Your Private SAP Agent in Cloud Shell
+
+Upload `<usecase>-cloudshell-bundle.tar.gz` to Google Cloud Shell (top-right `⋮` → *Upload*) and run:
+
+```bash
+mkdir -p ~/ge-sap-deploy && tar -xzf ~/<usecase>-cloudshell-bundle.tar.gz -C ~/ge-sap-deploy
+cd ~/ge-sap-deploy/<usecase>-sandbox
+gcloud config set project <YOUR_PROJECT_ID>
+
+# 1. Verify SAP HTTPS, TLS cert & OData $metadata reachability (10 seconds)
+bash preflight_sap.sh
+
+# 2. Deploy in 4 clean, auditable stages (or use terraform/ for GitOps IaC):
+bash deploy_commands.sh --stage bootstrap   # Enable APIs, verify Secret Manager & IAM
+bash deploy_commands.sh --stage mcp         # Build & deploy PRIVATE Cloud Run MCP + BigQuery Sink + Monitoring
+# (Optional — if you enabled Apigee MCP Proxy in Step 4):
+# bash deploy_apigee_proxy.sh
+bash deploy_commands.sh --stage agent       # Deploy Vertex AI Agent Engine ADK Specialist
+bash deploy_commands.sh --stage frontdoor   # Register OAuth & publish agent into Gemini Enterprise
+```
+
+Every downloaded bundle also includes:
+- **`UAT_TEST_PROMPTS.md`**: Ready-to-paste prompts to validate reads, anti-scraping, and read-only guardrails in Gemini Enterprise.
+- **`terraform/`**: Complete Terraform IaC (`main.tf`, `cloudrun.tf`, `monitoring_bq.tf`, `iam.tf`) for enterprise GitOps pipelines.
+- **`SAP_BASIS_HANDOFF.md`**, **`CLOUD_PLATFORM_HANDOFF.md`**, **`APIGEE_HANDOFF.md`**, **`SAP_POLICY_137800_COMPLIANCE.md`**, and **`TROUBLESHOOTING.md`**.
+
+---
+
+### Step 4 — Monitor, Audit & Triage Prompts Live in `/governance`
+
+Click **`Governance`** in the Setup Studio top bar (shows a green live dot when connected to BigQuery):
+
+- **6 Executive KPI Cards**: Total SAP MCP Calls, **`$0` SAP Digital Access Impact**, Guardrails Enforced, Unique Named SAP Principals (hashed `sy-uname`), p50/p95 SAP Latency, and FinOps Context Tokens.
+- **Interactive Charts & Multi-Agent Filters**: Filter by **Agent / Cloud Run**, **SAP OData Service**, **Policy Decision**, time window (`1h`/`24h`/`7d`/`30d`), **`Hide MCP Control Plane`**, **`Refresh Live`**, and **`Auto (30s)`**.
+- **Prompt-to-SAP Triage Inspector**: Switch to **`Group by Prompt Turn`** or click **any audit row** to open the slide-over Triage Inspector showing the step-by-step SAP OData call waterfall (`#1 → #2 → #3`), exact `odata_target` and `decision_detail`, and **1-click deep links** to **Cloud Trace**, **Cloud Run `[egress]` Logs**, **Vertex AI Agent Engine Traces**, and a ready-to-copy `gcloud logging read` command.
+- **Offline / Shareable Executive Snapshot**: Prefer zero-infra static reports? Run `bash generate_exec_dashboard.sh` inside any bundle folder to export a single self-contained, interactive `SAP_GOVERNANCE_DASHBOARD.html` (works offline, CSV export, Print/PDF).
+
+---
+
+## 5 Supported SAP Integration Paths (SAP Ref Arch `137800` Aligned)
+
+| Integration Option | Best For | User Identity (`PFCG` / `SM20`) | SAP BTP Required? |
+| :--- | :--- | :--- | :--- |
+| **1. OAuth Direct (No-BTP)** | S/4HANA Private Cloud / On-Prem / ECC with `/nSEGW` | Per-user `SOAUTH2` OAuth 2.0 | **No** |
+| **2. SAP BTP Principal Propagation** | Landscapes standardized on BTP Destination + Cloud Connector | Per-user `XSUAA` / `IAS` → SAP `CERTRULE` | Yes |
+| **3. Managed SAP MCP on BTP** | Consuming SAP-managed MCP servers hosted on BTP | Per-user `IAS` / `XSUAA` OAuth | Yes |
+| **4. SAP Joule A2A Federation** | Delegating to SAP Joule Agents via A2A & SAP Agent Gateway | Per-user `IAS` / OIDC | Yes (Joule) |
+| **5. Basic Auth (SBX PoC Only)** | Rapid non-production Sandbox testing before `SOAUTH2` setup | Technical SBX user (non-prod only) | **No** |
+
+---
+
+## Alternative: Conversational Onboarding in Antigravity
+
+If you use Google Antigravity, simply clone and open this repo — `.agents/skills/` and `GEMINI.md` load automatically:
+1. Describe your business problem (e.g., *"Build a Gemini Enterprise agent for Duplicate Invoice Detection on S/4HANA without BTP"*).
+2. `sap-usecase-api-advisor` recommends the exact SAP OData APIs, `ZAPI_*` scopes, and `PFCG` objects, generates `SAP_BASIS_HANDOFF.md`, and **pauses for review**.
+3. Approve for an **Offline Dry-Run** or live **Cloud Run + Metering + Gemini Enterprise** deployment.
+
+---
+
+## Security Guardrails & Offline Automated Tests
+
+- **Private Cloud Run Only**: Generated SAP BYO-MCP services enforce `--no-allow-unauthenticated` (`0%` `allUsers`), bounded `--max-instances`, per-user rate limits, circuit breaker, and active worker `/healthz` probes.
+- **Zero-JWT-Leak & Strict TLS**: Scrubs Bearer tokens, JWTs, cookies, and Basic auth across all logs; pins customer SAP ICM TLS certificates (`ssl.CERT_REQUIRED`).
+- **Immutable Upstream Pin**: Compiles MIT-licensed [`oisee/odata_mcp_go`](https://github.com/oisee/odata_mcp_go) **`v1.6.0`** pinned to commit SHA `176ee05f...`.
+- **Self-Healing Guardrails**: Enforces Day-1 Read-Only (`AUTONOMY_MODE=read_only`), anti-scraping `$filter`/`$top` gates, SoD verb matrix, optional **Google Cloud Model Armor**, and mandatory Secret-Manager `HITL_SIGNING_SECRET` on write modes.
+- **Run Offline Test Suite Locally** (also executed on every push in [`.github/workflows/ci.yml`](./.github/workflows/ci.yml)):
+  ```bash
+  pip install pytest "httpx>=0.27.0,<1.0.0" "starlette>=0.37.0"
+  pytest -v tests/
+  ```
+
+---
+
+## Repository Layout
 
 ```text
 .
-├── GEMINI.md                                 # Always-on onboarding router (routes newcomers & install_params.json)
-├── setup-wizard/                             # GM3 Parameter-Driven Setup Studio UI (python3 setup-wizard/server.py)
-│   ├── index.html & css/ & js/               # 5-Step Material 3 UI (Use Case -> API Gate -> 5 Integration Options -> Params -> Validate)
-│   ├── server.py & auth_gate.py              # Zero-dependency local & Cloud Run HTTP server + controlled access gate
-│   ├── apply_install_params.py               # Deterministic CLI scaffolder & local validator reading install_params.json
-│   └── enterprise_generators.py              # Terraform IaC (`terraform/`), Apigee X MCP Proxy (`apigee-proxy/` + `deploy_apigee_proxy.sh`), and 137800 compliance docs
-├── tests/ & .github/workflows/ci.yml         # Offline pytest suite (proxy, scaffolder, discovery, auth) + CI Terraform validate
+├── LICENSE                                   # Apache License 2.0
+├── GEMINI.md                                 # Always-on Antigravity onboarding router
+├── setup-wizard/                             # GM3 Parameter-Driven Setup Studio + Live /governance UI
+│   ├── deploy_setup_studio.sh                # 1-command Cloud Run self-hoster (--iap / --passcode-gsm / --google-oidc / --governance-bq-project)
+│   ├── server.py & auth_gate.py              # Zero-dependency HTTP server, auth gate & stdlib BigQuery REST API
+│   ├── index.html & css/ & js/               # 5-Step Material 3 Wizard UI + Registry + Troubleshooting
+│   ├── apply_install_params.py               # Deterministic CLI scaffolder & local security validator
+│   └── enterprise_generators.py              # Terraform IaC, Apigee X MCP Proxy, 137800 Compliance & Dashboard scripts
 ├── .agents/skills/
-│   ├── sap-usecase-api-advisor/              # Skill 0: Maps industry use cases -> SAP OData APIs (or ECC /nSEGW wrappers) + generates SAP_BASIS_HANDOFF.md
-│   ├── sap-odata-mcp-go/                     # Skill 1: Scaffolds immutable SHA-pinned MIT oisee/odata_mcp_go (v1.6.0) on private Cloud Run
-│   ├── sap-byomcp-metering-governance/       # Skill 2: Pooled Zero-JWT-Leak reverse proxy, anti-scraping, BTP token cache, Model Armor, 3 Autonomy Modes, BQ metering
-│   └── sap-gemini-enterprise-frontdoor/      # Skill 3: Preflight, Secret-Manager OAuth registrar, ADK Agent Engine (OData MCP), BTP MCP & Joule A2A
-└── docs/
-    └── GE_SAP_3_PATH_STEP_BY_STEP_GUIDE.md   # Complete Basis, BTP, OAuth 2.0 & Gemini Enterprise setup guide
+│   ├── sap-usecase-api-advisor/              # Skill 0: Industry use cases -> SAP OData APIs + SAP_BASIS_HANDOFF.md
+│   ├── sap-odata-mcp-go/                     # Skill 1: SHA-pinned MIT oisee/odata_mcp_go private Cloud Run container
+│   ├── sap-byomcp-metering-governance/       # Skill 2: Zero-JWT-Leak proxy, BigQuery views, 6-tile Monitoring & Material 3 /governance UI
+│   └── sap-gemini-enterprise-frontdoor/      # Skill 3: Preflight, Secret-Manager OAuth registrar & ADK Agent Engine specialist
+├── docs/GE_SAP_3_PATH_STEP_BY_STEP_GUIDE.md  # Detailed SAP Basis, SOAUTH2, BTP & Gemini Enterprise walkthrough
+└── tests/ & .github/workflows/ci.yml         # Offline pytest suite, bash/JS syntax lint & Terraform validate CI
 ```
 
 ---
 
-## Key Capabilities & Modular Architecture
+## License & Third-Party Attribution
 
-- **Use-Case-First Onboarding (Zero SAP Jargon Required)**: Start from a business problem (*Trial Balance Report & Multi-Ledger Close Triage*, *AP/AR Duplicate Invoice Detection*, *OTIF Backorders*, *P2P Sourcing*, *Automotive Vehicle Recall*, *Plant Maintenance*, *Pharma Batch Quarantine*)—`sap-usecase-api-advisor` recommends the exact SAP S/4HANA OData APIs (or ECC 6.0 `/nSEGW` OData wrappers), `ZAPI_*` scopes (`CHAR 40`), `PFCG` objects, and generates formatted HTML/Markdown **`SAP_BASIS_HANDOFF.md`**, **`CLOUD_PLATFORM_HANDOFF.md`**, and **`SAP_POLICY_137800_COMPLIANCE.md`** checklists.
-- **5 Integration Paths (100% OData / MCP / A2A — SAP Ref Arch `137800` Aligned)**: Choose between **OAuth Direct (No-BTP)**, **SAP BTP Principal Propagation**, **Managed SAP MCP on BTP**, **SAP Joule A2A**, or **SBX Basic Auth PoC** (non-production only).
-- **Enterprise Production Hardening**:
-  - Immutable Git SHA pinning (`oisee/odata_mcp_go` **`v1.6.0`** / `176ee05f...`), pooled keep-alive HTTP clients, self-healing anti-scraping `$filter`/`$top` guard, per-user rate limiting, circuit breaker, W3C `traceparent`, optional RFC 8693 IAS token exchange, stable JWT `sub`-claim audit hashing, mandatory Secret-Manager `HITL_SIGNING_SECRET` on write modes, bounded Cloud Run `--max-instances`, and active Go worker `/healthz` liveness probes.
-  - **Terraform IaC Export (`terraform/`)** emitted inside every scaffolded bundle alongside `deploy_commands.sh`.
-  - Optional **Google Cloud Model Armor** Layer-2 prompt-injection/PII screening (`MODEL_ARMOR_TEMPLATE`) and 1-command **Apigee X MCP Proxy (`apigee-proxy/` + `deploy_apigee_proxy.sh` + `APIGEE_HANDOFF.md`)**.
-- **100% Customer-Owned Runtime & Principal Propagation (`sy-uname`)**: Runs in your own Google Cloud project (`--no-allow-unauthenticated` Cloud Run + Vertex AI Agent Engine + Secret Manager + BigQuery), preserving per-user SAP `PFCG` permissions and `SM20` audit trails With or Without SAP BTP.
-- **Zero-JWT-Leak & Day-1 Read-Only Safety**: Enforces `--read-only` + `READ_ONLY_MODE=true` (`$0` SAP Digital Access document impact on Day-1 pilots), pins SAP ICM TLS certificates (`ssl.CERT_REQUIRED`), scrubs JWTs/cookies across all logs, and streams SAP Digital Access & FinOps telemetry into BigQuery.
-
----
-
-## Quickstart: Visual Setup Studio UI *or* Antigravity Chat
-
-### Option A — Parameter-Driven Setup Wizard UI *(Recommended, Zero Dependencies)*
-Launch the Google Material 3 (`GM3`) guided installer directly from the cloned repo:
-```bash
-git clone https://github.com/srimanas-sap/ge-sap-skills.git
-cd ge-sap-skills
-python3 setup-wizard/server.py --open   # Opens http://127.0.0.1:8765
-```
-1. **Pick Industry & Use Case** $\rightarrow$ review recommended SAP OData APIs / ECC BAPIs (or add custom `Z*` APIs) and download `SAP_BASIS_HANDOFF.md`.
-2. **Confirm API Enablement & Autonomy Mode** $\rightarrow$ check off activated SAP APIs (or leave unchecked for Offline Dry-Run) and choose `read_only`, `hitl_crud`, or `autonomous_crud`.
-3. **Select Integration Option** $\rightarrow$ `OAuth No BTP`, `BTP Principal Propagation`, `SAP MCP on BTP`, `SAP Joule A2A`, or `Basic Auth (SBX PoC)`.
-4. **Fill Dynamic Endpoints, Secret Manager Names & Optional Enterprise Hardening** $\rightarrow$ zero plaintext passwords; optionally attach a Google Cloud Model Armor template or Apigee X MCP Proxy gateway.
-5. **Click "Validate Configuration" & Download Bundle** $\rightarrow$ generates `<usecase>-sandbox/` (`install_params.json`, `frontdoor_config.json`, `deploy_commands.sh`, `terraform/`, optional `apigee-proxy/` + `deploy_apigee_proxy.sh`, `SAP_POLICY_137800_COMPLIANCE.md`, `VALIDATION_REPORT.md`) and verifies all security/autonomy checks before running any billable cloud command.
-
-### Option B — Conversational Quickstart in Google Antigravity
-
-1. **Clone & Open in Google Antigravity** *(no install required — Antigravity loads `.agents/skills/` and `GEMINI.md` automatically)*:
-   ```bash
-   git clone https://github.com/srimanas-sap/ge-sap-skills.git
-   ```
-2. **Step 1 — Discover SAP APIs & Generate the Basis Checklist *(Stops Here for Review)***:
-   Prompt Antigravity in plain English:
-   > *"I want to build a Gemini Enterprise agent for Duplicate Invoice Processing (or Vehicle Recall) on SAP S/4HANA (Direct No-BTP mode). Recommend the SAP OData APIs and scopes I need and generate `SAP_BASIS_HANDOFF.md`."*
-   - Antigravity recommends the exact SAP OData APIs, writes `SAP_BASIS_HANDOFF.md`, and **stops** so you can review the API scope or send the checklist to SAP Basis before any code is scaffolded.
-3. **Step 2 *(Optional)* — Run an Offline Dry-Run Before SAP Basis Finishes**:
-   Once you approve the API list, reply:
-   > *"Approved — run the offline dry-run scaffold and validate Read-Only gating, Zero-JWT-Leak, and Gemini Enterprise config locally."*
-4. **Step 3 — Complete SAP Basis Prerequisites**:
-   Share `SAP_BASIS_HANDOFF.md` + [docs/GE_SAP_3_PATH_STEP_BY_STEP_GUIDE.md](./docs/GE_SAP_3_PATH_STEP_BY_STEP_GUIDE.md) (**Path 1: Direct No-BTP `SOAUTH2`** or **Path 2: SAP BTP Principal Propagation**) with your SAP Basis/Security admin so they activate the services and store the OAuth secret in Google Secret Manager.
-5. **Step 4 — Deploy Private SAP MCP + Turn On Gating, Metering & Monitoring + Go Live**:
-   Prompt Antigravity:
-   > *"Deploy our scaffolded SAP MCP stack to private Cloud Run in project `<YOUR_GCP_PROJECT>` (`<YOUR_REGION>`) with Read-Only gating ON (`READ_ONLY_MODE=true`), run `provision_customer_metering.sh` for BigQuery SAP Digital Access metering & the Cloud Monitoring dashboard, and publish into Gemini Enterprise App `<YOUR_GE_APP_ID>` using Secret Manager secret `<YOUR_OAUTH_SECRET>`."*
-
----
-
-## Built-In Gating, Metering, Monitoring & Offline CI
-
-- **Gating (Safety Switches)**: Enforces `READ_ONLY_MODE=true` + `--read-only` (blocks all SAP writes with `403` on Day 1), `--no-allow-unauthenticated` private Cloud Run (`--max-instances` bounded), `MAX_CONCURRENT_SAP_CALLS=10` ICM backpressure, per-user SAP `PFCG` (`sy-uname`), optional **Google Cloud Model Armor**, and `Zero-JWT-Leak` log redaction.
-- **Metering (BigQuery FinOps & SAP Licensing)**: `provision_customer_metering.sh` (and `terraform/monitoring_bq.tf`) creates `sap_mcp_governance` with advisory SQL views separating **`$0 FREE_READ` / `FREE_SIMULATION`** from **`BILLABLE_DOCUMENT_CREATE`**, plus `v_pfcg_authorization_denials` (`401`/`403`) and `v_mcp_latency_and_token_finops` using stable JWT `sub`-claim principal hashes.
-- **Monitoring (Live Cockpit)**: Automatically provisions a **Cloud Monitoring Dashboard** tracking `2xx` vs. `401`/`403` `PFCG` blocks and p50/p95 SAP latency, paired with active Go worker liveness probes on `/healthz`.
-- **Automated Offline Test Suite**: Run `pytest -v tests/` (also executed automatically in `.github/workflows/ci.yml` alongside `bash -n`, `node --check`, and `terraform validate`).
-
----
-
-## License & Attribution
-
-Templates and scripts in this repository wrap the unmodified MIT-licensed open-source [`oisee/odata_mcp_go`](https://github.com/oisee/odata_mcp_go) binary pinned to an immutable release commit SHA at build time. Always verify SAP Digital Access and named-user licensing requirements with your organization's SAP licensing team.
-
-
+- Licensed under the **[Apache License 2.0](./LICENSE)**.
+- Container build templates wrap the unmodified MIT-licensed open-source [`oisee/odata_mcp_go`](https://github.com/oisee/odata_mcp_go) project, fetched and compiled directly from its pinned upstream release SHA at build time.
+- Reference architectures cite publicly available SAP Architecture Center documentation (including Reference Architecture `137800`). Always validate SAP licensing and security posture with your organization's legal, Basis, and InfoSec teams.
