@@ -109,37 +109,34 @@ bash setup-wizard/deploy_setup_studio.sh \
 
 Open your Setup Studio URL and walk through the 5 tabs:
 
-1. **Tab 1 — Use Case, SAP Edition & Clean Core API Allowlist**: Choose **`S/4HANA (Private / On-Prem)`** or **`SAP ECC 6.0`** *(on **S/4HANA Cloud Public Edition**? Use **Option 4 — SAP Joule A2A** via SAP Agent Gateway)*. Pick an industry blueprint or auto-discover APIs; every API is badged **`SAP Released`** vs. **`Custom Z* · Tier-1`** with an optional **Strict Clean Core Level A** lock and read-only `CHAR 40` OAuth scopes (inline `✎` override if your backend differs). Download **`SAP_BASIS_HANDOFF.md`** (formatted HTML/PDF or Markdown with T-Code Quick-Start Runbook & `>15-char` `/nSICF` handler check) for your SAP Basis admin.
-2. **Tab 2 — SAP API Readiness & Autonomy Mode**: Check off activated SAP OData services (or leave unchecked for an **Offline Dry-Run**) and choose **`Read-Only` (Day-1 default, `$0` SAP Digital Access)**, **`Governed CRUD (Mandatory HITL)`**, or **`Threshold-Governed Autonomous CRUD`**.
-3. **Tab 3 — Integration Architecture (5 Ref Arch `137800` Paths)**: Choose **OAuth Direct (No-BTP)**, **SAP BTP Principal Propagation**, **Managed SAP MCP on BTP**, **SAP Joule A2A**, or **Basic Auth (SBX PoC only)**.
-4. **Tab 4 — Endpoints, Secrets, Gemini Model, Grounding & Prompt Triage**:
-   - Enter GCP project/region, Gemini Enterprise App ID, SAP host, and **Secret Manager secret names** (zero plaintext passwords ever enter config).
-   - Pick your **Gemini Model** (`gemini-3-flash-preview` default, `gemini-2.5-flash`, `gemini-2.5-pro`, or custom Vertex AI model ID) and optionally attach an **Enterprise Policy / Document Grounding Data Store** (Vertex AI Search — GCS PDFs, Drive, SharePoint) to auto-mount `VertexAiSearchTool` alongside live SAP OData tools.
-   - *(Optional)* Upload SAP `$metadata.xml` schema files — Setup Studio automatically parses exact **EntitySets, Keys, mandatory `P_*` CDS parameters, and `$select` properties** into `hints.json` & `usecase_playbook.txt` to prevent OData hallucinations.
-   - Review **Prompt Triage Logging** (**Zero-PII Metadata Only** by default for Prod; optional dual opt-in scrubbed 160-char prompt preview for Dev/UAT) and optional **Enterprise Production Hardening** (**Apigee X MCP Proxy**, **Google Cloud Model Armor**, or **BigQuery-Only** telemetry).
-5. **Tab 5 — Validate & Download Cloud Shell Bundle**: Review the **Configuration Summary**, click **Validate Configuration** (runs offline Clean Core, `CHAR 40` scope, Zero-JWT-Leak & autonomy smoke tests), and download `<usecase>-cloudshell-bundle.tar.gz`.
-
-#### Setup Studio Visual Walkthrough (Tabs 1–4)
-
-*Tab 1 — Industry Blueprints, Clean Core API Allowlist (`SAP Released` badges) & Read-Only `CHAR 40` OAuth Scopes (`✎` override):*
+#### Tab 1 — Use Case, SAP Edition & Clean Core API Allowlist
+Choose **`S/4HANA (Private / On-Prem)`** or **`SAP ECC 6.0`** *(on **S/4HANA Cloud Public Edition**? Use **Option 4 — SAP Joule A2A** via SAP Agent Gateway)*. Pick an industry blueprint or switch to **✨ Describe Your Own Use Case** to auto-discover APIs (with deterministic honest abstention + `api.sap.com` & SAP T-code guidance for out-of-catalog modules). Every API is badged **`SAP Released`** vs. **`Custom Z* · Tier-1`** with an optional **Strict Clean Core Level A** lock and read-only `CHAR 40` OAuth scopes (inline `✎` override if your backend differs). Download **`SAP_BASIS_HANDOFF.md`** (formatted HTML/PDF or Markdown with T-Code Quick-Start Runbook & `>15-char` `/nSICF` handler check) for your SAP Basis admin.
 
 ![Tab 1: Industry Blueprints, Clean Core Allowlist, and SAP OData Services](docs/images/studio-step1-usecase-cleancore.png)
 
-*Tab 2 — SAP API Activation Gate (Offline Dry-Run vs. Live Mode) & 3-Tier Agent Autonomy Policy:*
+#### Tab 2 — SAP API Readiness & Autonomy Mode
+Check off activated SAP OData services (or leave unchecked for an **Offline Dry-Run**) and choose **`Read-Only` (Day-1 default, `$0` SAP Digital Access)**, **`Governed CRUD (Mandatory HITL)`**, or **`Threshold-Governed Autonomous CRUD`**.
 
 ![Tab 2: SAP API Activation Confirmation and 3-Tier Autonomy Policy](docs/images/studio-tab2-autonomy.png)
 
-*Tab 3 — 5 SAP Reference Architecture `137800` Integration Paths (including Option 4 SAP Joule A2A for S/4HANA Cloud Public Edition):*
+#### Tab 3 — Integration Architecture (5 Ref Arch `137800` Paths)
+Choose **OAuth Direct (No-BTP)**, **SAP BTP Principal Propagation**, **Managed SAP MCP on BTP**, **SAP Joule A2A**, or **Basic Auth (SBX PoC only)**.
 
 ![Tab 3: Integration Architecture Selection](docs/images/studio-step3-architecture.png)
 
-*Tab 4 (SAP & OAuth Config) — SAP Backend Strict TLS Trust & Zero-Plaintext-Secret OAuth 2.0 Identity:*
+#### Tab 4 — Endpoints, Secrets, Gemini Model, Grounding & Prompt Triage
+- Enter your SAP host, TLS trust mode, and **Secret Manager secret names** for OAuth 2.0 Principal Propagation (zero plaintext passwords ever enter config).
 
 ![Tab 4: SAP Backend TLS Trust and OAuth 2.0 Principal Propagation](docs/images/studio-tab4-sap-oauth.png)
 
-*Tab 4 (GCP, Model & Privacy) — Google Cloud Targets, Zero-PII Prompt Triage Logging, Gemini Model Selector & Optional Document Grounding:*
+- Enter your GCP project/region and Gemini Enterprise App ID, pick your **Gemini Model** (`gemini-3-flash-preview` default, `gemini-2.5-flash`, `gemini-2.5-pro`, or custom Vertex AI model ID), and optionally attach an **Enterprise Policy / Document Grounding Data Store** (Vertex AI Search — GCS PDFs, Drive, SharePoint) to auto-mount `VertexAiSearchTool` alongside live SAP OData tools.
+- *(Optional)* Upload SAP `$metadata.xml` schema files — Setup Studio automatically parses exact **EntitySets, Keys, mandatory `P_*` CDS parameters, and `$select` properties** into `hints.json` & `usecase_playbook.txt` to prevent OData hallucinations.
+- Review **Prompt Triage Logging** (**Zero-PII Metadata Only** by default for Prod; optional dual opt-in scrubbed 160-char prompt preview for Dev/UAT) and optional **Enterprise Production Hardening** (**Apigee X MCP Proxy**, **Google Cloud Model Armor**, or **BigQuery-Only** telemetry).
 
 ![Tab 4: GCP Targets, Prompt Triage Logging, Gemini Model Selector, and Document Grounding](docs/images/studio-tab4-gcp-model.png)
+
+#### Tab 5 — Validate & Download Cloud Shell Bundle
+Review the **Configuration Summary**, click **Validate Configuration** (runs offline Clean Core, `CHAR 40` scope, Zero-JWT-Leak & autonomy smoke tests), and download `<usecase>-cloudshell-bundle.tar.gz`.
 
 ---
 
