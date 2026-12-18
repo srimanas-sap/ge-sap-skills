@@ -568,15 +568,15 @@ def test_clean_core_strict_public_cloud_grounding_and_alert_policy(tmp_path: pat
     comp_z = (t_z / "SAP_POLICY_137800_COMPLIANCE.md").read_text(encoding="utf-8")
     assert "Review Z* Tier-1 Attestation" in comp_z
 
-    # 2. S/4HANA Cloud Public Edition + Grounding Data Store + Alert Policy + Live Governance UI cleanup
+    # 2. S/4HANA (Private/On-Prem) + Grounding Data Store + Alert Policy + Live Governance UI cleanup
     ds_id = "projects/demo-proj/locations/global/collections/default_collection/dataStores/corp-policies"
-    pub_params = _base_params(
+    pce_params = _base_params(
         "btp_pp",
         use_case={
-            "id": "pub_close",
+            "id": "pce_close",
             "industry": "Finance",
-            "name": "Public Cloud Close",
-            "sap_edition": "SAP S/4HANA Cloud Public Edition",
+            "name": "Private Cloud Close",
+            "sap_edition": "SAP S/4HANA",
             "clean_core_policy": "strict_standard_only",
         },
         apis=[
@@ -595,30 +595,33 @@ def test_clean_core_strict_public_cloud_grounding_and_alert_policy(tmp_path: pat
             "region": "us-central1",
             "ge_location": "global",
             "gemini_enterprise_engine_id": "ge-demo",
-            "cloud_run_service": "sap-pub-mcp",
+            "cloud_run_service": "sap-pce-mcp",
             "grounding_data_store_id": ds_id,
         },
     )
-    t_pub = tmp_path / "pub-cloud-sandbox"
-    aip.scaffold_from_params(pub_params, target_dir=t_pub, allow_outside_repo=True)
-    val_pub = aip.validate_scaffold(t_pub, pub_params)
-    assert val_pub["overall_pass"] is True, json.dumps(val_pub, indent=2)
+    t_pce = tmp_path / "pce-cloud-sandbox"
+    aip.scaffold_from_params(pce_params, target_dir=t_pce, allow_outside_repo=True)
+    val_pce = aip.validate_scaffold(t_pce, pce_params)
+    assert val_pce["overall_pass"] is True, json.dumps(val_pce, indent=2)
 
-    basis_pub = (t_pub / "SAP_BASIS_HANDOFF.md").read_text(encoding="utf-8")
-    assert "SAP_COM_0302" in basis_pub
-    assert "Communication Arrangements" in basis_pub
+    deploy_pce = (t_pce / "deploy_commands.sh").read_text(encoding="utf-8")
+    assert f'GROUNDING_DATA_STORE_ID="{ds_id}"' in deploy_pce
+    assert "roles/discoveryengine.viewer" in deploy_pce
 
-    deploy_pub = (t_pub / "deploy_commands.sh").read_text(encoding="utf-8")
-    assert f'GROUNDING_DATA_STORE_ID="{ds_id}"' in deploy_pub
-    assert "roles/discoveryengine.viewer" in deploy_pub
-
-    iam_tf = (t_pub / "terraform" / "iam.tf").read_text(encoding="utf-8")
+    iam_tf = (t_pce / "terraform" / "iam.tf").read_text(encoding="utf-8")
     assert "roles/discoveryengine.viewer" in iam_tf
-    mon_tf = (t_pub / "terraform" / "monitoring_bq.tf").read_text(encoding="utf-8")
+    mon_tf = (t_pce / "terraform" / "monitoring_bq.tf").read_text(encoding="utf-8")
     assert "google_monitoring_alert_policy" in mon_tf
     assert "sap_byomcp_guardrail_anomaly" in mon_tf
 
-    # 3. Decluttered live /governance header hides Upload BQ JSON & shows FinOps Est. Spend
+    # 3. Option 4 Joule A2A Basis Handoff recommends SAP Agent Gateway & official SAP-samples cookbook for Public Cloud
+    t_joule = tmp_path / "joule-a2a-handoff"
+    aip.scaffold_from_params(_base_params("joule_a2a"), target_dir=t_joule, allow_outside_repo=True)
+    basis_joule = (t_joule / "SAP_BASIS_HANDOFF.md").read_text(encoding="utf-8")
+    assert "SAP-samples/agent-interoperability" in basis_joule
+    assert "S/4HANA Cloud Public Edition" in basis_joule
+
+    # 4. Decluttered live /governance header hides Upload BQ JSON & shows FinOps Est. Spend
     import importlib.util
 
     builder_path = (

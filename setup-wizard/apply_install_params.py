@@ -145,42 +145,10 @@ def reject_plaintext_secrets(params: dict[str, Any]) -> None:
             )
 
 
-SAP_PUBLIC_CLOUD_COM_SCENARIOS: dict[str, str] = {
-    "API_JOURNALENTRYITEMBASIC_SRV": "SAP_COM_0302 (Finance - Accounting Document Read)",
-    "C_TRIALBALANCE_CDS": "SAP_COM_0302 (Finance - Trial Balance / General Ledger Read)",
-    "API_GLACCOUNTINCHARTOFACCOUNTS_SRV": "SAP_COM_0002 (Finance - Master Data Integration)",
-    "API_COMPANYCODE_SRV": "SAP_COM_0002 (Finance - Organization Master Data)",
-    "API_PROFITCENTER_SRV": "SAP_COM_0002 / SAP_COM_0179 (Profit Center Read)",
-    "API_SALES_ORDER_SRV": "SAP_COM_0109 (Sales Order Integration)",
-    "API_SALES_QUOTATION_SRV": "SAP_COM_0109 (Sales Quotation Integration)",
-    "API_MATERIAL_STOCK_SRV": "SAP_COM_0108 (Material Stock Integration)",
-    "API_OUTBOUND_DELIVERY_SRV": "SAP_COM_0106 (Outbound Delivery Integration)",
-    "API_SUPPLIERINVOICE_PROCESS_SRV": "SAP_COM_0057 (Invoice Integration)",
-    "API_PURCHASEORDER_PROCESS_SRV": "SAP_COM_0053 (Purchase Order Integration)",
-    "API_PURCHASEREQ_PROCESS_SRV": "SAP_COM_0102 (Purchase Requisition Integration)",
-    "API_BUSINESS_PARTNER": "SAP_COM_0008 (Business Partner Integration)",
-    "API_PRODUCT_SRV": "SAP_COM_0009 (Product Integration)",
-    "API_MAINTENANCEORDER": "SAP_COM_0246 (Maintenance Order Integration)",
-    "API_EQUIPMENT": "SAP_COM_0247 (Equipment Integration)",
-    "API_MATERIAL_DOCUMENT_SRV": "SAP_COM_0108 (Material Document Integration)",
-    "API_BATCH_SRV": "SAP_COM_0184 (Batch Integration)",
-    "API_INSPECTIONLOT_SRV": "SAP_COM_0244 (Quality Inspection Lot Integration)",
-}
-
-
 def is_custom_z_service(service_name: str) -> bool:
     """Return True if an SAP OData technical service is a customer-namespace Z*/Y* service."""
     s = (service_name or "").strip().upper()
     return s.startswith(("Z", "Y", "/"))
-
-
-def lookup_public_cloud_scenario(service_name: str) -> str:
-    s = (service_name or "").strip().upper()
-    if s in SAP_PUBLIC_CLOUD_COM_SCENARIOS:
-        return SAP_PUBLIC_CLOUD_COM_SCENARIOS[s]
-    if is_custom_z_service(s):
-        return "Custom Communication Scenario (Developer Extensibility RAP Service Binding)"
-    return "Verify Communication Scenario on api.sap.com (SAP S/4HANA Cloud Public Edition)"
 
 
 def validate_metadata_xml(xml_text: str) -> None:
@@ -382,7 +350,6 @@ def render_basis_handoff(params: dict[str, Any]) -> str:
     ecc_note = uc.get("ecc_equivalent") or "Wrap corresponding `BAPI_*` / RFC function modules in `/nSEGW` or `@OData.publish: true` CDS views."
     edition = uc.get("sap_edition", "S/4HANA")
 
-    is_public_cloud = "public" in edition.lower()
     clean_core_policy = str(uc.get("clean_core_policy") or "allow_tier1_z_wrappers").strip().lower()
     custom_z_apis = [a.get("service_name", "") for a in apis if is_custom_z_service(str(a.get("service_name") or ""))]
 
@@ -401,33 +368,13 @@ Zero ABAP `/nSEGW` OData development is required for Option 6. Verify each RFC/B
 | :--- | :--- | :--- |
 {bapi_rows}"""
     elif opt == "joule_a2a":
-        section_1 = """## 1. SAP Joule Managed Capabilities & Backend Connectivity
+        section_1 = """## 1. SAP Joule Managed Capabilities & Backend Connectivity (Recommended for S/4HANA Cloud Public Edition)
 
-Option 4 federates directly with **SAP Joule via Open A2A** — no customer-hosted Cloud Run OData MCP server or `/nSOAUTH2` OData scopes are required.
+Option 4 federates directly with **SAP Joule via Open A2A & SAP Agent Gateway** — no customer-hosted Cloud Run OData MCP server or `/nSOAUTH2` OData scopes are required.
 
-- Confirm SAP Joule is provisioned on SAP BTP and connected to the target SAP S/4HANA tenant for this use case.
-- Verify the Joule A2A Agent Card endpoint (Section 3) is active and advertises the expected skills."""
-    elif is_public_cloud:
-        pub_rows = "\n".join(
-            f"| `{a.get('slug', '')}` | `{a.get('service_name', '')}` | "
-            f"{'Custom Z* (Clean Core Tier-1)' if is_custom_z_service(str(a.get('service_name') or '')) else 'SAP Released Standard (`api.sap.com`)'} | "
-            f"`{lookup_public_cloud_scenario(str(a.get('service_name') or ''))}` | "
-            f"{', '.join(['read'] if autonomy_mode == 'read_only' else (a.get('verbs') or ['read']))} |"
-            for a in apis
-        ) or "| *(None)* | - | - | - | - |"
-        section_1 = f"""## 1. SAP S/4HANA Cloud Public Edition — Communication Scenarios & Arrangements
-
-SAP S/4HANA Cloud Public Edition uses **Fiori Communication Management** (no SAP GUI `/n/IWFND/MAINT_SERVICE` or `/nSOAUTH2` t-codes). Please activate these Communication Arrangements:
-
-| MCP Slug | Technical OData Service | Clean Core Tier | Required Communication Scenario (`SAP_COM_*`) | Permitted Verbs |
-| :--- | :--- | :--- | :--- | :--- |
-{pub_rows}
-
-> **Public Cloud Configuration Steps (Fiori Launchpad → Communication Management)**:
-> 1. **Identity Provider Trust (`IAS`)**: Configure **SAP Cloud Identity Services (IAS)** as corporate IdP with OAuth 2.0 / Principal Propagation (SAML Bearer / JWT Bearer) so every Gemini Enterprise call maps to the signed-in business user's **Business Role**.
-> 2. **Communication Systems**: Create an inbound Communication System for Google Cloud Gemini Enterprise / SAP BTP Destination with OAuth 2.0 / Principal Propagation enabled.
-> 3. **Communication Arrangements**: Create one Communication Arrangement per `SAP_COM_*` scenario above linked to your Communication System.
-> 4. **Maintain Business Roles**: Grant end users only the read/display Business Catalogs required (`Read Only` on Day 1) — never unrestricted Write catalogs."""
+- Confirm SAP Joule is provisioned on SAP BTP and connected to the target SAP S/4HANA tenant (Private or Public Cloud) for this use case.
+- Verify the Joule A2A Agent Card endpoint (Section 3) is active and advertises the expected skills.
+- **Official SAP Cookbook**: Follow [`SAP-samples/agent-interoperability` (Google Cloud Integration)](https://github.com/SAP-samples/agent-interoperability/tree/main/02-gcp-integration) for SAP Agent Gateway & IAS consumer system onboarding."""
     else:
         sicf_sample = ", ".join(f"`{p}`" for p in sicf_odata_paths[:5]) or "`/sap/opu/odata/sap/<service>/`"
         scope_header = (

@@ -208,9 +208,18 @@ body {
 
 .edition-caption {
   font-size: 11px;
+  line-height: 1.4;
   color: var(--md-sys-color-on-surface-variant);
   text-align: right;
-  max-width: 245px;
+  max-width: 310px;
+}
+.edition-caption a {
+  color: var(--md-sys-color-primary);
+  text-decoration: none;
+  font-weight: 500;
+}
+.edition-caption a:hover {
+  text-decoration: underline;
 }
 
 .google-dots {

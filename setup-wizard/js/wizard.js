@@ -798,55 +798,15 @@ function buildBasisHandoffPreview(params) {
   const notes = (uc.customizing_notes || []).map((n) => `- ${n}`).join('\n') || '- Verify org-level PFCG restrictions (`BUKRS`, `VKORG`, `WERKS`).';
   const eccNote = uc.ecc_equivalent || 'Wrap corresponding `BAPI_*` / RFC function modules in `/nSEGW` or `@OData.publish: true` CDS views.';
 
-  const isPublicCloud = edition.toLowerCase().includes('public');
-  const isCustomZ = (name) => /^(Z|Y|\/)/i.test(String(name || '').trim());
-  const pubComMap = {
-    API_JOURNALENTRYITEMBASIC_SRV: 'SAP_COM_0302 (Finance - Accounting Document Read)',
-    C_TRIALBALANCE_CDS: 'SAP_COM_0302 (Finance - Trial Balance / General Ledger Read)',
-    API_GLACCOUNTINCHARTOFACCOUNTS_SRV: 'SAP_COM_0002 (Finance - Master Data Integration)',
-    API_COMPANYCODE_SRV: 'SAP_COM_0002 (Finance - Organization Master Data)',
-    API_PROFITCENTER_SRV: 'SAP_COM_0002 / SAP_COM_0179 (Profit Center Read)',
-    API_SALES_ORDER_SRV: 'SAP_COM_0109 (Sales Order Integration)',
-    API_MATERIAL_STOCK_SRV: 'SAP_COM_0108 (Material Stock Integration)',
-    API_SUPPLIERINVOICE_PROCESS_SRV: 'SAP_COM_0057 (Invoice Integration)',
-    API_PURCHASEORDER_PROCESS_SRV: 'SAP_COM_0053 (Purchase Order Integration)',
-    API_PURCHASEREQ_PROCESS_SRV: 'SAP_COM_0102 (Purchase Requisition Integration)',
-    API_BUSINESS_PARTNER: 'SAP_COM_0008 (Business Partner Integration)',
-    API_PRODUCT_SRV: 'SAP_COM_0009 (Product Integration)',
-    API_MAINTENANCEORDER: 'SAP_COM_0246 (Maintenance Order Integration)',
-    API_EQUIPMENT: 'SAP_COM_0247 (Equipment Integration)'
-  };
-
   let section1 = '';
   if (opt === 'joule_a2a') {
-    section1 = `## 1. SAP Joule Managed Capabilities & Backend Connectivity
+    section1 = `## 1. SAP Joule Managed Capabilities & Backend Connectivity (Recommended for S/4HANA Cloud Public Edition)
 
-Option 4 federates directly with **SAP Joule via Open A2A** — no customer-hosted Cloud Run OData MCP server or \`/nSOAUTH2\` OData scopes are required.
+Option 4 federates directly with **SAP Joule via Open A2A & SAP Agent Gateway** — no customer-hosted Cloud Run OData MCP server or \`/nSOAUTH2\` OData scopes are required.
 
-- Confirm SAP Joule is provisioned on SAP BTP and connected to the target SAP S/4HANA tenant for this use case.
-- Verify the Joule A2A Agent Card endpoint (Section 3) is active and advertises the expected skills.`;
-  } else if (isPublicCloud) {
-    const pubRows = (params.apis || [])
-      .map((a) => {
-        const svc = String(a.service_name || '').trim();
-        const verbs = autonomyMode === 'read_only' ? ['read'] : a.verbs || ['read'];
-        const com = pubComMap[svc.toUpperCase()] || (isCustomZ(svc) ? 'Custom Communication Scenario (RAP Developer Extensibility)' : 'Verify SAP_COM_* scenario on api.sap.com');
-        const tier = isCustomZ(svc) ? 'Custom Z* (Clean Core Tier-1)' : 'SAP Released Standard (`api.sap.com`)';
-        return `| \`${a.slug}\` | \`${svc}\` | ${tier} | \`${com}\` | ${verbs.join(', ')} |`;
-      })
-      .join('\n');
-    section1 = `## 1. SAP S/4HANA Cloud Public Edition — Communication Scenarios & Arrangements
-
-SAP S/4HANA Cloud Public Edition uses **Fiori Communication Management** (no SAP GUI \`/n/IWFND/MAINT_SERVICE\` or \`/nSOAUTH2\` t-codes). Activate these Communication Arrangements:
-
-| MCP Slug | Technical OData Service | Clean Core Tier | Required Communication Scenario (\`SAP_COM_*\`) | Permitted Verbs |
-| :--- | :--- | :--- | :--- | :--- |
-${pubRows || '| *(None)* | - | - | - | - |'}
-
-> **Public Cloud Steps (Fiori Launchpad → Communication Management)**:
-> 1. Configure **SAP Cloud Identity Services (\`IAS\`)** trust for OAuth 2.0 / Principal Propagation.
-> 2. Create an inbound **Communication System** and activate one **Communication Arrangement** per \`SAP_COM_*\` scenario above.
-> 3. Assign least-privilege **Business Roles** (Read-Only Business Catalogs on Day 1).`;
+- Confirm SAP Joule is provisioned on SAP BTP and connected to the target SAP S/4HANA tenant (Private or Public Cloud) for this use case.
+- Verify the Joule A2A Agent Card endpoint (Section 3) is active and advertises the expected skills.
+- **Official SAP Cookbook**: Follow [\`SAP-samples/agent-interoperability\` (Google Cloud Integration)](https://github.com/SAP-samples/agent-interoperability/tree/main/02-gcp-integration) for SAP Agent Gateway & IAS consumer system onboarding.`;
   } else {
     const sicfSample = sicfPaths.slice(0, 5).map((p) => `\`${p}\``).join(', ') || '`/sap/opu/odata/sap/<service>/`';
     const scopeHeader =
@@ -1560,12 +1520,11 @@ function renderStep1() {
         </div>
       </div>
       <div class="edition-wrap">
-        <div class="segmented-group" role="group" aria-label="SAP Edition" title="Tailors SAP Basis Handoff and Custom Discovery for S/4HANA Private/On-Prem, S/4HANA Cloud Public Edition (SAP_COM_*), or ECC 6.0 /nSEGW BAPI wrappers">
-          <button type="button" class="segmented-btn ${state.sapEdition === 'SAP S/4HANA' ? 'active' : ''}" data-edition="SAP S/4HANA">S/4HANA</button>
-          <button type="button" class="segmented-btn ${state.sapEdition === 'SAP S/4HANA Cloud Public Edition' ? 'active' : ''}" data-edition="SAP S/4HANA Cloud Public Edition">S/4HANA Public Cloud</button>
+        <div class="segmented-group" role="group" aria-label="SAP Edition" title="Tailors SAP Basis Handoff and Custom Discovery for S/4HANA Private/On-Prem OData APIs vs. ECC 6.0 /nSEGW BAPI wrappers">
+          <button type="button" class="segmented-btn ${state.sapEdition === 'SAP S/4HANA' ? 'active' : ''}" data-edition="SAP S/4HANA">S/4HANA (Private / On-Prem)</button>
           <button type="button" class="segmented-btn ${state.sapEdition === 'SAP ECC 6.0' ? 'active' : ''}" data-edition="SAP ECC 6.0">SAP ECC 6.0</button>
         </div>
-        <div class="edition-caption">Tailors Basis Handoff (On-Prem/PCE <code>SOAUTH2</code> · Public Cloud <code>SAP_COM_*</code> · ECC <code>/nSEGW</code>)</div>
+        <div class="edition-caption">On <strong>S/4HANA Public Cloud</strong>? Use <strong>Option 4 (SAP Joule A2A)</strong> in Step 3 via <a href="https://github.com/SAP-samples/agent-interoperability/tree/main/02-gcp-integration" target="_blank" rel="noopener noreferrer">SAP Agent Gateway</a>.</div>
       </div>
     </div>
 
@@ -1586,11 +1545,6 @@ function renderStep1() {
           ? `<div class="info-banner amber">
                <span class="material-symbols-outlined">info</span>
                <div><strong>SAP ECC 6.0 Guidance:</strong> ${esc((disc && disc.ecc_equivalent) || uc.ecc_equivalent)}</div>
-             </div>`
-          : state.sapEdition === 'SAP S/4HANA Cloud Public Edition'
-          ? `<div class="info-banner blue">
-               <span class="material-symbols-outlined">cloud_done</span>
-               <div><strong>SAP S/4HANA Cloud Public Edition:</strong> <code>SAP_BASIS_HANDOFF.md</code> automatically switches from SAP GUI t-codes to Fiori <strong>Communication Scenarios (<code>SAP_COM_*</code>)</strong>, Communication Arrangements, IAS Principal Propagation, and Business Roles.</div>
              </div>`
           : ''
       }

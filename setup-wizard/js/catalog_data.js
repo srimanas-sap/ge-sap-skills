@@ -106,7 +106,7 @@ export const INTEGRATION_OPTIONS = [
       'SAP S/4HANA'
     ],
     summary:
-      'Best when SAP Joule is already licensed and deployed. Registers SAP Joule directly as a federated A2A specialist in Gemini Enterprise alongside Google Workspace, GCS, and BigQuery.'
+      'Recommended for SAP S/4HANA Cloud Public Edition (GROW) and any landscape where SAP Joule is licensed. Federates Gemini Enterprise with SAP Joule via Open A2A & SAP Agent Gateway alongside Google Workspace, GCS, and BigQuery.'
   },
   {
     id: 'basic_sbx',

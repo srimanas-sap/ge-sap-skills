@@ -104,7 +104,7 @@ python3 setup-wizard/server.py --open   # Opens http://127.0.0.1:8765 (zero pip 
 
 Open your Setup Studio URL and walk through the 5 tabs:
 
-1. **Use Case, SAP Edition & Clean Core API Allowlist**: Choose **`S/4HANA`** (Private/On-Prem), **`S/4HANA Public Cloud`** (generates `SAP_COM_*` Communication Arrangements), or **`SAP ECC 6.0`**. Pick an industry blueprint or auto-discover APIs; every API is badged **`SAP Released`** vs. **`Custom Z* · Tier-1`** with an optional **Strict Clean Core Level A** lock. Download **`SAP_BASIS_HANDOFF.md`** (formatted HTML/PDF or Markdown) for your SAP Basis/Security admin.
+1. **Use Case, SAP Edition & Clean Core API Allowlist**: Choose **`S/4HANA (Private / On-Prem)`** or **`SAP ECC 6.0`** *(on **S/4HANA Cloud Public Edition**? Use **Option 4 — SAP Joule A2A** via SAP Agent Gateway)*. Pick an industry blueprint or auto-discover APIs; every API is badged **`SAP Released`** vs. **`Custom Z* · Tier-1`** with an optional **Strict Clean Core Level A** lock. Download **`SAP_BASIS_HANDOFF.md`** (formatted HTML/PDF or Markdown) for your SAP Basis/Security admin.
 2. **SAP API Readiness & Autonomy Mode**: Check off activated SAP OData services (or leave unchecked for an **Offline Dry-Run**) and choose **`Read-Only` (Day-1 default, `$0` SAP Digital Access)**, **`HITL CRUD`**, or **`Autonomous CRUD`**.
 3. **Integration Architecture (5 Ref Arch `137800` Paths)**: Choose **OAuth Direct (No-BTP)**, **SAP BTP Principal Propagation**, **Managed SAP MCP on BTP**, **SAP Joule A2A**, or **Basic Auth (SBX PoC only)**.
 4. **Endpoints, Secrets, Grounding & Prompt-Triage Privacy Policy**:
@@ -165,7 +165,7 @@ Click **`Governance`** in the Setup Studio top bar (shows a green live dot when 
 | **1. OAuth Direct (No-BTP)** | S/4HANA Private Cloud / On-Prem / ECC with `/nSEGW` | Per-user `SOAUTH2` OAuth 2.0 | **No** |
 | **2. SAP BTP Principal Propagation** | Landscapes standardized on BTP Destination + Cloud Connector | Per-user `XSUAA` / `IAS` → SAP `CERTRULE` | Yes |
 | **3. Managed SAP MCP on BTP** | Consuming SAP-managed MCP servers hosted on BTP | Per-user `IAS` / `XSUAA` OAuth | Yes |
-| **4. SAP Joule A2A Federation** | Delegating to SAP Joule Agents via A2A & SAP Agent Gateway | Per-user `IAS` / OIDC | Yes (Joule) |
+| **4. SAP Joule A2A Federation** | **S/4HANA Cloud Public Edition (GROW)** & Joule-enabled landscapes (see [`SAP-samples/agent-interoperability`](https://github.com/SAP-samples/agent-interoperability/tree/main/02-gcp-integration)) | Per-user `IAS` / OIDC | Yes (Joule) |
 | **5. Basic Auth (SBX PoC Only)** | Rapid non-production Sandbox testing before `SOAUTH2` setup | Technical SBX user (non-prod only) | **No** |
 
 ---
