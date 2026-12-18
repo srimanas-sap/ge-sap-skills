@@ -55,11 +55,18 @@ const DISCOVERY_EXAMPLE_PROMPTS = [
   }
 ];
 
+const PRESET_GEMINI_MODELS = [
+  { id: 'gemini-3-flash-preview', label: 'gemini-3-flash-preview (Default — Fast & Tool-Calling)' },
+  { id: 'gemini-2.5-flash', label: 'gemini-2.5-flash (GA — High-Speed / Low-Cost)' },
+  { id: 'gemini-2.5-pro', label: 'gemini-2.5-pro (GA — Complex Multi-Step Reasoning)' }
+];
+
 function createInitialState() {
   const defaultUc = INDUSTRY_USE_CASES[0];
   return {
     step: 1,
     activePreviewTab: 'install_params',
+    agentModelCustom: false,
     useCaseId: defaultUc.id,
     customUseCaseName: defaultUc.name,
     customIndustry: defaultUc.industry,
@@ -1816,14 +1823,15 @@ function renderStep3() {
           <select id="select-integration-option">${optionsHtml}</select>
         </div>
         <div class="field">
-          <label for="select-frontdoor-pattern">Gemini Enterprise Front-Door Pattern</label>
-          <select id="select-frontdoor-pattern" disabled>
-            ${
+          <label>Gemini Enterprise Front-Door Runtime</label>
+          <div class="runtime-readonly-box" title="Automatically paired with your chosen integration option">
+            <span class="material-symbols-outlined">${opt.id === 'joule_a2a' ? 'hub' : 'smart_toy'}</span>
+            <span>${
               opt.id === 'joule_a2a'
-                ? '<option value="joule_a2a" selected>Federated SAP Joule Agent (Open A2A)</option>'
-                : '<option value="adk_agent_engine" selected>ADK Agent Engine Specialist (Private IAM + Zero-Fabrication Prompt + Memory Bank)</option>'
-            }
-          </select>
+                ? '<strong>Federated SAP Joule Agent</strong> (Open A2A · SAP Agent Gateway)'
+                : '<strong>ADK Agent Engine Specialist</strong> (Private IAM · Zero-Fabrication Prompt)'
+            }</span>
+          </div>
         </div>
       </div>
 
@@ -2467,22 +2475,19 @@ function renderStep4() {
                  </div>
                </div>
 
-               <div style="margin-top:12px;padding:12px 14px;border-radius:12px;border:1px solid ${state.metering.log_prompt_preview ? '#f9ab00' : 'var(--md-sys-color-outline-variant)'};background:${state.metering.log_prompt_preview ? 'rgba(249,171,0,0.06)' : 'var(--md-sys-color-surface-container-low, #f8fafd)'}">
-                 <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:8px">
+               <div style="margin-top:12px;padding:12px 14px;border-radius:10px;border:1px solid ${state.metering.log_prompt_preview ? '#f9ab00' : 'var(--md-sys-color-outline-variant)'};background:${state.metering.log_prompt_preview ? 'rgba(249,171,0,0.06)' : 'var(--md-sys-color-surface-container-low, #f8fafd)'}">
+                 <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:6px">
                    <div style="display:flex;align-items:center;gap:6px;font-size:12.5px;font-weight:700;color:var(--md-sys-color-on-surface)">
                      <span class="material-symbols-outlined" style="font-size:17px;color:${state.metering.log_prompt_preview ? '#b06000' : 'var(--md-sys-color-primary)'}">policy</span>
-                     <span>Prompt-to-SAP Log Triage &amp; Privacy Policy</span>
+                     <span>Prompt Triage Logging</span>
                    </div>
-                   <span class="pill-tag ${state.metering.log_prompt_preview ? 'amber' : 'green'}">${state.metering.log_prompt_preview ? 'Opt-In: Redacted 160-Char Prompt Preview ON' : 'Zero-PII Metadata Only (Default · Prod Recommended)'}</span>
+                   <span class="pill-tag ${state.metering.log_prompt_preview ? 'amber' : 'green'}">${state.metering.log_prompt_preview ? 'Scrubbed Prompt Preview (Dev / UAT)' : 'Zero-PII Metadata Only (Default · Prod)'}</span>
                  </div>
-                 <div class="field-hint" style="margin-bottom:10px;line-height:1.45">
-                   <strong>Always On (Zero PII):</strong> Every SAP MCP call logged to BigQuery &amp; the <code>/governance</code> cockpit automatically records <code>session_id</code>, <code>invocation_id</code> (groups all SAP calls made by a single prompt turn), <code>prompt_hash</code>, <code>odata_target</code>, <code>decision_detail</code>, and W3C <code>trace_id</code> with 1-click links to Cloud Trace &amp; Agent Engine Traces — <strong>zero user prompt text leaves Agent Engine</strong>.
-                 </div>
-                 <label class="checkbox-banner ${state.metering.log_prompt_preview ? 'checked' : ''}" style="padding:10px 12px;margin:0">
-                   <input type="checkbox" data-bind-bool="metering.log_prompt_preview" data-rerender="true" ${state.metering.log_prompt_preview ? 'checked' : ''}>
-                   <div style="font-size:12px;line-height:1.45">
-                     <strong>Opt-In: Also log scrubbed 160-char Prompt Preview to BigQuery (Off by Default — Dev / UAT Triage Only)</strong>
-                     <div class="field-hint">Keep <strong>unchecked</strong> for strict GDPR/HIPAA/SOX production. When checked, enables dual opt-in (<code>LOG_PROMPT_PREVIEW=true</code> on ADK + <code>ALLOW_PROMPT_PREVIEW_LOGGING=true</code> on Cloud Run): emails, JWTs/tokens, SSNs, IBANs, and 9+ digit account numbers are automatically redacted and truncated to 160 characters before logging so you can see the triggering prompt directly inside <code>/governance</code>.</div>
+                 <label style="display:flex;align-items:flex-start;gap:10px;cursor:pointer;margin:0">
+                   <input type="checkbox" data-bind-bool="metering.log_prompt_preview" data-rerender="true" ${state.metering.log_prompt_preview ? 'checked' : ''} style="margin-top:2px;width:16px;height:16px;accent-color:var(--md-sys-color-primary);cursor:pointer;flex-shrink:0">
+                   <div style="font-size:12.5px;line-height:1.45">
+                     <strong>Also log redacted prompt preview (160 chars) in <code>/governance</code></strong>
+                     <div class="field-hint" style="margin-top:2px">Off by default for Prod (traces correlate by Session/Trace ID with zero prompt text). Turn on for Dev/UAT debugging; emails, JWTs, SSNs &amp; account numbers are auto-scrubbed.</div>
                    </div>
                  </label>
                </div>
@@ -2571,31 +2576,61 @@ function renderStep4() {
 
       ${
         opt.usesAdk && state.frontdoorPattern === 'adk_agent_engine'
-          ? `<div style="border-top:1px solid var(--md-sys-color-outline-variant);padding-top:14px">
-               <div class="field-hint" style="font-weight:700;margin-bottom:10px">Vertex AI Agent Engine (ADK Specialist)</div>
-               <div class="grid-3">
-                 <div class="field">
-                   <label>GCS Staging Bucket (Optional — Auto-Created)</label>
-                   <input type="text" class="mono" list="dl-buckets" data-bind="gcp.staging_bucket" value="${esc(state.gcp.staging_bucket)}" placeholder="e.g. ${esc(suggested.staging_bucket)} (leave blank to auto-use)">
-                   <span class="field-hint">Leave blank to auto-create <code>${esc(suggested.staging_bucket)}</code>.</span>
-                 </div>
-                 <div class="field">
-                   <label>Agent Engine Service Account (Optional — Auto-Created)</label>
-                   <input type="text" class="mono" list="dl-service-accounts" data-bind="gcp.agent_engine_sa" value="${esc(state.gcp.agent_engine_sa)}" placeholder="e.g. ${esc(suggested.agent_engine_sa)} (leave blank to auto-use)">
-                   <span class="field-hint">Leave blank to auto-create least-privilege <code>agent-engine-sa</code>.</span>
-                 </div>
-                 <div class="field">
-                   <label>Gemini Model (Optional)</label>
-                   <input type="text" class="mono" data-bind="gcp.agent_model" value="${esc(state.gcp.agent_model)}" placeholder="e.g. gemini-3-flash-preview (leave blank for default)">
-                   <span class="field-hint">Vertex AI global model ID used by the ADK specialist agent.</span>
-                 </div>
-               </div>
-               <div class="field" style="margin-top:10px">
-                 <label>Enterprise Policy / Document Grounding Data Store ID (Optional — Multi-Source Agentic Mode)</label>
-                 <input type="text" class="mono" data-bind="gcp.grounding_data_store_id" value="${esc(state.gcp.grounding_data_store_id)}" placeholder="projects/<PROJECT_ID>/locations/global/collections/default_collection/dataStores/<DATASTORE_ID>">
-                 <span class="field-hint">Leave blank for <strong>SAP-only mode</strong>. Supply a Vertex AI Search Data Store (GCS PDFs, Google Drive, SharePoint, accounting close policies, or vendor contracts) to automatically mount <code>VertexAiSearchTool</code> alongside live SAP OData tools and grant least-privilege <code>roles/discoveryengine.viewer</code>.</span>
-               </div>
-             </div>`
+          ? (() => {
+              const curModel = (state.gcp.agent_model || '').trim();
+              const isPreset = !curModel || PRESET_GEMINI_MODELS.some((m) => m.id === curModel);
+              const showCustomModel = state.agentModelCustom || !isPreset;
+              const selectedModelOpt = showCustomModel ? '__custom__' : curModel || PRESET_GEMINI_MODELS[0].id;
+              const hasAdvancedOverrides = Boolean((state.gcp.staging_bucket || '').trim() || (state.gcp.agent_engine_sa || '').trim());
+              return `<div style="border-top:1px solid var(--md-sys-color-outline-variant);padding-top:14px">
+                <div class="field-hint" style="font-weight:700;margin-bottom:10px">Vertex AI Agent Engine (ADK Specialist)</div>
+                <div class="grid-2" style="grid-template-columns:1fr 1.45fr">
+                  <div class="field">
+                    <label for="select-agent-model">Gemini Model</label>
+                    <select id="select-agent-model" class="mono">
+                      ${PRESET_GEMINI_MODELS.map(
+                        (m) => `<option value="${esc(m.id)}" ${selectedModelOpt === m.id ? 'selected' : ''}>${esc(m.label)}</option>`
+                      ).join('')}
+                      <option value="__custom__" ${selectedModelOpt === '__custom__' ? 'selected' : ''}>Custom Vertex AI model ID…</option>
+                    </select>
+                    ${
+                      showCustomModel
+                        ? `<input type="text" id="input-agent-model-custom" class="mono" style="margin-top:6px" data-bind="gcp.agent_model" value="${esc(state.gcp.agent_model)}" placeholder="e.g. gemini-2.5-flash-lite">`
+                        : ''
+                    }
+                    <span class="field-hint">Vertex AI global model powering the ADK specialist agent.</span>
+                  </div>
+                  <div class="field">
+                    <label>Enterprise Policy / Document Grounding Data Store (Optional)</label>
+                    <input type="text" class="mono" data-bind="gcp.grounding_data_store_id" value="${esc(state.gcp.grounding_data_store_id)}" placeholder="projects/<PROJECT_ID>/locations/global/collections/default_collection/dataStores/<DATASTORE_ID>">
+                    <span class="field-hint">Leave blank for <strong>SAP-only mode</strong>, or attach a Vertex AI Search Data Store (GCS, Drive, SharePoint) alongside SAP OData.</span>
+                  </div>
+                </div>
+                <details class="doc-drawer" style="margin-top:12px" ${hasAdvancedOverrides ? 'open' : ''}>
+                  <summary>
+                    <span class="doc-summary-left">
+                      <span class="material-symbols-outlined" style="font-size:17px">tune</span>
+                      <span>Advanced Agent Engine Overrides <span style="font-weight:400;color:var(--md-sys-color-on-surface-variant)">(Optional — Staging Bucket &amp; Service Account auto-created if blank)</span></span>
+                    </span>
+                    <span class="material-symbols-outlined doc-chevron" aria-hidden="true">expand_more</span>
+                  </summary>
+                  <div style="padding:12px 14px 14px;border-top:1px solid var(--md-sys-color-outline-variant)">
+                    <div class="grid-2">
+                      <div class="field">
+                        <label>GCS Staging Bucket (Auto-Created)</label>
+                        <input type="text" class="mono" list="dl-buckets" data-bind="gcp.staging_bucket" value="${esc(state.gcp.staging_bucket)}" placeholder="e.g. ${esc(suggested.staging_bucket)}">
+                        <span class="field-hint">Leave blank to auto-create <code>${esc(suggested.staging_bucket)}</code>.</span>
+                      </div>
+                      <div class="field">
+                        <label>Agent Engine Service Account (Auto-Created)</label>
+                        <input type="text" class="mono" list="dl-service-accounts" data-bind="gcp.agent_engine_sa" value="${esc(state.gcp.agent_engine_sa)}" placeholder="e.g. ${esc(suggested.agent_engine_sa)}">
+                        <span class="field-hint">Leave blank to auto-create least-privilege <code>agent-engine-sa</code>.</span>
+                      </div>
+                    </div>
+                  </div>
+                </details>
+              </div>`;
+            })()
           : ''
       }
     </section>
@@ -2609,194 +2644,21 @@ function renderStep4() {
   `;
 }
 
-function renderTeamChecklist(params) {
-  const opt = params.integration_option;
-  const scaffoldPassed = Boolean(state.lastRunResult && !state.lastRunResult.error && state.lastRunResult.validation?.overall_pass);
-  const certReady = Boolean(params.auth.use_public_ca || state.certMeta || params.auth.sap_ca_cert_file);
-
-  const lanes = [
-    {
-      badgeClass: 'blue',
-      badge: 'Team 1',
-      icon: 'dns',
-      title: 'SAP Basis & Security',
-      items: [
-        {
-          id: 'sap_apis',
-          title: `OData service(s) activated & S_SCOPE / PFCG assigned (${params.apis.length} APIs)`,
-          meta: 'Share SAP_BASIS_HANDOFF.md if pending',
-          autoChecked: Boolean(params.all_apis_enabled)
-        },
-        {
-          id: 'sap_oauth',
-          title: opt === 'nobtp' ? 'SOAUTH2 Client created + GE Redirect URI allowlisted' : 'BTP XSUAA / IAS Client created + Redirect URI allowlisted',
-          meta: 'https://vertexaisearch.cloud.google.com/oauth-redirect',
-          autoChecked: Boolean(params.auth.oauth_client_id && params.auth.oauth_authorize_url)
-        },
-        ...(opt === 'nobtp'
-          ? [
-              {
-                id: 'sap_cert',
-                title: params.auth.use_public_ca ? 'Public Trusted CA verified on SAP ICM' : 'SAP ICM public cert exported from /nSTRUST',
-                meta: params.auth.use_public_ca ? 'System CA trust store' : (params.auth.sap_ca_cert_file || 'Public .pem/.crt only'),
-                autoChecked: certReady
-              }
-            ]
-          : []),
-        ...(opt === 'nobtp' || opt === 'btp_pp'
-          ? [
-              {
-                id: 'sap_meta_user',
-                title: 'Read-only $metadata user (/nSU01) password handed to Cloud Security',
-                meta: `Secret target: ${params.auth.sap_metadata_password_gsm_secret || 'sap-metadata-password'}`,
-                autoChecked: false
-              }
-            ]
-          : [])
-      ]
-    },
-    {
-      badgeClass: 'purple',
-      badge: 'Team 2',
-      icon: 'cloud_circle',
-      title: 'Cloud Platform, Network & IAM',
-      items: [
-        {
-          id: 'gcp_project',
-          title: `GCP Project (${params.gcp.project_id || 'TBD'}) & Billing active`,
-          meta: 'Day-0 bootstrap auto-enables APIs, SAs & GCS bucket',
-          autoChecked: Boolean(params.gcp.project_id)
-        },
-        {
-          id: 'gcp_network',
-          title:
-            opt === 'nobtp'
-              ? `Private VPC (${params.gcp.vpc_network || 'TBD'}) routes to SAP ICM`
-              : opt === 'btp_pp'
-              ? 'SAP Cloud Connector tunnel active to BTP Destination'
-              : 'HTTPS reachability to SAP BTP MCP / Joule confirmed',
-          meta: 'Zero public SAP OData exposure required',
-          autoChecked: false
-        },
-        {
-          id: 'gcp_ge_app',
-          title: `Gemini Enterprise App (${params.gcp.gemini_enterprise_engine_id || 'TBD'}) created`,
-          meta: 'One-time setup: Cloud Console → AI Applications → Apps',
-          autoChecked: Boolean(gcpDiscovery.loaded && gcpDiscovery.ge_engines?.some((e) => e.id === params.gcp.gemini_enterprise_engine_id))
-        },
-        {
-          id: 'gcp_secrets',
-          title: 'Secret Manager secrets stored via CLI (zero plaintext)',
-          meta: `OAuth: ${params.auth.oauth_client_secret_gsm_name || 'sap-oauth-client-secret'}`,
-          autoChecked: Boolean(gcpDiscovery.loaded && gcpDiscovery.secrets?.includes(params.auth.oauth_client_secret_gsm_name))
-        }
-      ]
-    },
-    {
-      badgeClass: 'green',
-      badge: 'Team 3',
-      icon: 'rocket_launch',
-      title: 'AI / Integration Engineer',
-      items: [
-        {
-          id: 'eng_validate',
-          title: 'Local Scaffold & Zero-JWT-Leak Validation passed',
-          meta: 'Click "Scaffold & Validate Locally" below',
-          autoChecked: scaffoldPassed
-        },
-        {
-          id: 'eng_bundle',
-          title: 'Cloud Shell Bundle (.tar.gz) downloaded & uploaded',
-          meta: 'Zero local gcloud/Python setup required',
-          autoChecked: false
-        },
-        {
-          id: 'eng_deploy',
-          title: 'Executed deploy_commands.sh (all-at-once or --stage)',
-          meta: 'Supports --stage bootstrap | mcp | agent | frontdoor',
-          autoChecked: false
-        },
-        {
-          id: 'eng_verify',
-          title: `Verified live SAP OAuth sign-in & ${params.autonomy.mode} guardrail`,
-          meta: 'Tested in Gemini Enterprise Preview',
-          autoChecked: false
-        }
-      ]
-    }
-  ];
-
-  let doneCount = 0;
-  let totalCount = 0;
-
-  const lanesHtml = lanes
-    .map((lane) => {
-      const itemsHtml = lane.items
-        .map((item) => {
-          totalCount += 1;
-          const isChecked = state.checklist[item.id] !== undefined ? Boolean(state.checklist[item.id]) : Boolean(item.autoChecked);
-          if (isChecked) doneCount += 1;
-          return `
-            <label class="checklist-item ${isChecked ? 'done' : ''}">
-              <input type="checkbox" data-toggle-checklist="${esc(item.id)}" ${isChecked ? 'checked' : ''}>
-              <span>
-                <span class="chk-title">${esc(item.title)}</span>
-                <span class="chk-meta">${esc(item.meta)}</span>
-              </span>
-            </label>`;
-        })
-        .join('');
-      return `
-        <div class="team-lane">
-          <div class="team-lane-head">
-            <div class="team-lane-title">
-              <span class="material-symbols-outlined" style="font-size:17px;color:var(--md-sys-color-primary)">${lane.icon}</span>
-              <span>${esc(lane.title)}</span>
-            </div>
-            <span class="pill-tag ${lane.badgeClass}">${esc(lane.badge)}</span>
-          </div>
-          ${itemsHtml}
-        </div>`;
-    })
-    .join('');
-
-  return `
-    <section class="m3-card">
-      <div class="m3-card-header">
-        <div class="m3-card-title">
-          <span class="material-symbols-outlined">checklist</span>
-          <span>Cross-Team Enterprise Readiness Checklist (Blank Day-0 Safe)</span>
-        </div>
-        <span class="pill-tag ${doneCount === totalCount ? 'green' : 'blue'}">${doneCount} / ${totalCount} Checked</span>
-      </div>
-      <div class="field-hint">
-        Organizations often split SAP Basis, Cloud Platform/IAM, and AI Engineering across separate teams. Download each team's handoff document below and track sign-off independently — Cloud Platform can even run <code>--stage bootstrap --skip-secret-check</code> before SAP Basis finishes!
-      </div>
-      <div class="team-checklist-grid">${lanesHtml}</div>
-    </section>`;
-}
-
 function renderStep5() {
   const params = buildInstallParams();
   const fdCfg = buildFrontdoorPreview(params);
-  const handoffMd = buildBasisHandoffPreview(params);
-  const cloudHandoffMd = buildCloudPlatformHandoffPreview(params);
-  const complianceMd = buildCompliance137800Preview(params);
-  const troubleshootingMd = buildTroubleshootingPreview(params);
   const agyPrompt = buildAntigravityPrompt(params);
   const opt = getCurrentIntegration();
   const warnings = detectSecurityWarnings(params);
   const missingLive = detectMissingLiveFields(params);
 
+  const allowedPreviewTabs = ['install_params', 'frontdoor_config', 'agy_prompt'];
+  const activeTab = allowedPreviewTabs.includes(state.activePreviewTab) ? state.activePreviewTab : 'install_params';
   const tabContent = {
     install_params: JSON.stringify(params, null, 2),
     frontdoor_config: JSON.stringify(fdCfg, null, 2),
-    basis_handoff: handoffMd,
-    cloud_handoff: cloudHandoffMd,
-    compliance_137800: complianceMd,
-    troubleshooting: troubleshootingMd,
     agy_prompt: agyPrompt
-  }[state.activePreviewTab] || JSON.stringify(params, null, 2);
+  }[activeTab];
 
   let readinessBanner = '';
   if (missingLive.length) {
@@ -3007,8 +2869,8 @@ function renderStep5() {
     <details id="details-step5-checklist" class="doc-drawer" ${state.step5ChecklistOpen ? 'open' : ''}>
       <summary>
         <span class="doc-summary-left">
-          <span class="material-symbols-outlined" style="font-size:18px">checklist</span>
-          <span>Optional: Cross-Team Readiness Checklist &amp; Agent Registry</span>
+          <span class="material-symbols-outlined" style="font-size:18px">inventory_2</span>
+          <span>Optional: Record Deployment in Agent Registry</span>
         </span>
         <span style="display:inline-flex;align-items:center;gap:8px;flex-shrink:0">
           <span class="pill-tag ${existingForUc.length ? 'green' : 'blue'}">${
@@ -3051,7 +2913,6 @@ function renderStep5() {
             </button>
           </div>
         </div>
-        ${renderTeamChecklist(params)}
       </div>
     </details>
 
@@ -3059,32 +2920,21 @@ function renderStep5() {
       <summary>
         <span class="doc-summary-left">
           <span class="material-symbols-outlined" style="font-size:18px">code</span>
-          <span>Inspect Raw Generated Files <span style="font-weight:400;color:var(--md-sys-color-on-surface-variant)">(JSON, Handoff Markdown, Troubleshooting &amp; Antigravity Prompt)</span></span>
+          <span>Advanced: Inspect Raw Config JSON &amp; Antigravity Prompt</span>
         </span>
         <span style="display:inline-flex;align-items:center;gap:8px;flex-shrink:0">
-          <span class="pill-tag blue">7 Artifacts</span>
+          <span class="pill-tag blue">3 Artifacts</span>
           <span class="material-symbols-outlined doc-chevron" aria-hidden="true">expand_more</span>
         </span>
       </summary>
       <div style="padding:14px 16px 16px;border-top:1px solid var(--md-sys-color-outline-variant);display:flex;flex-direction:column;gap:10px">
         <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
           <div class="preview-tabs" style="margin:0">
-            <button type="button" class="preview-tab ${state.activePreviewTab === 'install_params' ? 'active' : ''}" data-preview-tab="install_params">install_params.json</button>
-            <button type="button" class="preview-tab ${state.activePreviewTab === 'frontdoor_config' ? 'active' : ''}" data-preview-tab="frontdoor_config">frontdoor_config.json</button>
-            <button type="button" class="preview-tab ${state.activePreviewTab === 'basis_handoff' ? 'active' : ''}" data-preview-tab="basis_handoff">SAP_BASIS_HANDOFF.md</button>
-            <button type="button" class="preview-tab ${state.activePreviewTab === 'cloud_handoff' ? 'active' : ''}" data-preview-tab="cloud_handoff">CLOUD_PLATFORM_HANDOFF.md</button>
-            <button type="button" class="preview-tab ${state.activePreviewTab === 'compliance_137800' ? 'active' : ''}" data-preview-tab="compliance_137800">137800 Compliance</button>
-            <button type="button" class="preview-tab ${state.activePreviewTab === 'troubleshooting' ? 'active' : ''}" data-preview-tab="troubleshooting">TROUBLESHOOTING.md</button>
-            <button type="button" class="preview-tab ${state.activePreviewTab === 'agy_prompt' ? 'active' : ''}" data-preview-tab="agy_prompt">Antigravity Prompt</button>
+            <button type="button" class="preview-tab ${activeTab === 'install_params' ? 'active' : ''}" data-preview-tab="install_params">install_params.json</button>
+            <button type="button" class="preview-tab ${activeTab === 'frontdoor_config' ? 'active' : ''}" data-preview-tab="frontdoor_config">frontdoor_config.json</button>
+            <button type="button" class="preview-tab ${activeTab === 'agy_prompt' ? 'active' : ''}" data-preview-tab="agy_prompt">Antigravity Prompt</button>
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
-            ${
-              ['basis_handoff', 'cloud_handoff', 'compliance_137800', 'troubleshooting'].includes(state.activePreviewTab)
-                ? `<button type="button" id="btn-open-active-tab-html" class="btn btn-tonal btn-sm" title="Open this Markdown document as formatted, printable HTML in a new tab">
-                     <span class="material-symbols-outlined" style="font-size:15px">open_in_new</span>Open Formatted HTML
-                   </button>`
-                : ''
-            }
             <button type="button" id="btn-copy-active-tab" class="btn btn-outlined btn-sm">
               <span class="material-symbols-outlined" style="font-size:15px">content_copy</span>Copy Tab
             </button>
@@ -3591,8 +3441,21 @@ function attachStageEvents() {
     btn.addEventListener('click', () => setIntegrationOption(btn.dataset.selectIntegration));
   });
 
-  const selPat = document.getElementById('select-frontdoor-pattern');
-  if (selPat) selPat.addEventListener('change', (e) => { state.frontdoorPattern = e.target.value; render(); });
+  const selModel = document.getElementById('select-agent-model');
+  if (selModel) {
+    selModel.addEventListener('change', (e) => {
+      if (e.target.value === '__custom__') {
+        state.agentModelCustom = true;
+        render();
+        const customInput = document.getElementById('input-agent-model-custom');
+        if (customInput) customInput.focus();
+      } else {
+        state.agentModelCustom = false;
+        state.gcp.agent_model = e.target.value;
+        render();
+      }
+    });
+  }
 
   // Step 4 events: Cert Upload, Dropzone, Pick Chip, Public CA Toggle
   const chkPublicCa = document.getElementById('chk-use-public-ca');
